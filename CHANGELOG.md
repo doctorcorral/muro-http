@@ -2,6 +2,23 @@
 
 ## 0.1.0-dev — unreleased
 
+- Reject a header block the field grammar forbids, at the same
+  `status-malformed` arm as a bad request line (400, close). A field
+  name must be a non-empty tchar token, with no whitespace before the
+  colon (RFC 9110 5.6.2, RFC 9112 5.1). A field value must not contain
+  NUL or any other CTL except HTAB (RFC 9110 5.5), and a bare CR in a
+  value is rejected rather than replaced (RFC 9112 2.2). A CTL octet
+  on the request line, including NUL in the target, is 400. HTAB and
+  obs-text in a value stay legal. The extra walk is the header bytes
+  only, after the blank line, so it does not read a Content-Length
+  body. An empty field name (`: v`) is now 400 here; Bandit and Cowboy
+  still answer 200 to that request. On the C book host, emitted by
+  muro 0.22.53 (the C emitter is the 0.22.50 one; this repo still
+  pins 0.22.34 and commits that image), a keep-alive GET moved from
+  7,996 to 9,284 instructions per request (mean of 3 reps of 200k,
+  `-O2 -g -fno-omit-frame-pointer`). The 8,000 gate is the cost of
+  walking the header once after the blank line. `c/test_step_slice`
+  still agrees with the handwritten step (book-cmp 10971).
 - Pin muro `0.22.34` from Hex (`{:muro, "~> 0.22.34"}` in
   `mix.exs`, `muro: "0.22.34"` in `muro.exs`), the unboxed C enums
   from [murolang/muro#296](https://github.com/murolang/muro/pull/296),

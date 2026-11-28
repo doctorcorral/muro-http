@@ -74,9 +74,13 @@ HTTP/1.1 with the headers finished requires exactly one `Host`.
 HTTP/1.0 may omit it. A duplicate `Host` is malformed for both.
 The previous challenge server accepted an HTTP/1.1 request that
 omitted `Host`. That request is now 400. Whitespace before a field
-colon is malformed on both `classify` and `findHeader`. Space after
-the colon is still legal. The host check runs only after the blank
-line, so a partial request stays need-more.
+colon is malformed on both `classify` and `findHeader`. A field name
+must be a non-empty tchar token. A field value must not contain NUL
+or any other CTL except HTAB, and a CR that is not the CR of CRLF
+rejects the block. A CTL octet on the request line, including NUL in
+the target, is malformed. HTAB and obs-text in a value stay legal.
+Space after the colon is still legal. The host check and this walk
+run only after the blank line, so a partial request stays need-more.
 
 C, Rust, and Zig refuse `Opt` of unboxed data (`c:unboxed`). This book
 does not build that option. An `Opt` of a byte or a word is a value.
