@@ -220,21 +220,25 @@ static uint64_t slice_hend(const char *buf) {
   return h;
 }
 
+/* A known header end stores framing facts. While that end is unknown
+   the three words are the scan cursor: te and sawCL carry bit 63, and
+   cl is the content-length accumulator. An owed status before the
+   headers finish still stores zeros, and those cases do not call this. */
 static void slice_fr(const char *buf, uint64_t *te, uint64_t *sawCL, uint64_t *cl) {
   muro__slice sl = sl_of(buf);
   uint64_t hend = slice_hend(buf);
   http_step_HSt hs;
-  if (hend == 0) {
-    *te = 0;
-    *sawCL = 0;
-    *cl = 0;
-    return;
-  }
   muro_http_reset();
   hs = http_step_scan(sl);
-  *te = http_step_teWhen(hend, hs, sl);
-  *sawCL = http_step_sawCLWhen(hend, hs, sl);
-  *cl = http_step_clWhen(hend, hs, sl);
+  if (hend == 0) {
+    *te = http_step_packCur(hs, sl.n);
+    *sawCL = http_step_packFl(hs);
+    *cl = http_step_scanCL(hs);
+  } else {
+    *te = http_step_teWhen(hend, hs, sl);
+    *sawCL = http_step_sawCLWhen(hend, hs, sl);
+    *cl = http_step_clWhen(hend, hs, sl);
+  }
   muro_http_reset();
 }
 
@@ -763,7 +767,10 @@ static int decide(int kind, int fact, const char *buf, uint64_t max_body, uint64
   }
   if ((kind == DEC_REPLY || kind == DEC_OWE || (kind == DEC_MORE && fact == MURO_STEP_BYTES)))
     hend = slice_hend(buf);
-  if (hend) slice_fr(buf, &te, &sawCL, &cl);
+  /* A parked read with the headers still open carries the cursor.
+     A finished block carries the framing facts. An owed status
+     before the headers finish keeps the zeros set above. */
+  if (hend || (kind == DEC_MORE && fact == MURO_STEP_BYTES)) slice_fr(buf, &te, &sawCL, &cl);
   if (check_shape(kind, &o, bk, &b, code, word, left, wake, keep, hend, te, sawCL, cl, name) < 0) {
     box_free(&b);
     return -1;
@@ -1419,7 +1426,8 @@ static int clocks(void) {
   idle = (uint64_t)b.st.idle_ms;
   set_clock(&b, 1000, 424242);
   if (step_both(&b, &st, MURO_STEP_BYTES, LINE, 0, 0, &o, &bk, "line-keep") < 0 ||
-      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, 424242, 0, 0, 0, 0, 0,  "line-keep") < 0) {
+      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, 424242, 0, slice_hend(LINE), slice_te(LINE),
+                  slice_sawCL(LINE), slice_cl(LINE), "line-keep") < 0) {
     box_free(&b);
     return -1;
   }
@@ -1429,7 +1437,8 @@ static int clocks(void) {
   st = http_step_readSt();
   set_clock(&b, 1000, 0);
   if (step_both(&b, &st, MURO_STEP_BYTES, LINE, 0, 0, &o, &bk, "line-arm") < 0 ||
-      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, armed(1000, 0, idle), 0, 0, 0, 0, 0,  "line-arm") < 0) {
+      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, armed(1000, 0, idle), 0, slice_hend(LINE),
+                  slice_te(LINE), slice_sawCL(LINE), slice_cl(LINE), "line-arm") < 0) {
     box_free(&b);
     return -1;
   }
@@ -1586,7 +1595,8 @@ static int pipeline(void) {
   }
   if (step_both(&b, &st, MURO_STEP_WROTE, NULL, (uint64_t)seen.len, (uint64_t)seen.len, &o, &bk,
                 "pipe-partial") < 0 ||
-      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, armed(1000, 0, 60000), 0, 0, 0, 0, 0,  "pipe-partial") < 0) {
+      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, armed(1000, 0, 60000), 0, slice_hend(LINE),
+                  slice_te(LINE), slice_sawCL(LINE), slice_cl(LINE), "pipe-partial") < 0) {
     box_free(&b);
     return -1;
   }
@@ -1899,7 +1909,8 @@ static int leftover_append(void) {
   }
   if (step_both(&b, &st, MURO_STEP_WROTE, NULL, (uint64_t)seen.len, (uint64_t)seen.len, &o, &bk,
                 "left-more") < 0 ||
-      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, armed(1000, 0, 60000), 0, 0, 0, 0, 0,  "left-more") < 0) {
+      check_shape(DEC_MORE, &o, bk, &b, 0, NULL, 0, armed(1000, 0, 60000), 0, slice_hend(LINE),
+                  slice_te(LINE), slice_sawCL(LINE), slice_cl(LINE), "left-more") < 0) {
     box_free(&b);
     return -1;
   }
@@ -3580,6 +3591,31 @@ static int cont_cases(void) {
   return 0;
 }
 
+/* sawLine parks the scan cursor on LINE. A later peer FIN of that
+   same nonempty buffer owes 400 and clears te, sawCL, and cl.
+   Mirrors parked-peer. fin-partial is a fresh read, not this path. */
+static int parked_peer(void) {
+  Box b;
+  StepOut o;
+  http_step_Out first;
+  http_step_Out bk;
+  http_step_St st;
+  uint64_t wake = armed(1000, 0, 60000);
+  if (decide(DEC_MORE, MURO_STEP_BYTES, LINE, 10, 0, NULL, 0, wake, 0, "parked-peer-line", &b,
+             &first, NULL) < 0)
+    return -1;
+  st = http_step_take(first);
+  if (feed_kept(&b, &st, MURO_STEP_PEER_CLOSED, LINE, 0, &o, &bk, "parked-peer") < 0 ||
+      check_shape(DEC_OWE, &o, bk, &b, 400, "malformed", 0, 0, 1, 0, 0, 0, 0, "parked-peer") < 0 ||
+      hend_agree(NULL, &b.bk, bk, 0, "parked-peer") < 0 ||
+      facts_agree(NULL, &b.bk, bk, 0, 0, 0, "parked-peer") < 0) {
+    box_free(&b);
+    return -1;
+  }
+  box_free(&b);
+  return 0;
+}
+
 int main(void) {
   uint64_t wake = 61000;
   if (decide(DEC_MORE, MURO_STEP_ACCEPTED, "", 10, 0, NULL, 0, wake, 0, "accept", NULL, NULL,
@@ -3631,6 +3667,7 @@ int main(void) {
   if (decide(DEC_OWE, MURO_STEP_PEER_CLOSED, LINE, 10, 400, "malformed", 0, 0, 1, "fin-partial",
              NULL, NULL, NULL) < 0)
     return 1;
+  if (parked_peer() < 0) return 1;
   if (decide(DEC_OWE, MURO_STEP_PEER_CLOSED, TOO_BIG, 10, 400, "malformed", 0, 0, 1, "fin-oversize",
              NULL, NULL, NULL) < 0)
     return 1;
