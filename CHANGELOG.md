@@ -36,12 +36,13 @@
   only, after the blank line, so it does not read a Content-Length
   body. An empty field name (`: v`) is now 400 here; Bandit and Cowboy
   still answer 200 to that request. On the C book host, emitted by
-  muro 0.22.53 (the C emitter is the 0.22.50 one; this repo still
-  pins 0.22.34 and commits that image), a keep-alive GET moved from
-  7,996 to 9,284 instructions per request (mean of 3 reps of 200k,
+  muro 0.22.53 (the C emitter is the 0.22.50 one; that image was
+  committed while the pin was 0.22.34, and this repo now pins
+  0.22.54), a keep-alive GET moved from 7,996 to 9,284 instructions
+  per request (mean of 3 reps of 200k,
   `-O2 -g -fno-omit-frame-pointer`). The 8,000 gate is the cost of
   walking the header once after the blank line. `c/test_step_slice`
-  still agrees with the handwritten step (book-cmp 10971).
+  still agrees with the handwritten step (book-cmp 10974).
 - Pin muro `0.22.34` from Hex (`{:muro, "~> 0.22.34"}` in
   `mix.exs`, `muro: "0.22.34"` in `muro.exs`), the unboxed C enums
   from [murolang/muro#296](https://github.com/murolang/muro/pull/296),

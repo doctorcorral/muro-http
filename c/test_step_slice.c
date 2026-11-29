@@ -3591,6 +3591,31 @@ static int cont_cases(void) {
   return 0;
 }
 
+/* sawLine parks the scan cursor on LINE. A later peer FIN of that
+   same nonempty buffer owes 400 and clears te, sawCL, and cl.
+   Mirrors parked-peer. fin-partial is a fresh read, not this path. */
+static int parked_peer(void) {
+  Box b;
+  StepOut o;
+  http_step_Out first;
+  http_step_Out bk;
+  http_step_St st;
+  uint64_t wake = armed(1000, 0, 60000);
+  if (decide(DEC_MORE, MURO_STEP_BYTES, LINE, 10, 0, NULL, 0, wake, 0, "parked-peer-line", &b,
+             &first, NULL) < 0)
+    return -1;
+  st = http_step_take(first);
+  if (feed_kept(&b, &st, MURO_STEP_PEER_CLOSED, LINE, 0, &o, &bk, "parked-peer") < 0 ||
+      check_shape(DEC_OWE, &o, bk, &b, 400, "malformed", 0, 0, 1, 0, 0, 0, 0, "parked-peer") < 0 ||
+      hend_agree(NULL, &b.bk, bk, 0, "parked-peer") < 0 ||
+      facts_agree(NULL, &b.bk, bk, 0, 0, 0, "parked-peer") < 0) {
+    box_free(&b);
+    return -1;
+  }
+  box_free(&b);
+  return 0;
+}
+
 int main(void) {
   uint64_t wake = 61000;
   if (decide(DEC_MORE, MURO_STEP_ACCEPTED, "", 10, 0, NULL, 0, wake, 0, "accept", NULL, NULL,
@@ -3642,6 +3667,7 @@ int main(void) {
   if (decide(DEC_OWE, MURO_STEP_PEER_CLOSED, LINE, 10, 400, "malformed", 0, 0, 1, "fin-partial",
              NULL, NULL, NULL) < 0)
     return 1;
+  if (parked_peer() < 0) return 1;
   if (decide(DEC_OWE, MURO_STEP_PEER_CLOSED, TOO_BIG, 10, 400, "malformed", 0, 0, 1, "fin-oversize",
              NULL, NULL, NULL) < 0)
     return 1;
