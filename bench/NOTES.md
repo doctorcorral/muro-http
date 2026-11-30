@@ -918,8 +918,8 @@ the 1-minute average up.
 | book | 3 | 189695.84 | 679 | 1796 | 0 | 0 | 10.79 6.96 6.51 |
 | book | median | 204883.62 | 565 | 1199 | 0 | 0 | |
 
-Book run 3 is the low one. It is the middle of the three, so
-it is not the median. The median is run 2.
+Book run 3 (189695.84) is the lowest of the three. The median
+is run 2 (204883.62).
 
 ### Sitting B — book first, then C
 
