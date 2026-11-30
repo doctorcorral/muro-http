@@ -873,4 +873,99 @@ Close errors per run, kqueue / 4: c=1 0/0/0, c=8 0/0/0, c=32 0/0/0, c=128 0/0/0.
 | keepalive | 128 | 3 | 165953.41 | 769 | 840 | 0 | 0 | 0 | 0 | 0 | 0 |
 | keepalive | 128 | median | 165943.21 | 769 | 835 | 0 | 0 | 0 | 0 | 0 | 0 |
 
+## Book host after muro 0.22.63 — omarzo, 2026-11-30
+
+Keep-alive GET `/`, concurrency 128, 4 workers, epoll.
+`bench/loadgen`, not `ab`. Build is the repo default `OPT=-O2`.
+Governor `powersave`, left unchanged. Server pinned with
+`taskset -c 0-3`, loadgen with `taskset -c 4-7`. One warmup
+`--duration 2` is discarded, then three measured `--duration 5`
+runs. The median is the middle rps. Errors and non2xx are 0 on
+every warmup and every measured run. `plug1` had a tmux session
+and was not attached to. No `wrk`, `loadgen`, or other
+muro-hello / muro_plug bench was running before either sitting.
+
+```
+./c/muro-hello --bind 127.0.0.1 --port 18463 --max-connections 1024 --idle-ms 60000 --workers 4 --wait epoll
+./c/muro-hello-book --bind 127.0.0.1 --port 18463 --max-connections 1024 --idle-ms 60000 --workers 4 --wait epoll
+taskset -c 4-7 ./bench/loadgen --host 127.0.0.1 --port 18463 --concurrency 128 --duration 2 --mode keepalive
+taskset -c 4-7 ./bench/loadgen --host 127.0.0.1 --port 18463 --concurrency 128 --duration 5 --mode keepalive
+```
+
+The server log on both binaries is `workers 4 reuseport` and
+`wait epoll`. Host: Linux omarzo 7.2.5-3-omarchy, x86_64.
+The C image body sha256 is the 0.22.54 image. Only the
+generated stamp moved to 0.22.63, so this is the first full
+rps A/B of the #33 class-scan book against the handwritten
+server.
+
+### Sitting A — C first, then book
+
+Start 2026-11-30T13:17:14-06:00. 1-minute load average at start
+2.78 (5-minute 5.21, 15-minute 5.95). The bench itself drives
+the 1-minute average up.
+
+| server | run | req/s | p50 µs | p99 µs | errors | non2xx | loadavg at start |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| C | warmup | 233407.09 | 538 | 1191 | 0 | 0 | discarded |
+| C | 1 | 235240.50 | 468 | 1165 | 0 | 0 | 2.71 5.16 5.93 |
+| C | 2 | 235108.56 | 486 | 1156 | 0 | 0 | 5.14 5.62 6.07 |
+| C | 3 | 234069.37 | 521 | 1188 | 0 | 0 | 7.13 6.03 6.20 |
+| C | median | 235108.56 | 486 | 1156 | 0 | 0 | |
+| book | warmup | 208656.84 | 605 | 1261 | 0 | 0 | discarded |
+| book | 1 | 207107.98 | 601 | 1236 | 0 | 0 | 9.51 6.58 6.38 |
+| book | 2 | 204883.62 | 565 | 1199 | 0 | 0 | 10.43 6.82 6.46 |
+| book | 3 | 189695.84 | 679 | 1796 | 0 | 0 | 10.79 6.96 6.51 |
+| book | median | 204883.62 | 565 | 1199 | 0 | 0 | |
+
+Book run 3 (189695.84) is the lowest of the three. The median
+is run 2 (204883.62).
+
+### Sitting B — book first, then C
+
+Start 2026-11-30T13:19:24-06:00. 1-minute load average at start
+2.57 (5-minute 5.29, 15-minute 5.96).
+
+| server | run | req/s | p50 µs | p99 µs | errors | non2xx | loadavg at start |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| book | warmup | 210429.57 | 655 | 1246 | 0 | 0 | discarded |
+| book | 1 | 208826.03 | 562 | 1279 | 0 | 0 | 3.88 5.52 6.03 |
+| book | 2 | 208877.85 | 563 | 1249 | 0 | 0 | 6.29 6.00 6.18 |
+| book | 3 | 210409.44 | 540 | 1174 | 0 | 0 | 7.71 6.29 6.28 |
+| book | median | 208877.85 | 563 | 1249 | 0 | 0 | |
+| C | warmup | 230883.62 | 478 | 1331 | 0 | 0 | discarded |
+| C | 1 | 229601.36 | 498 | 1220 | 0 | 0 | 8.46 6.47 6.34 |
+| C | 2 | 229539.89 | 541 | 1271 | 0 | 0 | 16.83 8.24 6.91 |
+| C | 3 | 227993.20 | 506 | 1166 | 0 | 0 | 17.32 8.49 7.00 |
+| C | median | 229539.89 | 541 | 1271 | 0 | 0 | |
+
+The book's three runs agree. The C runs agree with each other
+and sit a little under sitting A, while the 1-minute load
+average is higher because the book block just ran.
+
+### Comparison
+
+Pre-#33 published figures: book median 164018 rps (CHANGELOG,
+keep-alive GET, c=128, workers 4) and handwritten C about
+211k rps. That rps sitting's 1-minute load was often 14–29.
+These two sittings start near 2.6–2.8, so the absolute rates
+are higher for both servers.
+
+On sitting B the book median is 208877.85 rps and C is
+229539.89 rps (book/C = 0.910). On sitting A the book median
+is 204883.62 rps and C is 235108.56 rps (book/C = 0.871).
+Each server's first-block median is book 208877.85 against
+C 235108.56 (0.888). The published pair was about
+164018/211000, or 0.777.
+
+The C bodies did not change, so the book did not get faster
+by a new emitter. The old 164k figure was taken under heavier
+load, before the #33 class-scan image had an rps A/B. The
+gap that remains is `http_step_stepFact` against the
+handwritten step, the scan cache, and the step memo. Both
+hosts still call `classify` once for admission. No book, adapter,
+or image-use change is in this pin. A further cut needs a
+muro emitter change. That waits for Muro.IR. This repo does
+not add an EmitC special case.
+
 

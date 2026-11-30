@@ -22,7 +22,7 @@ defmodule MuroHttp.FamilyTest do
   # not a bound on live connections and it is not the Agda proof.
   test "mix muro.check accepts reply order, a free accept, and one drained turn" do
     assert {:ok, text, ""} = Muro.CLI.Check.run(["priv/muro/http/family.muro"])
-    assert text =~ "Muro v0.22.54\n"
+    assert text =~ "Muro v0.22.63\n"
     assert text =~ "family conns: turn per key of Act\n"
     assert text =~ "temporal drained: holds in 3 reachable states, 3 transitions\n"
     assert text =~ "temporal reply-order: holds in 3721 reachable states, 10521 transitions\n"
@@ -87,6 +87,38 @@ defmodule MuroHttp.FamilyTest do
                {:peer, 3, {:send, :ok}},
                {:resolved, 3}
              ])
+  end
+
+  # This family is not marked `may revert`. snapshot/1 lists live
+  # rows in creation order and does not keep a withdrawn row.
+  # An open accept holds the later reply. Withdrawing that reply
+  # drops it. Resolving the accept leaves no live row, so the
+  # snapshot is empty.
+  test "snapshot lists an open row and a held row, then is empty once both have left" do
+    state = Conns.new()
+    assert [] = Conns.snapshot(state)
+    assert {:open, opened, state} = Conns.arrive(state, "a", :accept, 0)
+    assert {:held, held, state} = Conns.arrive(state, "a", :reply, 1)
+
+    assert [
+             %{id: opened, key: "a", kind: :accept, index: 0, phase: :open},
+             %{
+               id: held,
+               key: "a",
+               kind: :reply,
+               index: 1,
+               phase: :held,
+               waiting_on: %{kinds: [:accept], ids: [opened]}
+             }
+           ] == Conns.snapshot(state)
+
+    assert {:ok, [], state} = Conns.withdraw(state, held)
+
+    assert [%{id: opened, key: "a", kind: :accept, index: 0, phase: :open}] ==
+             Conns.snapshot(state)
+
+    assert {:ok, [], state} = Conns.resolved(state, opened)
+    assert [] = Conns.snapshot(state)
   end
 
   test "a held reply takes no session step, and withdrawing it does not open one" do
