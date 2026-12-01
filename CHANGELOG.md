@@ -2,6 +2,24 @@
 
 ## 0.1.0-dev — unreleased
 
+- Pin muro `0.22.71` (`{:muro, "~> 0.22.71"}` in `mix.exs`,
+  `muro: "0.22.71"` in `muro.exs`; `mix.lock` names Hex `0.22.71`)
+  and regenerate every book. That release adds Muro.IR/EmitC, the
+  in-place twins with the literal-fold table, and loop-fold fusion.
+  The header stamp is 0.22.71. The C bodies of `request`, `conn`,
+  and `step_slice` change (fold fusion); `FamilyFsm` drops four
+  unreachable `landed`/`stepped` fallback clauses; the other bodies
+  keep their 0.22.63 text. `mix test` passes (207), `make c-check` passes, and
+  `c/test_conformance.py` passes on `muro-hello` and
+  `muro-hello-book`. On omarzo, keep-alive GET `/`, c=128, workers 4,
+  epoll, `OPT=-O2`, `taskset` 0–3 / 4–7, governor `powersave`,
+  warmup discarded, three 5 s runs per sitting, three rotated
+  sittings: book 207001 rps against 207161 rps for the 0.22.63 book
+  built from main, handwritten C 232470 rps (book/C 0.891). The
+  step_book gap did not close: fold fusion is within run noise on
+  this path. Errors and non2xx were 0. See `bench/NOTES.md`.
+- Add `.gitattributes` so GitHub Linguist stops counting the
+  Python test, bench, and book-check helpers in the Languages bar.
 - Refactor the README around a quick start and the published
   23 November 2026 comparison on omarzo. The long core, host,
   example, emit, and check sections move to `docs/`.

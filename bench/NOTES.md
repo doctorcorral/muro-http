@@ -968,4 +968,49 @@ or image-use change is in this pin. A further cut needs a
 muro emitter change. That waits for Muro.IR. This repo does
 not add an EmitC special case.
 
+## Book host after muro 0.22.71 — omarzo, 2026-12-01
 
+Pin moved from 0.22.63 to 0.22.71 (Muro.IR/EmitC, in-place twins and
+the literal-fold table, loop-fold fusion). Every book regenerated.
+`c/generated/{request,conn,step_slice}.c` change body (about 470, 470
+and 800 changed lines); the other C and Elixir bodies change only
+the stamp, except `FamilyFsm`, which drops four unreachable
+fallback clauses. `mix test` 207 passed, `make c-check` passed,
+`c/test_conformance.py` 71 passed on `muro-hello` and on
+`muro-hello-book`.
+
+Same method as the 0.22.63 section: keep-alive GET `/`, c=128,
+4 workers, epoll, `OPT=-O2`, governor `powersave`, `taskset -c 0-3`
+server / `-c 4-7` loadgen, one `--duration 2` warmup discarded, three
+`--duration 5` runs, 127.0.0.1 port 18471, 20 s idle between
+servers. The 0.22.63 book (`old_book`) was built from `origin/main`
+(`a6770fc`) in a second worktree and run in the same sittings, so the
+comparison is not across days. Three sittings, server order rotated
+(C, old, new / new, old, C / old, C, new). Errors and non2xx 0 on
+every run. 1-minute load at start 3.4–11.1; it climbs while the
+bench runs.
+
+| sitting | server | run 1 | run 2 | run 3 | median rps | p50 µs | p99 µs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | C (0.22.71 tree) | 235218.91 | 233724.11 | 232826.23 | 233724.11 | 524 | 1098 |
+| 1 | old book (0.22.63) | 210471.51 | 209692.32 | 207304.28 | 209692.32 | 553 | 1121 |
+| 1 | new book (0.22.71) | 212995.20 | 211965.82 | 202770.69 | 211965.82 | 582 | 1188 |
+| 2 | new book | 210714.71 | 207001.00 | 204473.81 | 207001.00 | 587 | 1220 |
+| 2 | old book | 206364.05 | 204784.09 | 201706.32 | 204784.09 | 584 | 1174 |
+| 2 | C | 235177.53 | 231249.15 | 227572.57 | 231249.15 | 491 | 1031 |
+| 3 | old book | 209633.55 | 207161.34 | 203624.95 | 207161.34 | 653 | 1044 |
+| 3 | C | 232470.01 | 229542.18 | 225088.16 | 229542.18 | 511 | 1121 |
+| 3 | new book | 210550.98 | 206848.26 | 204114.15 | 206848.26 | 568 | 1152 |
+
+Pooled over the nine measured runs per server: C median 232470.01
+rps, old book 207161.34, new book 207001.00. Book/C is 0.891 for
+both books (gap 10.9%). Per-sitting book/C: new 0.907, 0.895, 0.901;
+old 0.897, 0.886, 0.903. A first pair of sittings against the 0.22.63
+C binary, new book only, gave book/C 0.874 (C first, book 204441.91
+vs C 232961.21) and 0.925 (book first, 210199.72 vs 227328.07).
+
+The ~9–11% `step_book` gap did not close. Fold fusion, the literal-fold
+table, and the in-place twins change the emitted C, but the pooled
+medians of the new and old book differ by 0.08%, inside the run
+noise. The gap is `http_step_stepFact` against the handwritten step,
+the scan cache, and the step memo; none of those moved.
