@@ -33,6 +33,7 @@ c/muro-stream
 __pycache__/
 *.o
 c/conn.patched.c
+c/step_slice.patched.c
 fuzz/step_fuzz
 fuzz/work/
 

@@ -968,4 +968,101 @@ or image-use change is in this pin. A further cut needs a
 muro emitter change. That waits for Muro.IR. This repo does
 not add an EmitC special case.
 
+## Book host after muro 0.22.71 — omarzo, 2026-12-01
 
+Pin moved from 0.22.63 to 0.22.71 (Muro.IR/EmitC, in-place twins and
+the literal-fold table, loop-fold fusion). Every book regenerated.
+`c/generated/{request,conn,step_slice}.c` change body (about 470, 470
+and 800 changed lines); the other C and Elixir bodies change only
+the stamp, except `FamilyFsm`, which drops four unreachable
+fallback clauses. `mix test` 207 passed, `make c-check` passed,
+`c/test_conformance.py` 71 passed on `muro-hello` and on
+`muro-hello-book`.
+
+Same method as the 0.22.63 section: keep-alive GET `/`, c=128,
+4 workers, epoll, `OPT=-O2`, governor `powersave`, `taskset -c 0-3`
+server / `-c 4-7` loadgen, one `--duration 2` warmup discarded, three
+`--duration 5` runs, 127.0.0.1 port 18471, 20 s idle between
+servers. The 0.22.63 book (`old_book`) was built from `origin/main`
+(`a6770fc`) in a second worktree and run in the same sittings, so the
+comparison is not across days. Three sittings, server order rotated
+(C, old, new / new, old, C / old, C, new). Errors and non2xx 0 on
+every run. 1-minute load at start 3.4–11.1; it climbs while the
+bench runs.
+
+| sitting | server | run 1 | run 2 | run 3 | median rps | p50 µs | p99 µs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | C (0.22.71 tree) | 235218.91 | 233724.11 | 232826.23 | 233724.11 | 524 | 1098 |
+| 1 | old book (0.22.63) | 210471.51 | 209692.32 | 207304.28 | 209692.32 | 553 | 1121 |
+| 1 | new book (0.22.71) | 212995.20 | 211965.82 | 202770.69 | 211965.82 | 582 | 1188 |
+| 2 | new book | 210714.71 | 207001.00 | 204473.81 | 207001.00 | 587 | 1220 |
+| 2 | old book | 206364.05 | 204784.09 | 201706.32 | 204784.09 | 584 | 1174 |
+| 2 | C | 235177.53 | 231249.15 | 227572.57 | 231249.15 | 491 | 1031 |
+| 3 | old book | 209633.55 | 207161.34 | 203624.95 | 207161.34 | 653 | 1044 |
+| 3 | C | 232470.01 | 229542.18 | 225088.16 | 229542.18 | 511 | 1121 |
+| 3 | new book | 210550.98 | 206848.26 | 204114.15 | 206848.26 | 568 | 1152 |
+
+Pooled over the nine measured runs per server: C median 232470.01
+rps, old book 207161.34, new book 207001.00. Book/C is 0.891 for
+both books (gap 10.9%). Per-sitting book/C: new 0.907, 0.895, 0.901;
+old 0.897, 0.886, 0.903. A first pair of sittings against the 0.22.63
+C binary, new book only, gave book/C 0.874 (C first, book 204441.91
+vs C 232961.21) and 0.925 (book first, 210199.72 vs 227328.07).
+
+The ~9–11% `step_book` gap did not close. Fold fusion, the literal-fold
+table, and the in-place twins change the emitted C, but the pooled
+medians of the new and old book differ by 0.08%, inside the run
+noise. The gap is `http_step_stepFact` against the handwritten step,
+the scan cache, and the step memo; none of those moved.
+
+## Book host after muro 0.22.72 — omarzo, 2026-12-01
+
+Pin moved from 0.22.71 to 0.22.72 (C emit no longer depends on the
+BEAM scheduler count). Every book regenerated. The temporary
+`ELIXIR_ERL_OPTIONS=+S 8:8` pin on the CI check job and in
+`scripts/check-books.sh` is dropped. Emission under `+S 1:1` and
+`+S 8:8` produces the same C. `mix test` 207 passed, `make c-check`
+passed, `c/test_conformance.py` 71 passed on `muro-hello` and on
+`muro-hello-book`.
+
+The `step_book` path now binds header end, method, and version once
+per buffer (`statusHe`, `policyHs`, `onStatus`). `onBufV` is the
+clock-free read; `onBuf` stamps the adapter wake afterwards.
+`c/step_slice_memo.c` is a 4-slot memo over `onBufV`, the same
+pattern as handwritten `step_memo.c`. `c/step_book.c` skips a second
+`host_in_reset`/`host_in_capture` when `prepare_in` already captured
+this buffer, copies live fields in `load_http` instead of clearing
+the whole `BookStep`, and marks the cold paths `cold, noinline`.
+
+Same method as the 0.22.71 section: keep-alive GET `/`, c=128,
+4 workers, epoll, `OPT=-O2`, governor `powersave`, `taskset -c 0-3`
+server / `-c 4-7` loadgen, one `--duration 2` warmup discarded, three
+`--duration 5` runs, 127.0.0.1 port 18471, 20 s idle between
+servers. Three sittings, server order rotated (C, book, nomemo /
+book, nomemo, C / nomemo, C, book). The no-memo binary is the same
+tree with unpatched `step_slice.c` and without `step_slice_memo.o`.
+Errors and non2xx 0 on every run (27 measured runs). 1-minute load
+at start 0.59; it climbs while the bench runs. p50 and p99 are from
+the median run.
+
+| sitting | server | run 1 | run 2 | run 3 | median rps | p50 µs | p99 µs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | C (handwritten) | 235927.83 | 229370.85 | 224591.36 | 229370.85 | 515 | 1151 |
+| 1 | book (opt + memo) | 237619.15 | 232165.37 | 229532.79 | 232165.37 | 498 | 1080 |
+| 1 | book, no memo | 211930.23 | 208239.70 | 205393.52 | 208239.70 | 587 | 1197 |
+| 2 | C | 234185.13 | 228935.63 | 226247.50 | 228935.63 | 516 | 1128 |
+| 2 | book (opt + memo) | 236481.61 | 229345.26 | 228388.24 | 229345.26 | 508 | 1183 |
+| 2 | book, no memo | 213404.04 | 209509.80 | 206759.90 | 209509.80 | 568 | 1199 |
+| 3 | C | 234972.81 | 229979.01 | 224876.07 | 229979.01 | 501 | 1105 |
+| 3 | book (opt + memo) | 234669.47 | 229670.87 | 225514.39 | 229670.87 | 505 | 1097 |
+| 3 | book, no memo | 212740.05 | 208600.76 | 205398.24 | 208600.76 | 574 | 1223 |
+
+Pooled over the nine measured runs per server: C median 229370.85
+rps, book with the memo 229670.87, book without the memo 208600.76.
+Book/C is 1.001 with the memo and 0.909 without it. Per-sitting
+book/C: 1.012, 1.002, 0.999. Nomemo/C: 0.908, 0.915, 0.907.
+
+The repeated keep-alive GET `/` hello path is at parity with
+handwritten C. The 4-slot memo on `http_step_onBufV` closes the
+old ~11% gap (0.891 at 0.22.71). Without the memo, the `step.muro`
+hoist and adapter trims alone move the book from 0.891× to 0.909×.

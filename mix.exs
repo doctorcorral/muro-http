@@ -22,7 +22,7 @@ defmodule MuroHttp.MixProject do
 
   defp deps do
     [
-      {:muro, "~> 0.22.63"}
+      {:muro, "~> 0.22.72"}
     ]
   end
 
