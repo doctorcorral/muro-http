@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.1.0-dev — unreleased
+## 0.1.0 — 2026-12-01
 
+- Release `0.1.0`. The library version is `0.1.0`.
 - Refactor the README around a quick start and the published
   23 November 2026 comparison on omarzo. The long core, host,
   example, emit, and check sections move to `docs/`.

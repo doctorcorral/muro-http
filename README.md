@@ -17,7 +17,7 @@
 The books classify the request, step the connection, admit work, and
 render the response bytes. A C host owns the sockets and dispatches
 each accepted request to a handler. This repository is a separate
-library, version `0.1.0-dev`; it is not part of muro's standard
+library, version `0.1.0`; it is not part of muro's standard
 library and it is not a book inside [murolang/muro](https://github.com/murolang/muro).
 It pins muro `0.22.63` (`{:muro, "~> 0.22.63"}` in `mix.exs`,
 `muro: "0.22.63"` in `muro.exs`). That release is on Hex.
