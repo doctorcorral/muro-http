@@ -117,14 +117,7 @@ jobs:
       # the cache was evicted between plan and here, type-check
       # again in this job. --skip-check still compares every
       # committed target.
-      # muro 0.22.71 C emit depends on the BEAM scheduler count
-      # (1–6, 8, and 16 each produce a different body for request.c,
-      # conn.c, and step_slice.c). Pin 8 to match omarzo, where the
-      # committed image was generated. Drop this once emit is
-      # deterministic.
       - name: Check books and generated modules
-        env:
-          ELIXIR_ERL_OPTIONS: "+S 8:8"
         run: |
           if [ "${{ steps.books-cache.outputs.cache-hit }}" = "true" ]; then
             echo "Book typecheck cache hit; comparing generated files."

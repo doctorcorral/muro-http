@@ -2,31 +2,30 @@
 
 ## 0.1.0-dev — unreleased
 
-- Pin muro `0.22.71` (`{:muro, "~> 0.22.71"}` in `mix.exs`,
-  `muro: "0.22.71"` in `muro.exs`; `mix.lock` names Hex `0.22.71`)
-  and regenerate every book. That release adds Muro.IR/EmitC, the
-  in-place twins with the literal-fold table, and loop-fold fusion.
-  The header stamp is 0.22.71. The C bodies of `request`, `conn`,
-  and `step_slice` change (fold fusion); `FamilyFsm` drops four
-  unreachable `landed`/`stepped` fallback clauses; the other bodies
-  keep their 0.22.63 text. `mix test` passes (207), `make c-check` passes, and
-  `c/test_conformance.py` passes on `muro-hello` and
-  `muro-hello-book`. On omarzo, keep-alive GET `/`, c=128, workers 4,
-  epoll, `OPT=-O2`, `taskset` 0–3 / 4–7, governor `powersave`,
-  warmup discarded, three 5 s runs per sitting, three rotated
-  sittings: book 207001 rps against 207161 rps for the 0.22.63 book
-  built from main, handwritten C 232470 rps (book/C 0.891). The
-  step_book gap did not close: fold fusion is within run noise on
-  this path. Errors and non2xx were 0. See `bench/NOTES.md`.
+- Pin muro `0.22.72` (`{:muro, "~> 0.22.72"}` in `mix.exs`,
+  `muro: "0.22.72"` in `muro.exs`; `mix.lock` names Hex `0.22.72`)
+  and regenerate every book. That release makes C emit independent
+  of the BEAM scheduler count, so the temporary `+S 8:8` pin on the
+  CI check job and in `scripts/check-books.sh` is dropped. The
+  header stamp is 0.22.72. Emission under `+S 1:1` and `+S 8:8`
+  produces the same C. `mix test` passes (207), `make c-check`
+  passes, and `c/test_conformance.py` passes 71/71 on `muro-hello`
+  and `muro-hello-book`.
+- Close the keep-alive `step_book` gap to handwritten C. `step.muro`
+  binds header end, method, and version once per buffer, and
+  `onBufV` is the clock-free read verdict. `c/step_slice_memo.c`
+  remembers that verdict the way `step_memo.c` remembers the
+  handwritten step. `c/step_book.c` skips a second capture when
+  `prepare_in` already ran, drops the full `BookStep` memset, and
+  marks cold paths `noinline`. On omarzo, keep-alive GET `/`,
+  c=128, workers 4, epoll, `OPT=-O2`, `taskset` 0–3 / 4–7,
+  governor `powersave`, warmup discarded, three 5 s runs per
+  sitting, three rotated sittings (27 runs, errors and non2xx 0):
+  handwritten C 229371 rps, book with the memo 229671 rps
+  (book/C 1.001), book without the memo 208601 rps (0.909). See
+  `bench/NOTES.md`.
 - Add `.gitattributes` so GitHub Linguist stops counting the
   Python test, bench, and book-check helpers in the Languages bar.
-- Pin `ELIXIR_ERL_OPTIONS=+S 8:8` on the CI `mix muro.gen --check`
-  step. muro 0.22.71 C emit for `request.c`, `conn.c`, and
-  `step_slice.c` depends on the BEAM scheduler count (1–6, 8, and
-  16 each produce a different body). The committed image was
-  generated on omarzo with 8 schedulers. GitHub-hosted runners
-  have 4, so an unpinned check failed. Local `mix muro.gen` on a
-  machine that is not 8-wide must use the same `+S 8:8`.
 
 - Refactor the README around a quick start and the published
   23 November 2026 comparison on omarzo. The long core, host,

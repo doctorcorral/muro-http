@@ -44,10 +44,3 @@ contains `request.muro`. Do not also link `request.o`. `conn.o`
 emits `not`, `and`, and `or` because it imports `std:bool.muro`. A
 book linked beside it must not import that book. `decide.muro` and
 `route.muro` do not.
-
-When regenerating C targets with muro 0.22.71, set
-`ELIXIR_ERL_OPTIONS="+S 8:8"`. Emit for `request.c`, `conn.c`, and
-`step_slice.c` currently depends on the BEAM scheduler count, and
-the committed image is the 8-scheduler body (omarzo). `mix muro.gen
---check` on a 4- or 16-wide VM will otherwise report those files
-as differing.
