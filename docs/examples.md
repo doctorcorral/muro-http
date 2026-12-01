@@ -111,8 +111,10 @@ including port 0. SIGINT and SIGTERM drain and exit 0.
 
 `examples/hello/hello.c` is a second server on `c/muro_http.h`.
 `make` builds `c/muro-hello`. It does not link SQLite. GET answers
-`hello\n`. `POST /` answers that same static `hello\n`, so a bench can compare that body with other servers. Any other POST still echoes the body. A buffered body is the bytes
-already in `req->body`. A streamed body is read with
+`hello\n`. `POST /` answers that same static `hello\n`, so a bench
+can compare that body with other servers. Any other POST still
+echoes the body. A buffered body is the bytes already in
+`req->body`. A streamed body is read with
 `muro_http_body_read` into a buffer that outlives the handler, and
 that echo is the response. The connection can stay up.
 PUT, DELETE, OPTIONS, PATCH, and HEAD are 405 `method\n`. HEAD

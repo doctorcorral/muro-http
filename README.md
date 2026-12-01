@@ -43,10 +43,12 @@ curl -i http://127.0.0.1:8080/
 ```
 
 `GET` any path returns `hello\n` with `Content-Type: text/plain`.
-`POST /` returns that same static body, so a bench can compare it
-with other servers. `POST /echo` echoes the request body. Other
-methods are 405. SIGINT and SIGTERM drain in-flight requests and
-exit 0.
+`POST /` returns that same static `hello\n`. Any other `POST` path,
+such as `POST /echo`, echoes the body. `PUT`, `DELETE`, `OPTIONS`,
+`PATCH`, and `HEAD` reach the handler and get 405. Unknown methods
+(`TRACE`, lowercase `get`, and the rest) are 501 from the host and
+do not reach the handler. SIGINT and SIGTERM drain in-flight
+requests and exit 0.
 
 `./c/muro-hello --help` lists the flags. Defaults are bind
 `127.0.0.1`, port 8080, 1 worker, 128 connections, 5 s idle, and an
@@ -58,15 +60,17 @@ The same flags are also read from `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 variables in `--help`.
 
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
-`GET /feed`, `POST /posts`, SQLite, JWT), and `c/muro-stream`, which
-pulls chunked and known-length bodies. Those servers are documented
-in [docs/examples.md](docs/examples.md).
+`GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT), and
+`c/muro-stream`, which pulls chunked and known-length bodies. Those
+servers are documented in [docs/examples.md](docs/examples.md).
 
 ### A handler of your own
 
-`c/muro_http.h` is the reusable server. `examples/hello/hello.c` is
-the smallest complete program. The host parses the flags, and the
-handler fills the response:
+`c/muro_http.h` is the reusable server. The snippet below is a
+simplified handler: it always returns `hello\n`. See
+`examples/hello/hello.c` for the full program, including `POST` echo
+and 405. The host parses the flags, and the handler fills the
+response:
 
 ```c
 #include "muro_http.h"

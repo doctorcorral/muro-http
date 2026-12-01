@@ -2,8 +2,6 @@
 
 This section used to live in the root README.
 
-## What is emitted, and what is host code
-
 `--backend c` emits the core books `request.muro` (classify, the
 views, `findHeader`), `conn.muro`, `session.muro`, `admit.muro`, and
 `render.muro` (`httpRender`, `httpHead`, `httpChunked`, `httpDelim`,

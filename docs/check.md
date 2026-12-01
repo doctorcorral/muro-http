@@ -3,8 +3,6 @@
 How to type-check the books, compare the committed emit, and run the C drivers.
 These sections used to live in the root README.
 
-## Check
-
 ```sh
 mise exec -- mix deps.get
 mise exec -- mix muro.gen --check
