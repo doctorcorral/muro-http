@@ -1,0 +1,269 @@
+# Examples
+
+The hello, stream, and challenge servers on `c/muro_http.h`.
+These sections used to live in the root README.
+
+## The challenge example
+
+`c/muro-httpd` is that server with the challenge handler. `make`
+builds it from `examples/challenge/`. The same four routes answer
+the same way: `GET /health`, `GET /feed`, `POST /posts`, and
+`POST /posts/:id/like`. `examples/challenge/httpd.c` parses the core
+flags and then `--db` and `--jwt-key`. SQLite, the JWT key, and the
+JSON helpers are not in `c/muro_http.h`.
+
+The handler classifies the route, the bearer, and the body, then
+calls `decide`. An `act-observe` runs one SQLite statement and
+`decide` runs again. A second observe closes the socket. That loop
+stays inside the handler. It does not touch the stepper. `decide`
+chooses the status, the error token, and the act. The handler turns
+those tags into the response. The core frames them.
+
+`GET /health` and `GET /feed` query when `decide` returns
+`act-observe`. `POST /posts` queries only after auth is `auth-ok` and
+the body class is `body-ok`. `GET /posts/:id` and
+`POST /posts/:id/like` query when the id is still `id-unknown`. One
+query sets the terminal db, id, and like facts together. A later ask
+closes the socket. `id-present` is that completed lookup. The host
+does not pair it with `db-down`. If the write fails after the lookup
+was going to report `id-present`, the host sends `db-down` and leaves
+the id unknown. `POST /posts` reaches the query only for `body-ok`,
+which has already stored the text. A missing text closes the socket.
+That path is a host bug, not a `500`.
+
+The store is the swap boundary. `decide` never sees SQLite. The
+handler asks for rows and fills the response. `store_open` runs
+`PRAGMA journal_mode=WAL` and `PRAGMA synchronous=NORMAL`, then reads
+both back, and sets `sqlite3_busy_timeout` to 5000 ms. `NORMAL` is 1.
+The challenge names that mode as the durability floor for WAL. With
+WAL and `synchronous=NORMAL`, a commit survives a process crash and
+may be lost on power loss. The commit finishes before create returns
+0 or like returns 1 or 2. The reopen tests check a clean close and
+reopen, not crash or power-loss durability.
+A file database whose journal mode is not `wal`, or whose synchronous
+value is below `NORMAL`, is not opened. `:memory:` cannot be WAL.
+It remains the test-only default, journal mode `memory`, and it is
+not a durable database. The path is `--db`, then `MURO_HTTP_DB`,
+then `SQLITE_PATH`, then `:memory:`. An empty `--db`, `MURO_HTTP_DB`,
+or `SQLITE_PATH` exits 2. Tables are
+`posts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL)` and
+`likes(post_id INTEGER NOT NULL, sub TEXT NOT NULL, PRIMARY KEY(post_id, sub))`.
+One connection, `SQLITE_OPEN_NOMUTEX`. Each worker process opens
+its own connection. `:memory:` is not shared across workers. A WAL
+file is. Create and like render the row
+inside the write transaction and commit only when that row fits. If
+it does not fit, the store rolls back and the host passes `db-down`,
+so `decide` answers 500. A path that cannot be opened leaves the
+process listening. Every db fact is then `db-down`, and stderr says
+`muro-httpd: database is unavailable`. After a committed create or
+like, `MURO_TEST_FAIL_DB_ADMIT` makes the handler answer 500
+`internal` with `Connection: close` and `owe_status` set. The row
+stays. The handler returns 0. The core does not refuse the reply.
+
+The JWT key is `--jwt-key` or `MURO_HTTP_JWT_KEY`. The flag wins.
+The bytes are the HMAC key, at most 256. A longer key exits 2. An
+empty key checks no bearer: a presented token is `auth-bad-token`,
+and a missing header stays `auth-absent`. The value must be `Bearer `
+plus three base64url segments. A final partial quartet with non-zero
+leftover bits is rejected. `alg` must be `HS256`. `none` and any
+other alg are `auth-bad-token`. `typ` may be absent. When present it
+must be `JWT` in any ASCII case. Any other `typ` is `auth-bad-token`.
+The MAC compare always runs over 32 bytes. A decoded signature of
+any other length is compared with a dummy and then rejected. The
+signature is checked before the payload. `sub` is a non-empty string
+of at most 128 bytes. `exp` and `nbf` are optional. The challenge
+SPEC says to verify `exp`. It does not say a missing `exp` is an
+error, and the upstream tests always send one. When present, each
+must be a JSON integer with no fraction, no exponent, and no leading
+zero, so a float `exp` or `nbf`, or an `exp` of `01`, is
+`auth-bad-payload`. They are compared with
+`time(NULL)`. A token is rejected when `exp <= now` and when
+`nbf > now`. `nbf == now` is valid. When both claims are present the
+valid window is `nbf <= now < exp`. A bad `sub`, `exp`, or `nbf` is
+`auth-bad-payload`. The test key `muro-http-test-key` lives in the
+test sources. It is not a server default.
+
+`BodyClass` for `POST /posts` is the emitted `bodyClass`. Other
+routes pass `body-none`. A class of `body-ok` is unescaped and
+checked as UTF-8 before the first `decide`. A bad escape or
+ill-formed UTF-8 becomes `body-malformed`. That change is a fact.
+
+Feed, create, and like bytes come from the store. Read bytes are
+built in the handler from the stored text. The handler passes that
+body to the core, which prints `Content-Length`. Feed is a JSON
+array ordered by id. Read and create are `{"id":N,"text":"..."}`.
+Like is `{"id":N,"likes":M}`. The same subject twice is `like-new`
+(201) and then `like-again` (200), and the count stays 1. Health is
+the body `ok`. An error act is the plain token.
+
+Flags `--bind`, `--port`, `--idle-ms`, `--max-connections`,
+`--max-body`, `--drain-ms`, `--workers`, `--wait`, and `--jwt-key`
+override `MURO_HTTP_BIND`, `MURO_HTTP_PORT`, `MURO_HTTP_IDLE_MS`,
+`MURO_HTTP_MAX_CONNECTIONS`, `MURO_HTTP_MAX_BODY`,
+`MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`, `MURO_HTTP_WAIT`, and
+`MURO_HTTP_JWT_KEY`. The database path is `--db`, then `MURO_HTTP_DB`,
+then `SQLITE_PATH`, then `:memory:`. The defaults are `127.0.0.1`,
+port 8080, 5000 ms, 128 connections, one worker, `:memory:`, and no
+key. Every successful listen prints `listening <host> <port>`,
+including port 0. SIGINT and SIGTERM drain and exit 0.
+
+## The hello example
+
+`examples/hello/hello.c` is a second server on `c/muro_http.h`.
+`make` builds `c/muro-hello`. It does not link SQLite. GET answers
+`hello\n`. `POST /` answers that same static `hello\n`, so a bench can compare that body with other servers. Any other POST still echoes the body. A buffered body is the bytes
+already in `req->body`. A streamed body is read with
+`muro_http_body_read` into a buffer that outlives the handler, and
+that echo is the response. The connection can stay up.
+PUT, DELETE, OPTIONS, PATCH, and HEAD are 405 `method\n`. HEAD
+carries that `Content-Length` and no body. A method the library
+does not know is 501 and does not reach this handler.
+`GET /health` is that same hello. It is not the challenge route.
+`c/test_hello` checks those responses, a missing `Host` (the book's
+400 `malformed`), keep-alive, `--bind 127.0.0.1` winning over
+`MURO_HTTP_BIND=nope`, a 20000-byte POST echo that sends the
+headers and waits until `muro_http_body_read` is entered before
+the rest of the body, and SIGTERM while a 20000-byte body has
+only partly arrived (the listen socket closes and the process
+exits 0). A bind host that is not IPv4 exits 2 and does not listen.
+
+## The stream example
+
+`examples/stream/stream.c` is a third server, `c/muro-stream`. GET
+and HEAD `/` answer `ok\n`. GET and HEAD `/blob` pull 1 MiB + 1 of
+`x` with a known length. GET `/live` pulls `abc` with no length, so
+HTTP/1.1 is chunked and HTTP/1.0 is close-delimited. HEAD `/live`
+closes and writes no body. POST, PUT, and PATCH `/echo` pull the
+request body back out. DELETE `/echo` is 204. OPTIONS, including
+`OPTIONS *`, answers `Allow`. One pull is in progress at a time.
+`c/test_http11` drives this server: methods, `Date`, HEAD, chunked
+requests and responses, a body over 1 MiB in each direction, 413,
+100-continue, and SIGTERM while a 20000-byte body is still arriving.
+
+`c/test_e2e` starts `c/muro-httpd` on an ephemeral port. It checks
+`GET /health`, a malformed request, two requests on one connection, a
+pipelined pair, `Connection: close`, an idle timeout, a peer FIN
+mid-request, a body that arrives after the headers, a response the
+socket takes in more than one write, the connection cap, and a
+receive buffer that fills before the image consumes it. One client
+writes a header a byte at a time and stops before the blank line.
+Another stops in the middle of a body. While those sockets stay
+open, other clients complete `GET /health`, an authenticated
+`GET /feed`, `POST /posts`, and `POST /posts/:id/like`. A malformed
+request on a further socket is answered and closed. The partial
+header is then finished on its own socket. SIGINT and SIGTERM each
+stop the process with status 0 while a partial header is still open.
+It also
+checks each challenge route: a good JWT, a bad signature, `alg`
+`none`, a missing bearer, a bad payload, a missing and a present id,
+a like and the same like again, valid and invalid JSON, and a
+database path that cannot be opened, `exp == now`, `nbf == now`,
+a float `exp`, a leading-zero `exp`, a float ignored claim, `typ`
+absent or `jwt` or `JWS`, a temp file whose create is still there
+after a clean close and reopen (not a crash or power-loss test), an
+empty `--db`, `MURO_HTTP_DB`, or `SQLITE_PATH` (exit 2), a committed
+create and like whose db admit then fails (500 `internal`, and the
+rows remain), and the path order `--db`, then `MURO_HTTP_DB`, then
+`SQLITE_PATH`.
+A `:memory:` server is still checked. The child drops
+`MURO_HTTP_DB`, `SQLITE_PATH`, `MURO_HTTP_JWT_KEY`, `MURO_HTTP_BIND`,
+and `MURO_TEST_FAIL_DB_ADMIT`, and passes `--db` and `--jwt-key`,
+except in the path-order cases, the bind case, and the admit-fail
+case, so a developer environment does not change the result. The
+bind case sets `MURO_HTTP_BIND=nope` and `--bind 127.0.0.1`, then
+checks `GET /health`. Those are tests.
+
+The reduction equations in `render.muro` are the `refl`s for the
+strings they name: an empty keep response, an empty close response,
+204, `HEAD` of an empty body, `httpMalformed`, `httpInternal`,
+`httpNotImplemented`, `httpTooLarge`, `httpExpect`, `httpContinue`,
+the last-chunk bytes `0\r\n\r\n` from `httpChunk` of an empty body
+(`chunk-last`), the chunked header block, the
+close-delimited header block, and a declared length of 0.
+`last-chunk` reduces `httpLastChunk` to `httpChunk` of an empty body.
+The host calls `httpLastChunk`.
+`mix muro.gen` typechecks them and reduces each `refl` under the
+fuel bound. That reduction is the evidence term. It is not a
+separate program, and it is not the poll loop. ExUnit does not run
+this book. ExUnit also skips thirty-four `request.muro` equations and
+three `conn.muro` equations because a result or an argument normal
+form is a machine term. The request names are `crlf-end`, `lf-end`,
+`hdr-prefers-crlf`, `meth-head`, `meth-put`, `meth-trace`,
+`meth-bad`, `meth-star`, `meth-get-star`, `te-chunk`, `te-gzip`,
+`exp-100`, `exp-two`, `ck-empty`, `ck-hi`, `header-count`,
+`header-name-0`, `te-not-final`, `te-gzip-code`, `te-chunk-param`,
+`te-chunk-ows`, `te-gzip-param`, `te-param-not-final`, `post-framed`,
+`post-framed-short`, `post-take-short`, `ck-framed`,
+`ck-framed-hdr`, `ck-take-hdr`, `stream-take-hi`, `stream-end-hi`,
+`stream-take-edge`, `stream-end-edge`, and `stream-take-lf`.
+`te-param-quote` (`chunked;q="a,b"`) and `te-param-empty-q`
+(`chunked;q=""`) are C checks in `c/test_classify` and
+`c/test_http11`, not book equations. They need a `"` inside the
+header, and the book byte strings have none. `c/test_http11`
+expects 400 and body `malformed` for both.
+`te-param-junk`, `te-param-twice`, and `te-gzip-param-final` are
+`statusOf` equations. Each reduces to `status-malformed`, and
+`mix test` runs them. `c/test_classify` also checks `teCode` of
+those three buffers (code 3). `c/test_http11` checks the 400.
+`te-cut-st`
+and `te-unknown-st` are `statusOf` equations for `chu;nked` and
+`chu;n=1`. Both are `status-malformed`. `c/test_classify` also
+checks `teCode` of those two buffers (`te-param-cut`,
+`te-param-unknown`), and `c/test_http11` checks the 400 on the
+wire. `c/test_classify` checks each skipped request result, and the
+failure name is the equation name. `test/route_test.exs` skips
+sixteen `route.muro` equations because the result normal form is a
+machine term: `route-verb-get`, `route-verb-post`,
+`route-verb-other`, `route-health`, `route-feed`, `route-posts`,
+`route-id`, `route-like`, `route-tail`, `route-id-42`,
+`route-idn-42`, `route-id-zero`, `route-id-abc`, `route-id-lead`,
+`route-like-id`, and `route-health-id`. `c/test_route` checks
+those results. Its names drop the `route-` prefix. `stream-take-hi` and `stream-take-edge`
+are the header-only buffers. `stream-cl` and `cap-cl` are C checks
+in `c/test_classify`, not book equations. They name the
+classify status of those same buffers, not a body of that size.
+The connection names are `unimpl-code` (ExUnit runs `unimpl-origin` instead, and
+`c/test_conn` wants origin 2), `after-close`, and
+`after-close-tick`. A positive `Content-Length` walks `rdShow`, and that
+reduction does not finish, so it is not an equation. `c/test_render`
+calls `httpRender`, `httpHead`, `httpChunked`, `httpDelim`,
+`httpChunk`, `httpLastChunk`, and the six literals. It checks the
+emitted bytes, plus the challenge health bytes, a JSON array, a 405,
+a ten-byte body, `HEAD` omit of a non-empty body, one chunk of `hi`,
+and the fixed date. That is a test. It does not sweep tag
+combinations. `c/test_tags` checks the decide `*From` helpers.
+
+muro 0.21.15 and 0.21.16 add a temporal check and a synthesis cover.
+They do not change response bytes or this loop. The pin is 0.22.63.
+The per-key reply-order check is `priv/muro/http/family.muro`. It is
+a hold rule over a fixed script, not this loop.
+
+The server end is `conn`. The client end `peer` is `dual conn`.
+
+```
+session conn :=
+  rec Loop.
+    choose
+      (branch
+        (recv (p : Piece) (case p
+          | piece-chunk => Loop
+          | piece-req => send Reply (choose Loop end)
+          | piece-bad => send Reply end))
+        (branch
+          (recv (p : Piece) (case p
+            | piece-chunk => send Reply end
+            | piece-req => send Reply end
+            | piece-bad => send Reply end))
+          end))
+      end
+```
+
+The outer choice is talk, or an idle timeout that ends. The peer
+then chooses an open connection or a half-close. An open piece is a
+chunk, a full request, or a bad request. A request is answered, and
+this end chooses keep or close. A bad request is answered and the
+connection ends. On a half-close the peer chooses a piece or a bare
+FIN. A piece is answered and the connection ends, so this end does
+not read again. Conforms and meets in the book check keep, close,
+timeout, a bad request, half-close, bare FIN, and a chunk.
+

@@ -1,0 +1,139 @@
+# Check
+
+How to type-check the books, compare the committed emit, and run the C drivers.
+These sections used to live in the root README.
+
+## Check
+
+```sh
+mise exec -- mix deps.get
+mise exec -- mix muro.gen --check
+mise exec -- mix test
+make c-check
+make c-conformance
+make fuzz-smoke
+```
+
+`mix muro.gen --check` type-checks each unique book once, then checks
+that the committed C, Elixir, and ExUnit files still match a fresh
+emit from that copy. It writes nothing. `make books-check` is the same
+pair of steps, with one typecheck process per book.
+
+`muro.exs` sets fuel to 5000000. The closed evidence walks the header
+scanner, and the default fuel of 2000 is not enough. `conn.muro`
+imports `request.muro`, so a serial `mix muro.gen --check` reduces
+that evidence twice.
+
+On GitHub-hosted runners, the `check` job type-checks those books as
+a matrix, or restores a cache keyed on `mix.lock`, `muro.exs`, and
+`priv/muro/` when those inputs have not changed, then compares the
+committed files, runs `mix test`, `make c-check`, and
+`make c-conformance`. The `asan` job runs `make c-sanitize` (epoll
+under ASan and UBSan) and `make c-conformance` on that sanitized
+binary. The `fuzz` job runs `make fuzz-smoke`, which builds
+`fuzz/step_fuzz` with clang, ASan, UBSan, and libFuzzer, replays the
+seed corpus, and fuzzes for 45 seconds. The macOS job runs
+`make c-check` with kqueue. It does not run the conformance suite,
+which starts the hello server with `--wait epoll`.
+
+## C driver
+
+`make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,
+and `c/muro-stream` with `-Wall -Wextra -Werror -std=c11 -O2` and
+runs them. It also runs `sh c/check_step_pure.sh` and `c/test_step`.
+The script rejects an OS call or an OS header in `c/step.c` and
+`c/step.h`. `c/test_step` drives `examples/adapter/mem.c`: two
+keep-alive responses whose bytes point into the caller-owned send
+buffer, then a peer close of a partial request (400, body
+`malformed`). `c/test_hello` runs the hello server. `c/test_http11`
+runs the stream server. `c/test_route` and `c/test_tags` check the
+challenge route book and the decide constructor tags. `c/test_admit`
+is not
+in that target. It reads a trace on stdin. It is not a pass/fail
+driver.
+
+`c/shim.c` defines `muro__ALLOC` as a bump arena. The classifier
+driver links `c/generated/request.c` and the shim. It does not link
+`decide.c`. `request.muro` does not import that book. Do not link
+`request.o` with `conn.o`: `conn.muro` already imports the request
+book, so the symbols would be duplicated.
+
+```sh
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -I c/generated -include c/shim.h \
+  -c -o c/test_classify.o c/test_classify.c
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -c -o c/shim.o c/shim.c
+cc -Wall -Wextra -Werror -std=c11 -O2 \
+  -I c -I c/generated -include c/shim.h \
+  -c -o c/request.o c/generated/request.c
+cc -o c/test_classify c/test_classify.o c/request.o c/shim.o
+./c/test_classify
+```
+
+The shim, the driver, and the generated file are compiled with
+`-Wall -Wextra -Werror`. The generated file does not need
+`-Wno-missing-field-initializers`, `-Wno-unused-variable`, or
+`-Wno-unused-function`.
+
+The driver prints `OK` and allocation counts. `methodView`,
+`targetView`, `pathView`, `queryView`, `versionView`, and `bodyView`
+allocate 0. On muro 0.22.34, as on 0.22.33, 0.22.32, 0.22.24, 0.22.19, 0.22.14, and 0.20.42, `classify` of
+`GET /health` allocates 1 and `classify` of `POST /posts` with a
+two-byte body allocates 1. That object is the `Classified` result.
+See `GAPS.md`. `bodyClass`, `textOff`, and `textLen` allocate 0,
+including on a 1024-byte body. Those counts are the bump arena on
+this pin. The host copies the rendered slice and resets the arena.
+Method, path, query, and body views still point at the original
+buffer. A missing header is the out-of-range empty. An empty header
+value points inside the buffer and has length 0.
+
+`c/test_conn` drives the HTTP image. Protocol moves go through
+`c/proto.c`, which applies `admitChoice` from `c/generated/admit.c`
+and calls the stepper in `c/generated/session.c`. The link does not
+include `request.o`: `conn.muro` already imports that book. It does
+not include `decide.o`: the image does not call `decide`. `session.c` and `admit.c` are separate translation units.
+Their headers share `MURO__PRELUDE`. `c/admit_glue.c` includes both
+and unpacks the offer.
+
+```sh
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -I c/generated -include c/shim.h \
+  -c -o c/test_conn.o c/test_conn.c
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -c -o c/shim.o c/shim.c
+cc -Wall -Wextra -Werror -std=c11 -O2 \
+  -I c -I c/generated -include c/shim.h \
+  -c -o c/conn.o c/generated/conn.c
+cc -Wall -Wextra -Werror -std=c11 -O2 \
+  -I c -I c/generated -include c/shim.h \
+  -c -o c/session.o c/generated/session.c
+cc -Wall -Wextra -Werror -std=c11 -O2 \
+  -I c -I c/generated -include c/shim.h \
+  -c -o c/admit.o c/generated/admit.c
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -I c/generated \
+  -c -o c/admit_glue.o c/admit_glue.c
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -I c/generated \
+  -c -o c/proto.o c/proto.c
+cc -o c/test_conn c/test_conn.o c/conn.o c/session.o c/admit.o c/admit_glue.o c/proto.o c/shim.o
+./c/test_conn
+```
+
+A step that does not call `classify` allocates 0. That includes
+`begin`, the handler reply, write progress, write done, write error,
+an idle tick, eof of an empty buffer, eof while the handler is in
+progress or while writing, and every event after close. A step that
+classifies allocates 1, the `Classified` result. The stepper's own
+moves allocate 0. `proto_begin` is outside that count. `decide`
+allocates its one `Decision` inside the challenge handler, which
+resets the arena before the next call.
+
+`c/test_sess` checks the stepper by itself. With no arguments it
+prints `OK`.
+
+```sh
+cc -Wall -Wextra -Werror -std=c11 -O2 \
+  -I c -I c/generated -include c/shim.h \
+  -c -o c/session.o c/generated/session.c
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -I c/generated \
+  -c -o c/test_sess.o c/test_sess.c
+cc -Wall -Wextra -Werror -std=c11 -O2 -I c -c -o c/shim.o c/shim.c
+cc -o c/test_sess c/test_sess.o c/session.o c/shim.o
+./c/test_sess
+```

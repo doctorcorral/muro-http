@@ -2,6 +2,9 @@
 
 ## 0.1.0-dev — unreleased
 
+- Refactor the README around a quick start and the published
+  23 November 2026 comparison on omarzo. The long core, host,
+  example, emit, and check sections move to `docs/`.
 - Pin muro `0.22.63` (`{:muro, "~> 0.22.63"}` in `mix.exs`,
   `muro: "0.22.63"` in `muro.exs`) and regenerate. That release is
   on Hex. CI `mix deps.get` resolves it. The committed image is
