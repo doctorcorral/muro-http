@@ -17,7 +17,7 @@
 The books classify the request, step the connection, admit work, and
 render the response bytes. A C host owns the sockets and dispatches
 each accepted request to a handler. This repository is a separate
-library, version `0.1.0-dev`; it is not part of muro's standard
+library, version `0.1.0`; it is not part of muro's standard
 library and it is not a book inside [murolang/muro](https://github.com/murolang/muro).
 It pins muro `0.22.72` (`{:muro, "~> 0.22.72"}` in `mix.exs`,
 `muro: "0.22.72"` in `muro.exs`). That release is on Hex.
@@ -159,6 +159,18 @@ Keep-alive GET, median req/s:
 | 1 | 128 | 87,243 | 82,815 | 92,245 |
 | 4 | 32 | 237,252 | 221,499 | 241,049 |
 | 4 | 128 | 236,145 | 221,140 | 243,011 |
+
+The verified `step_book` path (`c/muro-hello-book`) is at parity
+with handwritten C on the same keep-alive GET `/`, c=128, 4-worker
+setup, measured on omarzo on 1 December 2026 (27 runs, 0 errors).
+71/71 conformance on both binaries. Details are in
+[bench/NOTES.md](bench/NOTES.md).
+
+| server | req/s | p50 µs | p99 µs | vs C |
+| --- | --- | --- | --- | --- |
+| handwritten C (`muro-hello`) | 229,371 | 515 | 1151 | 1.000× |
+| `step_book` (hoist + memo) | 229,671 | 505 | 1097 | 1.001× |
+| `step_book` without the memo | 208,601 | 574 | 1223 | 0.909× |
 
 The full write-up, close-mode cells, earlier passes, and the morning
 matrix that also measured Go net/http (on the tree before these

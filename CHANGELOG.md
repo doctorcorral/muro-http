@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.1.0-dev — unreleased
+## 0.1.0 — 2026-12-01
 
+- Release `0.1.0`. The library version is `0.1.0`.
 - Pin muro `0.22.72` (`{:muro, "~> 0.22.72"}` in `mix.exs`,
   `muro: "0.22.72"` in `muro.exs`; `mix.lock` names Hex `0.22.72`)
   and regenerate every book. That release makes C emit independent
