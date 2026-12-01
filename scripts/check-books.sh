@@ -10,6 +10,11 @@
 # overlap books.
 set -u
 set -o pipefail
+# muro 0.22.71 C emit depends on the BEAM scheduler count.
+# Pin 8 to match the committed request/conn/step_slice image.
+if [ -z "${ELIXIR_ERL_OPTIONS-}" ]; then
+  export ELIXIR_ERL_OPTIONS="+S 8:8"
+fi
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root" || exit 1

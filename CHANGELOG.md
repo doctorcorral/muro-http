@@ -20,6 +20,14 @@
   this path. Errors and non2xx were 0. See `bench/NOTES.md`.
 - Add `.gitattributes` so GitHub Linguist stops counting the
   Python test, bench, and book-check helpers in the Languages bar.
+- Pin `ELIXIR_ERL_OPTIONS=+S 8:8` on the CI `mix muro.gen --check`
+  step. muro 0.22.71 C emit for `request.c`, `conn.c`, and
+  `step_slice.c` depends on the BEAM scheduler count (1–6, 8, and
+  16 each produce a different body). The committed image was
+  generated on omarzo with 8 schedulers. GitHub-hosted runners
+  have 4, so an unpinned check failed. Local `mix muro.gen` on a
+  machine that is not 8-wide must use the same `+S 8:8`.
+
 - Refactor the README around a quick start and the published
   23 November 2026 comparison on omarzo. The long core, host,
   example, emit, and check sections move to `docs/`.
