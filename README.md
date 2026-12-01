@@ -160,6 +160,18 @@ Keep-alive GET, median req/s:
 | 4 | 32 | 237,252 | 221,499 | 241,049 |
 | 4 | 128 | 236,145 | 221,140 | 243,011 |
 
+The verified `step_book` path (`c/muro-hello-book`) is at parity
+with handwritten C on the same keep-alive GET `/`, c=128, 4-worker
+setup, measured on omarzo on 1 December 2026 (27 runs, 0 errors).
+71/71 conformance on both binaries. Details are in
+[bench/NOTES.md](bench/NOTES.md).
+
+| server | req/s | p50 µs | p99 µs | vs C |
+| --- | --- | --- | --- | --- |
+| handwritten C (`muro-hello`) | 229,371 | 515 | 1151 | 1.000× |
+| `step_book` (hoist + memo) | 229,671 | 505 | 1097 | 1.001× |
+| `step_book` without the memo | 208,601 | 574 | 1223 | 0.909× |
+
 The full write-up, close-mode cells, earlier passes, and the morning
 matrix that also measured Go net/http (on the tree before these
 speedups; Go was not re-run later) are in:
