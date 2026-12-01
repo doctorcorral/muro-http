@@ -1,0 +1,411 @@
+# The host
+
+The C host loop, reply order per key, writing a backend, and limits.
+These sections used to live in the root README.
+
+## The host loop
+
+`c/muro_http.h` is the reusable server. `muro_http_serve` takes a
+`MuroHttpConfig` and a handler `Request -> Response`. The config is
+the bind host (NULL is `127.0.0.1`, IPv4 only), the port, the idle
+timeout, the connection cap (1 through 1024 per worker), a log-name
+prefix, and a worker count (1 through 64, default 1).
+It does not carry a database path or a JWT key.
+`muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
+a max body of 8388608, a drain of 1000 ms, and 1 worker.
+`muro_http_config_env` reads `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
+`MURO_HTTP_IDLE_MS`, `MURO_HTTP_MAX_CONNECTIONS`,
+`MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
+and `MURO_HTTP_WAIT`.
+`muro_http_config_arg` consumes `--bind`, `--port`, `--idle-ms`,
+`--max-connections`, `--max-body`, `--drain-ms`, `--workers`,
+`--wait`, and `--help`. A
+bind host longer than 15 characters, or one `inet_pton` rejects,
+makes `muro_http_serve` return -2. A connection cap outside
+1..1024, a worker count outside 1..64, more than one worker on
+port 0, a negative max body or drain time, a wait name this OS
+cannot open, or a listen failure, returns -1. SIGINT and SIGTERM
+drain and return 0. Every successful listen prints
+`listening <host> <port>`, including port 0. More than one worker
+prints one line per listening socket.
+
+The handler returns 0 to send the response, or -1 to close. Request
+slices point at the receive buffer. That buffer stays live while the
+host frames the response, after the handler returns. `reason`,
+`headers`, and `body` must also stay live until that copy. A pointer
+into the handler's stack does not. Extra headers are a block of
+`Name: value` lines. A CR or LF in the reason, or a line break that
+is not CRLF, is rejected. The host drops `Connection`,
+`Content-Length`, `Transfer-Encoding`, and `Date` from that block
+and writes its own. Every response gets `Date` in IMF-fixdate. The
+host caches that rendering for one second. `close_after` forces
+`Connection: close`. A status from 400 through 599 does too.
+`owe_status` means a side effect has committed and a status must
+still leave the socket. Return -1 with `owe_status` set still sends
+the book's 500 before close when no status byte has been written.
+Return -1 with `owe_status` clear sends nothing. If the response
+does not fit, or the socket closes before any status byte, the host
+copies the book's `httpInternal` bytes. It does not choose them. A
+malformed request never calls the handler. The host copies
+`httpMalformed`. 501, 413, and 417 are the same kind of copy
+(`httpNotImplemented`, `httpTooLarge`, `httpExpect`) and do not call
+the handler. `HEAD` sets the omit bit: the headers stay, including
+`Content-Length` when the length is known, and no body bytes are
+written.
+
+`req->body_in` reads the body. A buffered body is already in
+`req->body` as well. A streamed body has `req->body.n == 0` and
+`muro_http_body_read` pulls the rest, through the server wait
+(kqueue, epoll, or poll) when the socket has nothing queued. That
+wait accepts and serves
+other connections. It also arms the idle deadline while the image
+is in decide or write, where the book timer is off. No body byte
+before the deadline makes that read return. The caller then closes.
+A byte of the body starts a new window. The echo pull is the write
+phase: the 200 headers are already written, and
+`c/test_http11` `check_body_idle` sees 200 and then a close. A
+handler read is the decide phase, before any status byte.
+`examples/hello` maps a failed `muro_http_body_read` to 400 with
+body `bad\n`. `host_in_after` sees error 400 and copies
+`httpMalformed` instead of that handler body, then closes.
+`c/test_hello` `check_decide_idle` stalls `Content-Length: 20000`
+and sees 400, body `malformed`, and a close. A tick for a socket
+already inside that read does not step the image. In read and
+idle, as in decide and write, it sets `body_idle` and clears the
+deadline, so the next wait cannot arm a fresh window. The wire
+tests cover decide and write. These servers do not read a body
+while the image is in read or idle. `c/test_serve` still runs
+that branch: `host_test_skipped_tick` marks the fd skipped, sets
+the phase to read and to idle, and calls `on_tick`. It checks
+that `body_idle` is set, the deadline is cleared, and the slot
+stays open. That call is not a wire exchange. A nested read does not
+watch a socket that is already inside a read, so those bytes stay
+in the kernel until the inner read returns. Past eight nested
+reads, the wait is `poll(2)` on this socket alone, and the same
+deadline still bounds it. If the handler returns without reading a
+streamed body, and the response pull will not read it either, the
+host closes. That keeps unread body bytes from being parsed as the
+next request. `MuroHttpResponse.pull` is the response side. With
+`has_length`, the host writes `Content-Length` and then the pull's
+bytes. Without a length, HTTP/1.1 is chunked and HTTP/1.0 is the
+raw bytes followed by close. `HEAD` does not call `pull`. The
+default max body is 8388608. `0` rejects every positive length.
+A length equal to the max is accepted, including 0. `--max-body`
+and `MURO_HTTP_MAX_BODY` set it. Once the headers are
+done and a `Content-Length` is known, `host_in_policy` returns 413
+when that length is over the max. The host copies `httpTooLarge`
+and closes. It does not read the body to the end first. That holds
+for a length of at most 16384 and for a longer one, including
+`4294967295`. `c/test_http11` sends a prefix of that body and still
+gets 413. A length of at
+most 16384 that is within the max stays buffered: the image waits
+until those bytes have arrived. A chunk whose size is already in
+the buffer at that point, and whose decoded length would pass the
+max, is 413 before the handler. A later chunk, read only after the
+200 has been written, cannot become a 413. The host stops before
+that chunk's data is copied out and closes the connection. The
+chunked response has no last-chunk. `c/test_http11` checks that
+close.
+
+`Expect: 100-continue` on an otherwise acceptable HTTP/1.1 request
+writes `HTTP/1.1 100 Continue` and `Date` before the body is read,
+unless the body is already in the buffer or the method is `HEAD`.
+A short write leaves the interim outstanding. Until the last byte
+is written the socket is not watched for read, so bytes that arrive
+during that write, including a pipelined request, stay in the kernel
+and are classified together after the interim. The driver waits
+until those headers have been taken, then sends the body and the
+next request before the interim finishes. The host does not
+send 100 on HTTP/1.0, and it does not turn that Expect into 417. Any
+other Expect value on HTTP/1.1 is 417 and the body is not read.
+
+SIGINT and SIGTERM set a flag. The loop then stops accepting,
+closes idle connections (idle, or read with an empty buffer), and
+lets a request that has already reached the handler finish. The
+process exits 0 when no connection remains or `drain_ms` has passed.
+The default is 1000. `--drain-ms` and `MURO_HTTP_DRAIN_MS` set it,
+from 0 through 86400000. A negative max body or drain time makes
+`muro_http_serve` return -1. The flag is noticed between waits and
+inside `muro_http_body_read`. That arms the drain at once, on that
+same turn: the listen socket closes, idle connections close, and
+the body read keeps going until the body ends, `drain_ms` passes,
+or the idle deadline passes with no further body byte. The process
+then exits 0. One worker is that process. Above one worker, the
+parent forwards SIGINT and SIGTERM and waits. Each worker drains
+itself. The parent returns 0 when every worker exits 0.
+
+`c/host.c` is the socket adapter. It owns the sockets, the buffers,
+the connection table, the clock, and the wait. HTTP/1.1 for one
+connection (classify, admit, the handler, keep or close, the body
+limit, the idle deadline) is `c/step.c`. The adapter reports facts
+and writes the span the step returns. That span points at the
+connection's own send buffer. `docs/protocol-backend.md` is the
+contract. `make c-check` compiles both with
+`-Wall -Wextra -Werror -std=c11 -O2`, then runs the drivers. The
+loop does not choose a session move. The step writes 100, 413, and
+417, and it writes 501 for a method the book marks with method code
+1. It copies the book's 400 and the book's unimplemented transfer
+coding (origin 2). `host_in_policy` does not answer that coding.
+The adapter formats `Date` and passes 29 bytes in. The image
+chooses malformed and unimplemented. A partial `100 Continue`
+stays unsent until the wait can write the rest, and that socket is
+not watched for read while the interim is short. `sent_100` is set
+only after the last byte.
+
+`c/host_poll.c` waits with kqueue on macOS and epoll on Linux.
+`poll(2)` is compiled on both and is the fallback. `--wait poll`
+or `MURO_HTTP_WAIT=poll` selects it. The idle tick is a one-shot
+deadline on every backend, armed for the soonest connection
+deadline. An earlier ready socket does not move that deadline.
+`poll(2)` takes ready events from a rotating cursor, so a wait
+that fills its event cap still visits high-index sockets on the
+next wait. kqueue and epoll return kernel order. They do not keep
+that cursor. A level-triggered fd that did not fit in the batch
+stays ready for a later wait. When the idle tick is due, one
+slot in the batch is the timer on every backend. An fd event is
+not written into that slot. A write-only hangup without
+writability is an error and closes that slot; a peer FIN while the
+host is still reading becomes `evEof`, and a request that already
+arrived can still be answered. The image's timer field says whether
+that phase is waiting. A tick during the handler phase or write is
+not delivered: the book would hold. While `muro_http_body_read` is
+blocked in those phases, the host arms this same deadline.
+`c/test_http11` sends `POST /echo` headers with
+`Content-Length: 20000` and then no body. The stream server writes
+200 and the socket closes after the idle timeout. A socket that
+has sent only part of a header, or only part of a body, stays in
+the set. The loop keeps serving the other sockets. A close that
+still owes a status writes it and returns. That write does not
+wait for the peer: `EAGAIN` returns immediately, so one full send
+buffer cannot stall the table. The peer may miss that last status
+if its window is already full.
+
+The default is one worker. That path does not fork and does not
+set `SO_REUSEPORT`. The books, the shim arena, and this loop are
+single-threaded, so extra workers are processes, not threads.
+Each has its own event loop, connection table, and arena.
+`max_conn` is per worker. On Linux each worker binds the same
+address with `SO_REUSEPORT` and accepts on it. macOS
+`SO_REUSEPORT` does not spread accepted TCP connections, so there
+the parent binds once, accepts with `poll(2)`, and passes each
+socket to a worker with `SCM_RIGHTS`, round-robin. The listen
+backlog is `SOMAXCONN`. If every worker channel is full, the
+parent waits until one can take the socket and then scans the
+workers again. It does not close an accepted socket because the
+workers are busy. The parent's copy stays open until the worker
+has received the fd and written one ack byte back. `EINTR` on
+that send is retried. A channel that
+errors is removed from the rotation. A worker that dies from a
+signal or a non-zero status stops the rest of the pool. A drop
+that does happen (the process is shutting down, or no worker
+channel is left) is counted and written as
+`handoff drop N: reason`, and the parent exits with
+`handoff drops N`. The workers still use the selected wait. A
+count that cannot be set up returns -1. The parent is not an
+HTTP worker.
+
+Each accepted socket is one `Conn` and one session. The adapter
+turns an accepted fd, arrived bytes, a finished write, a hard write
+error, a peer close, and a due deadline into `StepIn`. `c/step.c`
+feeds those through `proto_admit` and then `step`, the same order
+as `c/test_conn`. A refusal closes the socket. The image does not
+run. A read error closes the socket and is not `evError`: that
+event holds while the phase is read. A response write error is
+`evError`, and the image shuts. A `100 Continue` write error closes
+with no `evError`, including when some of that span was already
+written. That flag stays set until the last byte is accepted. A
+short write is not a fact. The adapter retries the same pointer.
+
+The write range in the image stays length 16. `priv/muro/http/render.muro`
+is `httpRender(status, reason, date, extraHeaders, body, keep, omit)`.
+The book writes the status line, then `Date`, then `Connection`,
+then `Content-Length` or `Transfer-Encoding: chunked` or neither
+(close-delimited), then the handler's extra headers, then the body
+unless `omit` is 1. `--backend c` emits it. The host copies that
+slice into its own buffer and writes it, reports `evProgress` for
+the bytes the socket took, then `evDone`. A pulled body is more
+than one write: the image stays in write until the last byte, and
+`evDone` is that end. Pipelined bytes stay in the receive buffer.
+`endOff` and `more` say where the next request starts. For a body
+the host will stream, `endOff` is the end of the bytes already
+buffered, so that prefix is consumed and not parsed again. The host
+does not read the next request while a response is in progress. The
+arena resets after each copy, including each chunk. Header walks do
+not reset it, so a handler may still hold slices. A buffered
+response has to fit the 69632-byte write buffer. A larger body is a
+pull. A decoded chunked payload near 64 KiB can fail that copy and
+the host closes. That limit is the 69632-byte write buffer. It is
+not the stream threshold. Streaming starts above 16384. The receive
+buffer is 65536. The stream example uses a pull for a body that
+size.
+
+### Reply order per key
+
+`priv/muro/http/family.muro` is a hold rule over a fixed script. It
+is not the poll loop. One key is one connection. `accept` opens on
+arrival and is never held. `reply` stays held while any earlier
+instance of that same key is unresolved. An earlier accept counts,
+and so does an earlier reply. Another key does not. The rule does
+not order replies across different connections. `--backend fsm` emits
+the dispatcher as `MuroHttp.FamilyFsm.Conns`. `--backend c` omits a
+family, so `c/host.c` never calls it. The poll loop still admits
+one socket through `admitChoice` and `muro__sess_conn_step`.
+
+`mix muro.check` walks one fixed script: key `a` is accept, then
+reply, then reply, and key `b` is accept. These lines hold:
+
+- `drained`, on the one-reply meeting: 3 reachable states, 3
+  transitions. When the host has taken the reply, its inbox is empty.
+- `reply-order`: 3721 reachable states, 10521 transitions. An opened
+  reply has every earlier reply of that key, known when it opened,
+  resolved.
+- `accept-free`: the same 3721 states and 10521 transitions. An
+  accept is not held.
+- `reply-opens`: the same 3721 states and 10521 transitions. A held
+  reply is later opened. This is the script. It has no fairness
+  filter.
+
+`reply-order`, `accept-free`, and `reply-opens` share one graph.
+3721 and 10521 are a regression pin of that script. 10521 is the
+successor table, not a breadth-first parent map. A different count
+means the script, the meeting, the hold rule, or the checker
+explored a different graph. `test/family_test.exs` runs
+`Muro.CLI.Check.run` on `family.muro` and asserts the `drained`
+line and the three 3721 / 10521 lines. `mix test` runs that file.
+The `check` job runs `mix test`, so those counts are a CI result.
+The jobs do not print the counts as their own log line. The walk
+is not a proof for every key count, and it is not a bound on live
+sockets. The pin proves the hold rule for any number of keys and
+any number of instances (`agda/Muro/Family.agda` in muro 0.22.34).
+This repository does not contain that proof. The program that
+writes the dispatcher is not proved. `test/family_test.exs` also
+replays two keys on the emitted
+dispatcher, in host order: accept, then reply. An accept on one key
+opens while the other key has a live reply. A later reply stays held
+until the earlier reply of that key resolves. A session step on a
+held reply is refused. Withdrawing the held reply does not open it.
+A reply whose turn has finished is reported until `resolved`. A
+second send on `reply-out` is refused. That is the emitted machine.
+
+The same pin does not prove three properties of the poll loop.
+
+- `nconn` stays at most `max_conn`. The family has no numeric cap.
+  `accept_some` accepts while `nconn < max_conn`. `c/test_serve`
+  refuses a cap outside 1..1024. The same program runs
+  `host_test_skipped_tick` for a skipped fd in read and in idle.
+  That check is the host `body_idle` flag, not this cap.
+  `c/test_e2e` fills the table.
+- An accepted connection is eventually closed. `reply-opens` is the
+  script above. A keep-alive connection stays open. The hold rule
+  does not make the host resolve.
+- A closed connection never arrives another reply. A later `reply`
+  of that key can still open. On one connection, `neg/write_closed.muro`
+  is refused, the stepper refuses a send after `end`, `admitChoice`
+  on phase closed refuses, and the image returns the closed state.
+  `close_slot` drops the fd. Those checks are not the family.
+
+An older reply that arrives after a newer one has opened runs beside
+it. The host does not do that. It does not read the next request
+while a response is in progress. The formula does not say so.
+
+## Writing a backend
+
+A backend owns the bytes and the clock. It does not own the
+HTTP/1.1 decisions. `c/step.h` is the contract.
+`docs/protocol-backend.md` lists the facts and the actions.
+
+Bind a recv buffer and a send buffer with `muro_http_step_bind`.
+Report one fact at a time: a connection was accepted
+(`MURO_STEP_ACCEPTED`), request bytes are already in the recv
+buffer (`MURO_STEP_BYTES`), the peer closed
+(`MURO_STEP_PEER_CLOSED`), a write of `n` bytes finished
+(`MURO_STEP_WROTE`), that write failed hard
+(`MURO_STEP_WRITE_FAILED`), or the armed deadline is due
+(`MURO_STEP_NOW`). Pass monotonic time and 29 bytes of IMF-fixdate.
+The step does not read the clock and does not call `read`,
+`write`, `accept`, or `poll`.
+
+Perform what comes back. Write `StepOut.bytes` from the pointer
+the step returned. On the keep-alive path that pointer is inside
+the send buffer passed to `muro_http_step_bind`. Copying it again
+is the regression this split avoids. A short write retries that
+same span and reports `MURO_STEP_WROTE` only for the bytes taken.
+Arm `wake_at` (0 disarms). Close when `close_conn` is set. If
+`status_now` is set, write `status` first without waiting out a
+full send buffer.
+
+Readable and writable are not facts. `:gen_tcp` has no readiness
+event, and neither does a muro-beam process. Both can still report
+"bytes arrived" and "write of n bytes finished".
+
+`examples/adapter/mem.c` is that loop with no socket. `make c-check`
+builds it as `c/test_step`. The reference server is still
+`c/host.c`. Workers, the listen backlog, and `--wait poll` stay
+there. `MURO_HTTP_WORKERS` and `--workers` are 1 through 64. The
+default is 1 and does not fork. `--wait poll` or
+`MURO_HTTP_WAIT=poll` forces `poll(2)`.
+
+## Limits
+
+- The core binds one IPv4 address. The default is `127.0.0.1`.
+  `--bind` and `MURO_HTTP_BIND` select it. The stored host is at
+  most 15 characters.
+- The wait is kqueue on macOS, epoll on Linux, and `poll(2)`
+  otherwise. `--wait` and `MURO_HTTP_WAIT` select `poll`, `kqueue`,
+  or `epoll` when that backend is compiled. Past eight nested
+  `muro_http_body_read` calls, the wait on that socket is `poll(2)`.
+- Workers are 1 through 64 processes. The default is 1 and does
+  not fork. More than one worker needs a fixed port. `max_conn` is
+  per worker. Linux workers share the port with `SO_REUSEPORT`.
+  Other systems pass accepted sockets from one listener. The
+  backlog is `SOMAXCONN`. A busy handoff waits; it does not drop
+  the accepted socket. The parent keeps its copy until the worker
+  acks. `handoff drops N` on stderr is the count.
+- `addCap` still wraps a `U64`. The driver reports a delta of 8.
+- `bc-empty`, `bc-off-empty`, `bc-len-empty`, and `bc-long` reduce.
+  They return before `jbScan`. A refl that walks the scanner does not
+  finish. One byte of that scan took the checker past 30 GB.
+  `c/test_body.c` checks the scanner.
+- `render-empty-keep` typechecks (`Content-Length: 0`). `render.muro`
+  is emitted as C only, so ExUnit does not run it. A positive length
+  walks `rdShow` and is not an equation. `c/test_render` calls
+  `httpRender`, `httpHead`, `httpChunked`, `httpDelim`, `httpChunk`,
+  `httpLastChunk`, and the six literals. It checks a ten-byte body,
+  `HEAD` omit of a non-empty body, one chunk of `hi`, the last-chunk
+  bytes `0\r\n\r\n` that `httpLastChunk` returns, and the fixed date
+  `Sun, 06 Nov 1994 08:49:37 GMT` in the emitted C. The host clock
+  (`gmtime_r`, English names) is not that equation.
+- The body book accepts any octet inside a JSON string, including a
+  byte that is not UTF-8. The host turns that `body-ok` into
+  `body-malformed` before `decide`. A `\u` surrogate
+  (U+D800 through U+DFFF) is malformed in the book. Surrogate pairs
+  are not decoded.
+- A JWT claim name longer than 32 bytes is rejected. Header and
+  payload JSON are decoded into a 4096-byte buffer.
+- The receive buffer is 65536 bytes and the write buffer is 69632.
+  A header block past 16384 is 414 when the request line itself
+  passes that cap, and 431 otherwise. A body past 16384 is streamed,
+  up to the max body (default 8 MiB). A known `Content-Length` over
+  that max is 413 at the headers, including one of at most 16384.
+  The host does not read that body to the end first. A
+  buffered response that does not fit the write buffer closes. A
+  feed or a read that does not fit closes the socket. Create and like
+  render inside the transaction. If that row does not fit, the store
+  rolls back and the fact is `db-down`, so `decide` answers 500.
+  The HTTP header on a row is under 256 bytes, so a row that fits in
+  the row buffer fits in the write buffer. If the rendered response
+  still does not fit after a committed write, or the host closes
+  before any status byte is written, it sends 500 and the body
+  `internal`. No path leaves a committed write with no HTTP status.
+  The image's write range stays length 16. The host sends the
+  rendered buffer, then `evDone`.
+- `:memory:` is the default and is test-only. It cannot be WAL, so
+  it is not a durable database and it does not meet the challenge
+  rule that forbids an in-memory database. A file path does.
+  `synchronous=NORMAL` is the value read back on every open store,
+  including `:memory:`. With WAL and `synchronous=NORMAL`, a commit
+  survives a process crash and may be lost on power loss. The reopen
+  tests check a clean close and reopen, not crash or power-loss
+  durability.
+- An authorization value longer than 16384 bytes is `auth-bad-token`.
+

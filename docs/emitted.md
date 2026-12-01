@@ -1,0 +1,47 @@
+# What is emitted, and what is host code
+
+This section used to live in the root README.
+
+`--backend c` emits the core books `request.muro` (classify, the
+views, `findHeader`), `conn.muro`, `session.muro`, `admit.muro`, and
+`render.muro` (`httpRender`, `httpHead`, `httpChunked`, `httpDelim`,
+`httpChunk`, `httpLastChunk`, `httpMalformed`, `httpInternal`,
+`httpNotImplemented`, `httpTooLarge`, `httpExpect`, `httpContinue`).
+`request.muro` also emits `streamTake` and `framedEnd`.
+`step.muro` emits `c/generated/step_slice.c`, the read, write,
+and idle slice `c/test_step_slice` compares with `c/step.c`. The same
+backend emits the challenge books `decide.muro`, `route.muro`, and
+`body.muro` (`bodyClass`, `textOff`, `textLen`). `--backend fsm`
+emits `family.muro` as `MuroHttp.FamilyFsm`. That backend is the one
+that emits a keyed family. The C backend omits it, and `c/host.c`
+does not call the dispatcher.
+
+Hand-written core: `c/muro_http.h`, `c/step.h`, `c/step.c`,
+`c/host.c`, `c/host_poll.c`, `c/host_render.c`, `c/host_date.c`,
+`c/host_stream.c`, `c/proto.c`, `c/admit_glue.c`, `c/shim.c`.
+`examples/adapter/mem.c` is the socket-free backend. `c/step.c`
+calls the books. It does not replace them.
+`priv/muro/http/step.muro` is a checked slice of that step, emitted
+as `c/generated/step_slice.c` (`http_step_stepFact`). The host does
+not call it. `c/test_step_slice` feeds the same bytes to both on
+the read, the protocol write, the handler write, keep-alive, one
+pipelined leftover, and the idle tick. After a close the book and
+the handwritten step both ignore a later fact.
+`priv/muro/http/neg/step_span.muro` claims a span
+after the 413 close; `mix muro.check` refuses it, and `mix test`
+gates that refusal. `docs/protocol-backend.md` lists what
+the slice leaves out. The adapter stays.
+Hand-written challenge, under `examples/challenge/`: `httpd.c` (main),
+`app.c` (the handler), `route_glue.c`, `store.c` (SQLite), `jwt.c`
+(SHA-256, HMAC-SHA256, base64url, the HS256 check), `json_text.c`
+(string unescape, the UTF-8 check, and the row JSON), and
+`host_body.c` (the call into `bodyClass`). `examples/hello/hello.c`
+is the second server. `examples/stream/stream.c` is the third. The
+prelude is under `MURO__PRELUDE`.
+`c/admit_glue.c` includes `admit.h` and `session.h` together.
+`conn.o` already
+contains `request.muro`. Do not also link `request.o`. `conn.o`
+emits `not`, `and`, and `or` because it imports `std:bool.muro`. A
+book linked beside it must not import that book. `decide.muro` and
+`route.muro` do not.
+
