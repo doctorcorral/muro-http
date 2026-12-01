@@ -157,7 +157,7 @@ c/muro-hello: c/hello.o $(HOST)
 
 # Opt-in host. The generated slice plus the buffer adapter replace
 # c/step.o. The default muro-hello target does not link either.
-BOOK_HOST = c/host.o c/step_book_host.o c/step_slice.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(CORE)
+BOOK_HOST = c/host.o c/step_book_host.o c/step_slice.o c/step_slice_memo.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(CORE)
 
 c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_stream.h c/generated/step_slice.h
 	$(CC) $(CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
@@ -177,11 +177,21 @@ c/test_http11: c/test_http11.o
 c/test_step: c/mem_adapter.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST)
 
-c/step_slice.o: c/generated/step_slice.c c/shim.h
-	$(CC) $(CFLAGS) -c -o $@ c/generated/step_slice.c
+# The book defines onBufV, the clock-free read verdict. Rename that
+# definition so every call, including the one in onBuf, goes through
+# c/step_slice_memo.c. The generated text stays as muro wrote it.
+c/step_slice.patched.c: c/generated/step_slice.c
+	sed -e 's/^http_step_Out http_step_onBufV(/http_step_Out http_step_onBufV_uncached(/' $< > $@
+	grep -q '^http_step_Out http_step_onBufV_uncached(uint64_t fin, uint64_t sent, muro__slice s, uint64_t max, uint64_t hend, uint64_t te, uint64_t sawCL, uint64_t cl)' $@
 
-c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_book.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_book.o $(HOST)
+c/step_slice.o: c/step_slice.patched.c c/shim.h
+	$(CC) $(CFLAGS) -c -o $@ c/step_slice.patched.c
+
+c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
+	$(CC) $(CFLAGS) -c -o $@ c/step_slice_memo.c
+
+c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(HOST)
 
 c-conformance: c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello
@@ -221,7 +231,7 @@ c-sanitize:
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 clean:
-	rm -f c/*.o c/conn.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_step_slice c/test_book_host bench/loadgen fuzz/step_fuzz
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_step_slice c/test_book_host bench/loadgen fuzz/step_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.

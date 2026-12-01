@@ -56,6 +56,9 @@ typedef struct BookStep {
   int reply_bit;
   int reply_bad;
   int last_cover;
+  /* 1 when prepare_in already reset and captured this buffer.
+     consume clears it so a pipelined tail is captured again. */
+  int captured;
   uint64_t bphase;
   uint64_t bcode;
   uint64_t bleft;
