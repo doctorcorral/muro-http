@@ -44,4 +44,3 @@ contains `request.muro`. Do not also link `request.o`. `conn.o`
 emits `not`, `and`, and `or` because it imports `std:bool.muro`. A
 book linked beside it must not import that book. `decide.muro` and
 `route.muro` do not.
-

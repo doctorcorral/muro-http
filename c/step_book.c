@@ -13,6 +13,12 @@
 
 #include <string.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define MURO_COLD __attribute__((cold, noinline))
+#else
+#define MURO_COLD
+#endif
+
 static void interests(BookStep *b, StepOut *out, int rd, int wr) {
   if (b->read_more) *b->read_more = rd;
   if (b->write_more) *b->write_more = wr;
@@ -60,6 +66,7 @@ static void consume(BookStep *b, uint64_t end) {
   n = (size_t)end;
   memmove(b->in, b->in + n, b->in_len - n);
   b->in_len -= n;
+  b->captured = 0;
 }
 
 static uint64_t out_field(http_step_Out o, int i) {
@@ -111,8 +118,8 @@ static void image_of(BookStep *b, uint64_t phase, int status_now) {
 
 /* 0 rendered into out or spare. -1 the book and the handler disagree,
    or the bytes did not fit. Sets *which_note. */
-static int render_literal(BookStep *b, const StepIn *in, int into_spare, uint64_t code,
-                          int *note) {
+static MURO_COLD int render_literal(BookStep *b, const StepIn *in, int into_spare, uint64_t code,
+                                    int *note) {
   char date[30];
   uint8_t *dst;
   size_t cap;
@@ -162,12 +169,13 @@ static void prepare_in(BookStep *b, const StepIn *in) {
     /* bhend and the framing facts stay: this is the same request whose headers were already found. */
   }
   if (b->hin && b->in && b->in_len) host_in_capture(b->hin, b->in, b->in_len);
+  if (b->hin) b->captured = 1;
 }
 
 /* 0 when out holds the interim. -1 when the literal does not fit.
    left 0 is the full span. A positive left is the unwritten tail.
    The image stays wherever admit left it: the 100 is not a reply. */
-static int park_cont(BookStep *b, const StepIn *in, StepOut *out, uint64_t left, uint64_t wake) {
+static MURO_COLD int park_cont(BookStep *b, const StepIn *in, StepOut *out, uint64_t left, uint64_t wake) {
   if (b->cont_len == 0) {
     char date[30];
     size_t nlen;
@@ -210,7 +218,7 @@ static void clear_pull(BookStep *b) {
    fill_pull: the next chunk, the last chunk, or a finished body.
    0 when out_len is the next span, or 0 because the body is done.
    -1 closes. The image stays in write either way. */
-static int fill_pull(BookStep *b) {
+static MURO_COLD int fill_pull(BookStep *b) {
   uint8_t tmp[8192];
   int r;
   size_t cap;
@@ -304,6 +312,30 @@ static size_t copy_hand_span(BookStep *b, const StepIn *in, const MuroHttpRespon
   return n;
 }
 
+/* 400 or 413 from the body reader. 0 parks the owed span. -1 is
+   cover or an invariant failure. Cold: the hello path never hits it. */
+static MURO_COLD int render_over(BookStep *b, const StepIn *in, int over, int *note) {
+  http_step_Out ob;
+  uint64_t ophase;
+  uint64_t ocode;
+  uint64_t ocover;
+  muro_http_reset();
+  ob = http_step_overStatus((uint64_t)over, b->bhend, b->bte, b->bsawcl, b->bcl);
+  muro_http_reset();
+  ophase = out_field(ob, 0);
+  ocode = out_field(ob, 1);
+  ocover = out_field(ob, 7);
+  if (ocover || ophase != 1) return -1;
+  clear_pull(b);
+  if (render_literal(b, in, 0, ocode, note) < 0) return -1;
+  remember(b, 1, ocode, 0, 1, b->bhend, b->bte, b->bsawcl, b->bcl);
+  b->reply_on = 1;
+  b->reply_bit = 1;
+  b->reply_bad = 1;
+  b->owe = 0;
+  return 0;
+}
+
 /* http_step_hand decides close_after, a 4xx/5xx, a refused handler,
    a pulled body, and a buffered body that does not fit. 0 parks the
    span hand named. 2 is phase 5: the image stays in decide, the
@@ -325,11 +357,13 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
   uint64_t hver;
   uint64_t hhead;
   if (!b->hin || !b->handler || !b->in) return -1;
-  /* prepare_in already ran for a read or idle fact. Resetting again
-     would drop that capture, so capture once more after this reset.
-     A pipelined tail is rendered in the same call, after consume. */
-  host_in_reset(b->hin);
-  if (b->in && b->in_len) host_in_capture(b->hin, b->in, b->in_len);
+  /* prepare_in already ran for a read or idle fact and set captured.
+     Resetting again would drop that capture. A pipelined tail is
+     rendered in the same call after consume, which clears the flag. */
+  if (!b->captured) {
+    host_in_reset(b->hin);
+    if (b->in && b->in_len) host_in_capture(b->hin, b->in, b->in_len);
+  }
   dec = host_in_bind(b->hin, b->in, b->in_len, &req);
   if (dec) return -1;
   b->is_head = req.method.n == 4 && req.method.p && memcmp(req.method.p, "HEAD", 4) == 0;
@@ -344,27 +378,7 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
     /* 400 and 413 are an owed span. overStatus leaves every other
        code outside, and that stays the stuck note. A refusal never
        reaches this call. */
-    if (over) {
-      http_step_Out ob;
-      uint64_t ophase;
-      uint64_t ocode;
-      uint64_t ocover;
-      muro_http_reset();
-      ob = http_step_overStatus((uint64_t)over, b->bhend, b->bte, b->bsawcl, b->bcl);
-      muro_http_reset();
-      ophase = out_field(ob, 0);
-      ocode = out_field(ob, 1);
-      ocover = out_field(ob, 7);
-      if (ocover || ophase != 1) return -1;
-      clear_pull(b);
-      if (render_literal(b, in, 0, ocode, note) < 0) return -1;
-      remember(b, 1, ocode, 0, 1, b->bhend, b->bte, b->bsawcl, b->bcl);
-      b->reply_on = 1;
-      b->reply_bit = 1;
-      b->reply_bad = 1;
-      b->owe = 0;
-      return 0;
-    }
+    if (over) return render_over(b, in, over, note);
     if (force) resp.close_after = 1;
   }
   hclose = resp.close_after ? 1u : 0u;
@@ -574,7 +588,7 @@ static void apply_done(BookStep *b) {
   }
 }
 
-static int admit_refused(BookStep *b, StepOut *out, const StepIn *in, int saved_image) {
+static MURO_COLD int admit_refused(BookStep *b, StepOut *out, const StepIn *in, int saved_image) {
   b->shut = 1;
   b->image = saved_image;
   memset(out, 0, sizeof *out);
@@ -584,7 +598,7 @@ static int admit_refused(BookStep *b, StepOut *out, const StepIn *in, int saved_
   return -1;
 }
 
-static int admit_close(BookStep *b, StepOut *out, int image) {
+static MURO_COLD int admit_close(BookStep *b, StepOut *out, int image) {
   int n1 = out->note;
   int n2 = out->note2;
   memset(out, 0, sizeof *out);
@@ -598,7 +612,7 @@ static int admit_close(BookStep *b, StepOut *out, int image) {
   return 0;
 }
 
-static int closed_out(BookStep *b, StepOut *out, int note, int blind) {
+static MURO_COLD int closed_out(BookStep *b, StepOut *out, int note, int blind) {
   memset(out, 0, sizeof *out);
   out->close_conn = 1;
   out->note = note;
@@ -687,7 +701,10 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
   out->wake_at = in->deadline;
   st->last_cover = 0;
   st->reply_on = 0;
+  st->reply_bit = 0;
+  st->reply_bad = 0;
   st->saw_status = -1;
+  st->captured = 0;
   st->img_phase = st->image;
   if (st->shut) {
     out->close_conn = 1;
@@ -925,7 +942,9 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
 #define BOOK_PEND_SHUT 3
 
 static void load_http(BookStep *b, HttpStep *st) {
-  memset(b, 0, sizeof *b);
+  /* Copy the live fields. Do not memset the whole BookStep: spare
+     and cont are a kilobyte, and only the unused per-call bits need
+     to start at 0. */
   b->read_more = st->read_more;
   b->write_more = st->write_more;
   b->in = st->in;
@@ -972,6 +991,13 @@ static void load_http(BookStep *b, HttpStep *st) {
   b->bte = st->te;
   b->bsawcl = st->sawcl;
   b->bcl = st->cl;
+  b->img_phase = 0;
+  b->saw_status = 0;
+  b->reply_on = 0;
+  b->reply_bit = 0;
+  b->reply_bad = 0;
+  b->last_cover = 0;
+  b->captured = 0;
 }
 
 static void store_http(HttpStep *st, const BookStep *b, StepOut *out) {

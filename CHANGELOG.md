@@ -3,6 +3,31 @@
 ## 0.1.0 — 2026-12-01
 
 - Release `0.1.0`. The library version is `0.1.0`.
+- Pin muro `0.22.72` (`{:muro, "~> 0.22.72"}` in `mix.exs`,
+  `muro: "0.22.72"` in `muro.exs`; `mix.lock` names Hex `0.22.72`)
+  and regenerate every book. That release makes C emit independent
+  of the BEAM scheduler count, so the temporary `+S 8:8` pin on the
+  CI check job and in `scripts/check-books.sh` is dropped. The
+  header stamp is 0.22.72. Emission under `+S 1:1` and `+S 8:8`
+  produces the same C. `mix test` passes (207), `make c-check`
+  passes, and `c/test_conformance.py` passes 71/71 on `muro-hello`
+  and `muro-hello-book`.
+- Close the keep-alive `step_book` gap to handwritten C. `step.muro`
+  binds header end, method, and version once per buffer, and
+  `onBufV` is the clock-free read verdict. `c/step_slice_memo.c`
+  remembers that verdict the way `step_memo.c` remembers the
+  handwritten step. `c/step_book.c` skips a second capture when
+  `prepare_in` already ran, drops the full `BookStep` memset, and
+  marks cold paths `noinline`. On omarzo, keep-alive GET `/`,
+  c=128, workers 4, epoll, `OPT=-O2`, `taskset` 0–3 / 4–7,
+  governor `powersave`, warmup discarded, three 5 s runs per
+  sitting, three rotated sittings (27 runs, errors and non2xx 0):
+  handwritten C 229371 rps, book with the memo 229671 rps
+  (book/C 1.001), book without the memo 208601 rps (0.909). See
+  `bench/NOTES.md`.
+- Add `.gitattributes` so GitHub Linguist stops counting the
+  Python test, bench, and book-check helpers in the Languages bar.
+
 - Refactor the README around a quick start and the published
   23 November 2026 comparison on omarzo. The long core, host,
   example, emit, and check sections move to `docs/`.
