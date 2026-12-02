@@ -29,6 +29,7 @@ defmodule MuroHttp.MixProject do
   defp package do
     [
       licenses: ["MIT"],
+      links: %{"GitHub" => "https://github.com/murolang/muro-http"},
       files: ~w(
         lib
         priv/muro
