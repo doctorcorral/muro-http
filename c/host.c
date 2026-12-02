@@ -118,6 +118,9 @@ typedef struct Slot {
   size_t pend_len;
   int pend_interim; /* first byte of a 100 has not been written */
   int pend_cont; /* the parked span is 100 Continue, partial or not */
+  void *xc; /* transport connection. NULL on plain TCP. */
+  int rd_blocked; /* the transport read waits on a writable socket */
+  int wr_blocked; /* the parked write waits on a readable socket */
 } Slot;
 
 typedef struct Server {
@@ -146,6 +149,7 @@ typedef struct Server {
   int channel; /* listen_fd carries SCM_RIGHTS, it is not a TCP listener */
   int ack_owed; /* SCM_RIGHTS receipts not yet acked to the parent */
   int wake_r; /* self-pipe. SIGINT/SIGTERM write the other end. */
+  const MuroHttpTransport *xt; /* NULL is plain TCP */
 } Server;
 
 /* The body reader re-enters this loop. NULL outside muro_http_serve. */
@@ -225,6 +229,18 @@ static int set_nb_cloexec(int fd) {
 
 static int set_int(int fd, int level, int opt, int value) {
   return setsockopt(fd, level, opt, &value, sizeof value);
+}
+
+/* Plain TCP is read(2) and write(2) on the fd. A transport (TLS)
+   maps its own retries to EAGAIN. */
+static ssize_t slot_read(const Server *sv, Slot *s, uint8_t *p, size_t n) {
+  if (s->xc) return sv->xt->read(s->xc, p, n);
+  return read(s->fd, p, n);
+}
+
+static ssize_t slot_write(const Server *sv, Slot *s, const uint8_t *p, size_t n) {
+  if (s->xc) return sv->xt->write(s->xc, p, n);
+  return write(s->fd, p, n);
 }
 
 /* MURO_TEST_WRITE_LOG is a test hook. It records how many bytes each
@@ -329,7 +345,13 @@ static void status_before_close(Server *sv, Slot *s);
 static void sync_watch(Server *sv, Slot *s) {
   int err;
   if (!s->used) return;
-  if (host_poll_watch(sv->pq, s->fd, s->want_read, s->want_write) < 0) {
+  /* A transport read can wait on a writable socket (rd_blocked) and
+     a transport write on a readable one (wr_blocked). Arm what each
+     waits for. A blocked write is not armed writable: the socket
+     would report ready at once and the retry would spin. */
+  int rd = s->want_read || s->wr_blocked;
+  int wr = (s->want_write && !s->wr_blocked) || (s->rd_blocked && s->want_read);
+  if (host_poll_watch(sv->pq, s->fd, rd, wr) < 0) {
     err = errno;
     fprintf(stderr, "%s: watch %d failed: %s\n", sv->name, s->fd, strerror(err));
     close_slot(sv, s);
@@ -343,6 +365,12 @@ static void close_slot(Server *sv, Slot *s) {
   if (sv->write_fail_after > 0 && sv->writes_ok >= sv->write_fail_after) sv->write_fail_after = 0;
   status_before_close(sv, s);
   host_poll_watch(sv->pq, s->fd, 0, 0);
+  /* Drop the body reader's copy first, then free the transport. */
+  host_in_set_transport(&s->hin, NULL, NULL);
+  if (s->xc) sv->xt->close(s->xc);
+  s->xc = NULL;
+  s->rd_blocked = 0;
+  s->wr_blocked = 0;
   close(s->fd);
   muro_http_step_shutdown(&s->step);
   host_in_close(&s->hin);
@@ -359,11 +387,11 @@ static void close_slot(Server *sv, Slot *s) {
    without waiting: a poll or a sleep here would stall every other
    socket. The peer may miss this last status if its receive window
    is already full. */
-static void write_status(Server *sv, int fd, const uint8_t *p, size_t n) {
+static void write_status(Server *sv, Slot *s, const uint8_t *p, size_t n) {
   size_t off = 0;
-  if (fd < 0 || !p || n == 0) return;
+  if (s->fd < 0 || !p || n == 0) return;
   while (off < n) {
-    ssize_t w = write(fd, p + off, n - off);
+    ssize_t w = slot_write(sv, s, p + off, n - off);
     if (w < 0 && errno == EINTR) continue;
     if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
     if (w <= 0) return;
@@ -385,7 +413,7 @@ static void status_before_close(Server *sv, Slot *s) {
   host_date_fill(date);
   muro_http_step_close_status(&s->step, (const uint8_t *)date, 29, &msg, &n, &log500);
   if (log500) fprintf(stderr, "%s: committed write has no status; sending 500\n", sv->name);
-  if (n > 0) write_status(sv, s->fd, msg, n);
+  if (n > 0) write_status(sv, s, msg, n);
 }
 
 /* One create. The test process waits on this path before it sends
@@ -445,6 +473,7 @@ static void log_step(const Server *sv, const StepOut *out) {
    write error. A signal retry stays here. */
 static int emit_span(Server *sv, Slot *s, const uint8_t *p, size_t len, int interim, size_t *wrote) {
   int spins = 0;
+  s->wr_blocked = 0;
   /* Stall only before the first interim byte, and only while the
      socket has nothing queued. A body already waiting clears the
      counter so the pause cannot land on a later 100. */
@@ -467,12 +496,17 @@ static int emit_span(Server *sv, Slot *s, const uint8_t *p, size_t len, int inte
     size_t chunk = len;
     ssize_t n;
     if (sv->write_limit > 0 && chunk > sv->write_limit) chunk = sv->write_limit;
-    n = write(s->fd, p, chunk);
+    n = slot_write(sv, s, p, chunk);
     if (n < 0 && errno == EINTR) {
       spins += 1;
       continue;
     }
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      /* A TLS write can wait on a readable socket. The caller parks
+         the span and sync_watch arms readable instead of writable. */
+      if (s->xc) s->wr_blocked = sv->xt->write_wants_read(s->xc);
+      return 0;
+    }
     if (n <= 0) return -1;
     *wrote = (size_t)n;
     sv->writes_ok += 1;
@@ -509,7 +543,7 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
     }
     if (out.close_conn) {
       if (out.status_now && out.status && out.status_len)
-        write_status(sv, s->fd, out.status, out.status_len);
+        write_status(sv, s, out.status, out.status_len);
       close_slot(sv, s);
       return;
     }
@@ -600,15 +634,17 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
   fresh = len == 0;
   while (p && len < cap) {
     size_t want = cap - len;
-    ssize_t n = read(s->fd, p + len, want);
+    ssize_t n = slot_read(sv, s, p + len, want);
     if (n > 0) {
       len += (size_t)n;
       muro_http_step_set_in_len(&s->step, len);
       got = 1;
       /* A short read drained the socket. Level-triggered wait
          (epoll or kqueue) reports bytes that arrive later. Keep
-         reading only when this call filled the buffer. */
-      if ((size_t)n < want) break;
+         reading only when this call filled the buffer. A TLS read
+         returns one record at a time, so a short one says nothing
+         about the socket: read on until EAGAIN. */
+      if ((size_t)n < want && !s->xc) break;
       continue;
     }
     if (n == 0) {
@@ -619,6 +655,13 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
     close_slot(sv, s);
     return;
+  }
+  if (s->xc) {
+    int blocked = sv->xt->read_wants_write(s->xc);
+    if (blocked != s->rd_blocked) {
+      s->rd_blocked = blocked;
+      if (!got && !hit_eof && !hangup) sync_watch(sv, s);
+    }
   }
   if (!got && !hit_eof && !hangup) {
     if (len >= cap) close_slot(sv, s);
@@ -633,6 +676,27 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
 }
 
 static int fd_skipped(int fd);
+
+/* One readiness event for one slot. A write parked on a readable
+   socket (wr_blocked) resumes when the socket is readable; the
+   transport then reads what it needs. A read parked on a writable
+   socket (rd_blocked) runs again when the socket is writable. */
+static void slot_event(Server *sv, Slot *s, const HostEv *ev) {
+  if (s->used && s->wr_blocked) {
+    if (ev->readable) {
+      s->wr_blocked = 0;
+      resume_write(sv, s);
+    }
+  } else if (s->used && ev->writable && s->want_write) {
+    resume_write(sv, s);
+  }
+  if (s->used && ev->writable && s->rd_blocked && s->want_read && !ev->readable)
+    on_readable(sv, s, 0);
+  if (s->used && ev->readable && s->want_read) on_readable(sv, s, ev->hangup);
+  else if (s->used && ev->hangup && s->want_read) on_readable(sv, s, 1);
+  else if (s->used && ev->hangup && !ev->writable) close_slot(sv, s);
+}
+
 
 static void on_tick(Server *sv, Slot *s, uint64_t now) {
   int phase;
@@ -737,11 +801,22 @@ static int adopt_fd(Server *sv, int fd) {
   }
   memset(s, 0, sizeof *s);
   s->fd = fd;
+  if (sv->xt) {
+    s->xc = sv->xt->open(sv->xt, fd);
+    if (!s->xc) {
+      close(fd);
+      memset(s, 0, sizeof *s);
+      s->fd = -1;
+      fprintf(stderr, "%s: transport setup failed\n", sv->name);
+      return 1;
+    }
+  }
   inb = malloc(sv->in_cap);
   outb = malloc((size_t)OUT_CAP);
   if (!inb || !outb) {
     free(inb);
     free(outb);
+    if (s->xc) sv->xt->close(s->xc);
     close(fd);
     memset(s, 0, sizeof *s);
     s->fd = -1;
@@ -751,6 +826,7 @@ static int adopt_fd(Server *sv, int fd) {
   muro_http_step_bind(&s->step, inb, sv->in_cap, outb, (size_t)OUT_CAP, &s->hin, &s->want_read,
                       &s->want_write, sv->handler, sv->user, sv->max_body, sv->idle_ms);
   host_in_init(&s->hin, fd, sv->max_body);
+  host_in_set_transport(&s->hin, sv->xt, s->xc);
   s->used = 1;
   sv->nconn += 1;
   memset(&in, 0, sizeof in);
@@ -1027,11 +1103,15 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --drain-ms N           SIGINT/SIGTERM drain. default 1000\n"
           "  --workers N            processes. default 1, max 64\n"
           "  --wait NAME            poll, kqueue, or epoll. default is native\n"
+          "  --tls-cert PEM         serve HTTPS with this certificate chain\n"
+          "  --tls-key PEM          private key for --tls-cert\n"
           "\n"
           "Environment, used when the flag is absent: MURO_HTTP_BIND,\n"
           "MURO_HTTP_PORT, MURO_HTTP_IDLE_MS, MURO_HTTP_MAX_CONNECTIONS,\n"
           "MURO_HTTP_MAX_BODY, MURO_HTTP_DRAIN_MS, MURO_HTTP_WORKERS,\n"
-          "MURO_HTTP_WAIT.\n"
+          "MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT, MURO_HTTP_TLS_KEY.\n"
+          "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
+          "and ALPN http/1.1. Without the TLS flags the port is plain HTTP.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
           "max-connections is per worker. SIGINT and SIGTERM stop\n"
           "accepting, finish an in-flight request, and close idle\n"
@@ -1066,6 +1146,16 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
       return -1;
     }
   }
+  {
+    const char *cert = getenv("MURO_HTTP_TLS_CERT");
+    const char *key = getenv("MURO_HTTP_TLS_KEY");
+    if ((cert && !cert[0]) || (key && !key[0])) {
+      fprintf(stderr, "%s: bad MURO_HTTP_TLS_CERT or MURO_HTTP_TLS_KEY\n", cfg_name(cfg));
+      return -1;
+    }
+    if (cert) cfg->tls_cert = cert;
+    if (key) cfg->tls_key = key;
+  }
   bind = getenv("MURO_HTTP_BIND");
   if (bind) {
     if (!bind[0]) {
@@ -1099,6 +1189,21 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
       return -1;
     }
     cfg->bind_host = val;
+    return 1;
+  }
+  if (strcmp(a, "--tls-cert") == 0 || strcmp(a, "--tls-key") == 0) {
+    if (*index + 1 >= argc) {
+      fprintf(stderr, "%s: %s needs a value\n", cfg_name(cfg), a);
+      return -1;
+    }
+    *index += 1;
+    val = argv[*index];
+    if (!val || !val[0]) {
+      fprintf(stderr, "%s: bad %s\n", cfg_name(cfg), a);
+      return -1;
+    }
+    if (strcmp(a, "--tls-cert") == 0) cfg->tls_cert = val;
+    else cfg->tls_key = val;
     return 1;
   }
   if (strcmp(a, "--wait") == 0) {
@@ -1221,18 +1326,48 @@ static int fd_skipped(int fd) {
   return 0;
 }
 
+/* A TLS record can leave decrypted bytes inside the transport after
+   the socket has drained, for example when the receive buffer filled
+   mid-record. The wait never reports those. Read them here, after
+   each turn, for every slot that wants to read. Each on_readable
+   takes bytes out of the transport or closes the slot (a full buffer
+   the step did not consume), and a transport holds at most one
+   record, so this ends. Plain TCP never calls this. */
+static void read_pending(Server *sv) {
+  for (;;) {
+    int again = 0;
+    int i;
+    for (i = 0; i < sv->max_conn && !sv->fatal; i++) {
+      Slot *s = &sv->slots[i];
+      if (!s->used || !s->xc || !s->want_read || fd_skipped(s->fd)) continue;
+      if (!sv->xt->pending(s->xc)) continue;
+      on_readable(sv, s, 0);
+      if (s->used && s->xc && s->want_read && sv->xt->pending(s->xc)) again = 1;
+    }
+    if (!again) return;
+  }
+}
+
+/* 1 when a transport read on this slot last returned EAGAIN waiting
+   for a writable socket (TLS). Plain TCP has no transport: 0, with no
+   further work. */
+static int slot_read_wants_write(const Server *sv, const Slot *s) {
+  return s && s->used && s->xc && sv->xt->read_wants_write(s->xc);
+}
+
 /* 1 when the socket is readable or hung up. 0 on timeout or EINTR.
-   -1 when poll fails. */
-static int poll_one(int fd, int ms) {
+   -1 when poll fails. want_out waits for writable instead of
+   readable: a transport read that needs to send first. */
+static int poll_one(int fd, int ms, int want_out) {
   struct pollfd pfd;
   int pr;
   pfd.fd = fd;
-  pfd.events = POLLIN;
+  pfd.events = want_out ? POLLOUT : POLLIN;
   pfd.revents = 0;
   pr = poll(&pfd, 1, ms);
   if (pr < 0 && errno == EINTR) return 0;
   if (pr < 0) return -1;
-  if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return 1;
+  if (pr > 0 && (pfd.revents & (POLLIN | POLLOUT | POLLHUP | POLLERR | POLLNVAL))) return 1;
   return 0;
 }
 
@@ -1247,13 +1382,15 @@ int host_io_once(int watch_fd) {
   Slot *body = NULL;
   int saved_rd = 0;
   int saved_wr = 0;
+  int saved_rb = 0;
+  int body_out = 0;
   int saw_body = 0;
   int n;
   int i;
   if (watch_fd < 0) return -1;
   if (!sv) {
     if (host_io_should_stop()) return -1;
-    return poll_one(watch_fd, 200);
+    return poll_one(watch_fd, 200, 0);
   }
   note_drain(sv);
   if (sv->draining && (sv->nconn == 0 || host_poll_now_ms() >= sv->drain_deadline)) return -1;
@@ -1266,7 +1403,7 @@ int host_io_once(int watch_fd) {
       uint64_t left;
       if (deep->deadline == 0) deep->deadline = now + (uint64_t)sv->idle_ms;
       if (deep->deadline <= now) {
-        rc = poll_one(watch_fd, 0);
+        rc = poll_one(watch_fd, 0, slot_read_wants_write(sv, deep));
         if (rc > 0) return 0;
         if (rc < 0) return -1;
         deep->deadline = 0;
@@ -1277,7 +1414,7 @@ int host_io_once(int watch_fd) {
       if (left > 86400000ull) left = 86400000ull;
       wait_ms = (int)left;
     }
-    rc = poll_one(watch_fd, wait_ms);
+    rc = poll_one(watch_fd, wait_ms, slot_read_wants_write(sv, deep));
     note_drain(sv);
     if (sv->draining && host_poll_now_ms() >= sv->drain_deadline) return -1;
     if (rc < 0) return -1;
@@ -1294,11 +1431,17 @@ int host_io_once(int watch_fd) {
     uint64_t now = host_poll_now_ms();
     saved_rd = body->want_read;
     saved_wr = body->want_write;
-    /* POLLIN only. A writable socket is level-triggered and would
-       wake this wait on every turn while the handler is still
-       reading the body. */
+    saved_rb = body->rd_blocked;
+    /* POLLIN only, with one exception. A writable socket is level-
+       triggered and would wake this wait on every turn while the
+       handler is still reading the body. But a transport read that
+       last returned EAGAIN for a writable socket (TLS needing to
+       send before it can read) is not woken by input, so wait for
+       writable exactly then. */
+    body_out = slot_read_wants_write(sv, body);
     body->want_read = 1;
     body->want_write = 0;
+    body->rd_blocked = body_out;
     sync_watch(sv, body);
     /* The book timer is off in decide and write. Arm the host idle
        deadline so a stalled body still expires. A byte of progress
@@ -1313,6 +1456,7 @@ int host_io_once(int watch_fd) {
   if (body && body->used && body->fd == watch_fd) {
     body->want_read = saved_rd;
     body->want_write = saved_wr;
+    body->rd_blocked = saved_rb;
     sync_watch(sv, body);
   }
   if (n < 0) {
@@ -1322,7 +1466,9 @@ int host_io_once(int watch_fd) {
   note_drain(sv);
   for (i = 0; i < n; i++) {
     Slot *s;
-    if (body && evs[i].fd == watch_fd && (evs[i].readable || evs[i].hangup)) saw_body = 1;
+    if (body && evs[i].fd == watch_fd &&
+        (evs[i].readable || evs[i].hangup || (body_out && evs[i].writable)))
+      saw_body = 1;
     if (evs[i].timer) {
       uint64_t now = host_poll_now_ms();
       int k;
@@ -1345,11 +1491,9 @@ int host_io_once(int watch_fd) {
       close_slot(sv, s);
       continue;
     }
-    if (s->used && evs[i].writable && s->want_write) resume_write(sv, s);
-    if (s->used && evs[i].readable && s->want_read) on_readable(sv, s, evs[i].hangup);
-    else if (s->used && evs[i].hangup && s->want_read) on_readable(sv, s, 1);
-    else if (s->used && evs[i].hangup && !evs[i].writable) close_slot(sv, s);
+    slot_event(sv, s, &evs[i]);
   }
+  if (sv->xt) read_pending(sv);
   io_depth -= 1;
   if (body && body->used && body->fd == watch_fd && body->body_idle && !saw_body) return -1;
   if (sv->draining && (sv->nconn == 0 || host_poll_now_ms() >= sv->drain_deadline)) return -1;
@@ -1400,6 +1544,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   sv.write_log = getenv("MURO_TEST_WRITE_LOG");
   sv.handler = handler;
   sv.user = user;
+  sv.xt = cfg->transport;
   if (sv.write_log && !sv.write_log[0]) sv.write_log = NULL;
   name = cfg_name(cfg);
   snprintf(sv.name, sizeof sv.name, "%s", name);
@@ -1529,13 +1674,9 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
         close_slot(&sv, s);
         continue;
       }
-      if (s->used && evs[i].writable && s->want_write) resume_write(&sv, s);
-      if (s->used && evs[i].readable && s->want_read) on_readable(&sv, s, evs[i].hangup);
-      else if (s->used && evs[i].hangup && s->want_read) on_readable(&sv, s, 1);
-      else if (s->used && evs[i].hangup && !evs[i].writable) {
-        close_slot(&sv, s);
-      }
+      slot_event(&sv, s, &evs[i]);
     }
+    if (sv.xt && !sv.fatal) read_pending(&sv);
     if (sv.draining) {
       close_idles(&sv);
       if (sv.nconn == 0 || host_poll_now_ms() >= sv.drain_deadline) break;
@@ -2114,6 +2255,10 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
       cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0)
     return -1;
+  if ((cfg->tls_cert || cfg->tls_key) && !cfg->transport) {
+    fprintf(stderr, "%s: --tls-cert and --tls-key need a -tls build (OpenSSL)\n", cfg_name(cfg));
+    return -1;
+  }
   workers = cfg->workers;
   if (workers < 1 || workers > 64) {
     fprintf(stderr, "%s: bad workers\n", cfg_name(cfg));

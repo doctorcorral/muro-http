@@ -33,22 +33,40 @@ void host_in_init(struct HostIn *in, int fd, uint64_t max_body) {
   in->pub.in = in;
 }
 
+void host_in_set_transport(struct HostIn *in, const MuroHttpTransport *xt, void *xc) {
+  if (!in) return;
+  in->xt = xc ? xt : NULL;
+  in->xc = xt ? xc : NULL;
+}
+
 void host_in_reset(struct HostIn *in) {
   int fd;
   uint64_t max_body;
+  const MuroHttpTransport *xt;
+  void *xc;
   if (!in) return;
   fd = in->fd;
   max_body = in->max_body;
+  xt = in->xt;
+  xc = in->xc;
   free(in->hold);
   free(in->decoded);
   free(in->nextq);
   memset(in, 0, sizeof *in);
   in->fd = fd;
   in->max_body = max_body;
+  in->xt = xt;
+  in->xc = xc;
   in->pub.in = in;
 }
 
-void host_in_close(struct HostIn *in) { host_in_reset(in); }
+/* No transport pointer outlives the connection, even briefly. */
+void host_in_close(struct HostIn *in) {
+  if (!in) return;
+  in->xt = NULL;
+  in->xc = NULL;
+  host_in_reset(in);
+}
 
 void host_in_capture(struct HostIn *in, const uint8_t *buf, size_t n) {
   muro__slice sl;
@@ -334,7 +352,10 @@ int host_in_take_next(struct HostIn *in, uint8_t **p, size_t *n) {
   return 1;
 }
 
+/* A transport can hold bytes the socket no longer shows as
+   readable (a decrypted TLS record). Read those before waiting. */
 static int wait_read(struct HostIn *in) {
+  if (in->xc && in->xt->pending(in->xc)) return 0;
   if (host_io_should_stop()) {
     in->err = 400;
     return -1;
@@ -372,6 +393,11 @@ static void save_rest(struct HostIn *in) {
   in->scratch_off = in->scratch_len;
 }
 
+static ssize_t sock_read(struct HostIn *in, uint8_t *dst, size_t cap) {
+  if (in->xc) return in->xt->read(in->xc, dst, cap);
+  return read(in->fd, dst, cap);
+}
+
 static int take_byte(struct HostIn *in, uint8_t *b) {
   ssize_t r;
   for (;;) {
@@ -384,7 +410,7 @@ static int take_byte(struct HostIn *in, uint8_t *b) {
     return 1;
   }
   if (wait_read(in) < 0) return -1;
-  r = read(in->fd, in->scratch, sizeof in->scratch);
+  r = sock_read(in, in->scratch, sizeof in->scratch);
   if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
   if (r < 0) {
     in->err = 400;
@@ -431,7 +457,7 @@ static int read_cl(struct HostIn *in, uint8_t *dst, size_t cap) {
   }
   for (;;) {
     if (wait_read(in) < 0) return -1;
-    r = read(in->fd, dst, left);
+    r = sock_read(in, dst, left);
     if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
     if (r < 0 || r == 0) {
       in->err = 400;

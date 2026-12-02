@@ -4,6 +4,9 @@
    Any other method is 405. No SQLite, no JWT, and no challenge route. */
 
 #include "muro_http.h"
+#ifdef MURO_HTTP_TLS
+#include "host_tls.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -124,6 +127,10 @@ int main(int argc, char **argv) {
   rc = muro_http_config_parse(&cfg, argc, argv);
   if (rc > 0) return 0;
   if (rc < 0) return 2;
+#ifdef MURO_HTTP_TLS
+  /* The -tls build. Without --tls-cert and --tls-key it is plain HTTP. */
+  if (muro_http_tls_attach(&cfg) < 0) return 2;
+#endif
   rc = muro_http_serve(&cfg, on_req, NULL);
   if (rc == -2) return 2;
   return rc == 0 ? 0 : 1;

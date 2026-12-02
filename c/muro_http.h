@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <sys/types.h>
 
 /* A reusable HTTP/1.1 server. The books choose framing, admission,
    keep-alive, and close. The handler chooses the status, the extra
@@ -106,6 +107,29 @@ typedef struct MuroHttpResponse {
    -1 sends nothing. */
 typedef int (*MuroHttpHandler)(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user);
 
+/* The byte stream under HTTP/1.1. A NULL transport is plain TCP:
+   read(2) and write(2) on the socket, and nothing else. c/host_tls.c
+   supplies TLS. open runs once per accepted socket and NULL refuses
+   it. read and write return >0, or -1 with errno; EAGAIN means wait.
+   read returns 0 at a clean end of stream. read_wants_write is 1
+   when the last EAGAIN from read waits on a writable socket.
+   write_wants_read is 1 when the last EAGAIN from write waits on a
+   readable socket; TLS can need peer bytes before it can go on.
+   pending is 1 when bytes already arrived that the next read returns
+   without the socket becoming readable. close sends what a clean
+   end needs, best effort, then frees conn. The host closes the fd. */
+typedef struct MuroHttpTransport MuroHttpTransport;
+struct MuroHttpTransport {
+  void *(*open)(const MuroHttpTransport *t, int fd);
+  ssize_t (*read)(void *conn, uint8_t *dst, size_t cap);
+  ssize_t (*write)(void *conn, const uint8_t *src, size_t n);
+  int (*pending)(void *conn);
+  int (*read_wants_write)(void *conn);
+  int (*write_wants_read)(void *conn);
+  void (*close)(void *conn);
+  void *ctx;
+};
+
 typedef struct MuroHttpConfig {
   const char *bind_host; /* NULL is 127.0.0.1. IPv4 only. */
   int port;
@@ -115,6 +139,12 @@ typedef struct MuroHttpConfig {
   int max_body; /* default 8388608. 0 rejects every positive length. */
   int drain_ms; /* default 1000. SIGINT and SIGTERM wait this long. */
   int workers;  /* 1..64 processes. Default 1. max_conn is per worker. */
+  const char *tls_cert; /* PEM chain. --tls-cert or MURO_HTTP_TLS_CERT. */
+  const char *tls_key;  /* PEM key. --tls-key or MURO_HTTP_TLS_KEY. */
+  /* NULL is plain TCP. muro_http_tls_attach (c/host_tls.h) sets TLS.
+     serve returns -1 when tls_cert or tls_key is set and this is
+     NULL: the binary was built without TLS. */
+  const MuroHttpTransport *transport;
 } MuroHttpConfig;
 
 void muro_http_config_init(MuroHttpConfig *cfg);

@@ -19,6 +19,7 @@ c/test_tags
 c/test_hello
 c/test_serve
 c/test_workers
+c/test_transport
 c/test_http11
 c/test_step
 c/test_step_slice
@@ -26,6 +27,8 @@ c/test_book_host
 c/muro-httpd
 c/muro-hello
 c/muro-hello-book
+c/muro-hello-tls
+c/muro-hello-book-tls
 c/muro-stream
 /bench/loadgen
 /bench/go-hello/go-hello
