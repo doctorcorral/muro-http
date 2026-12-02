@@ -1,0 +1,140 @@
+# HTTP/2 framing and stream states
+
+`priv/muro/http2/h2.muro` is a checked book for the binary layer of
+HTTP/2 (RFC 9113): the connection preface, the frame header, the
+structural rules of each frame type, the field-block rule for
+`CONTINUATION`, the error codes, and the stream state machine.
+`mix muro.gen` emits it to `c/generated/h2.{c,h}` (C prefix `h2_`),
+`lib/muro_http/h2.ex`, and `test/h2_test.exs`.
+
+The book is a set of pure functions of octets and small enums. It does
+not read a socket, keep a clock, decode HPACK, count flow-control
+windows, or number streams. The C host does not call it yet, and the
+HTTP/1.1 books and the TLS transport do not depend on it.
+
+## Preface
+
+`checkPreface s` returns `prefaceOk` when the first 24 octets are
+`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` (octets after them are frames),
+`prefacePartial` when fewer arrived and every one of them matches
+(none included), and `prefaceBad` as soon as one octet is wrong.
+
+## Frame header
+
+`parseHeader s` reads the nine-octet header (RFC 9113 4.1) into
+`hdr ok len ty flags sid rbit`: a 24-bit length, 8-bit type, 8-bit
+flags, and a 31-bit stream identifier. `ok` is 0 for fewer than nine
+octets. The reserved bit is returned as `rbit` and is not part of
+`sid`. `encOctet len ty flags sid i` is octet `i` of the header for
+those fields. Each field is cut to its width, and the reserved bit is
+always sent as 0. `roundTrip` decodes what `encOctet` wrote and
+compares the fields.
+
+## One frame
+
+```
+checkFrame f maxFrame role expect : Verdict
+```
+
+`f` starts at a frame. `maxFrame` is this endpoint's
+`SETTINGS_MAX_FRAME_SIZE` (16384 to 16777215). `role` is `roleServer`
+or `roleClient`. `expect` is the stream of an open field block, or 0.
+The verdict is `verdict cls code`. The class tags are 0 ok, 1 ignore,
+2 more, 3 stream error, and 4 connection error. `code` is the RFC 9113
+section 7 error code, whose C tag is its wire value. `frameClass` and
+`frameCode` give the two as enums. `classAtDefault`, `classAtMax`, and
+`classAtExpect` (and the `code` versions) take the limit and `expect`
+as `Nat`, which the generated ExUnit suite can pass. Host code calls
+`checkFrame`.
+
+Rules, in the order the book applies them:
+
+1. Fewer than nine octets is `more`.
+2. While a field block is open, the next frame must be `CONTINUATION`
+   on that stream. Anything else, an unknown type included, is a
+   connection `PROTOCOL_ERROR`. With no block open, `CONTINUATION` is
+   that error.
+3. A length above `maxFrame` is refused from the header, before the
+   payload arrives: `FRAME_SIZE_ERROR`, a connection error for
+   `HEADERS`, `PUSH_PROMISE`, `CONTINUATION`, `SETTINGS`, and stream 0,
+   otherwise a stream error (4.2).
+4. Fewer octets than the header plus the length is `more`.
+5. The frame's own rules (section 6). Octets after the frame are not
+   read.
+
+| Frame | Rules |
+| --- | --- |
+| `DATA` | stream 0 is `PROTOCOL_ERROR`; `PADDED` needs the Pad Length octet (`FRAME_SIZE_ERROR`), and a pad length of at least the payload length is `PROTOCOL_ERROR` |
+| `HEADERS` | stream 0; the `PADDED` and `PRIORITY` fields must fit (`FRAME_SIZE_ERROR`); padding longer than what remains; a stream that depends on itself is a stream `PROTOCOL_ERROR` |
+| `PRIORITY` | stream 0; length 5, else a stream `FRAME_SIZE_ERROR`; self-dependency |
+| `RST_STREAM` | stream 0; length 4 |
+| `SETTINGS` | stream 0 only; an ack has length 0; otherwise a multiple of 6; `ENABLE_PUSH` 0 or 1 (a client refuses 1), `INITIAL_WINDOW_SIZE` at most 2^31-1 (`FLOW_CONTROL_ERROR`), `MAX_FRAME_SIZE` 16384 to 16777215; the first bad parameter names the code; unknown ids are ignored |
+| `PUSH_PROMISE` | a server refuses it (8.4); stream 0; padding; promised stream 0 |
+| `PING` | stream 0; length 8 |
+| `GOAWAY` | stream 0; length at least 8 |
+| `WINDOW_UPDATE` | length 4; a zero increment is a stream error on a stream and a connection error on stream 0 |
+| `CONTINUATION` | stream 0; only inside an open block |
+| other types | `ignore` (4.1) |
+
+`nextExpect ty flags sid expect` is the open block after a frame
+`checkFrame` took: `HEADERS` and `PUSH_PROMISE` without `END_HEADERS`
+open one on their stream, and `CONTINUATION` with `END_HEADERS` closes
+it.
+
+## Stream states
+
+`next s e` and `fault s e` are the table of RFC 9113 5.1: seven states
+(`ssIdle` to `ssClosed`) by sixteen events (a received or sent
+`HEADERS`, `HEADERS` with `END_STREAM`, `DATA`, `DATA` with
+`END_STREAM`, `RST_STREAM`, `PRIORITY`, `WINDOW_UPDATE`, and
+`PUSH_PROMISE` naming the stream). `fault` is `fNone`, `fStreamClosed`
+(stream error `STREAM_CLOSED`), `fConnProtocol` (connection
+`PROTOCOL_ERROR`), `fConnStreamClosed` (connection `STREAM_CLOSED`),
+or `fSend` (this endpoint must not send that frame; nothing goes on the
+wire). A refused event keeps the state. `faultClass` and `faultCode`
+map a fault to a verdict class and error code.
+
+A closed stream accepts `RST_STREAM`, `PRIORITY`, and `WINDOW_UPDATE`
+from the peer, which may not yet know it closed. It answers `DATA` with
+a stream `STREAM_CLOSED` and `HEADERS` with a connection
+`STREAM_CLOSED`. The table does not tell a stream closed by
+`RST_STREAM` from one closed by `END_STREAM`, and it keeps no clock.
+
+## What is checked
+
+`mix muro.check` reduces the closed equations: each frame rule above
+with its class and code, the preface cases, header decode and
+`roundTrip` on chosen values, the field-block steps, and request and
+response lifecycles. It also checks properties for every state and
+event: a refused event keeps the state, no event moves a stream back
+(nothing returns to idle), a received frame is never a local-send
+fault, closed is final, `RST_STREAM` closes every stream that has left
+idle, `PRIORITY` is accepted in every state, and a promised stream has
+to be idle. Those are the table by cases. Header `roundTrip` has no
+proof for every word.
+
+`make c-h2-check` (part of `make c-check`, so also `make c-sanitize`)
+builds `c/test_h2.c` against `c/generated/h2.o`. It compares the
+emitted object with a second statement of RFC 9113 written in that
+file, on hand-built vectors for every rule above and on 1.5 million
+seeded random frames, and checks:
+
+- every preface prefix, and a wrong octet at each of the 24 positions
+- encode and parse round trips on boundaries and random words, the
+  reserved bit, and the 24-bit and 31-bit limits
+- growing prefixes of each frame type, which stay `more` until whole
+- `SETTINGS` bounds for every parameter and both roles
+- all 112 state and event pairs, `next` and `fault`
+- `CONTINUATION` interleaving, including that it is refused before the
+  size rule and before the payload arrives
+
+`mix test` runs the generated `test/h2_test.exs`. It covers the
+equations whose arguments and results are not raw machine words. The
+header, word, and `nextExpect` equations are skipped there (the
+generated file lists them) and are covered by the C driver.
+
+## Not here yet
+
+HPACK, the stream and connection flow-control windows, stream
+numbering and the concurrency limit, the `SETTINGS` ack timeout,
+`GOAWAY` bookkeeping, and the C host and ALPN `h2` wiring.

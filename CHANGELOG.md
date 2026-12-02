@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Add the first slice of a checked HTTP/2 book, `priv/muro/http2/h2.muro`
+  (RFC 9113): the connection preface, the frame header decode and
+  encode with the reserved bit and the 24-bit and 31-bit limits, the
+  frame size limit, the structural rules of every frame type in
+  section 6 (padding, priority self-dependency, `SETTINGS` parameter
+  bounds, `PUSH_PROMISE`, zero `WINDOW_UPDATE`), the `CONTINUATION`
+  field-block rule, the error codes, and the section 5.1 stream state
+  machine. Emitted to `c/generated/h2.{c,h}`, `lib/muro_http/h2.ex`,
+  and `test/h2_test.exs`. The book proves properties of the stream
+  table for every state and event, and `c/test_h2.c` (`make
+  c-h2-check`, part of `make c-check` and `make c-sanitize`) compares
+  the emitted C with an independent statement of the rules on hand
+  vectors and a seeded random sweep. HPACK, flow-control windows, and
+  the C host and ALPN `h2` wiring are not part of this slice. The
+  HTTP/1.1 books and the TLS transport are unchanged.
+
 - Opt-in HTTPS on the C host with OpenSSL. `c/host_tls.c` is a
   non-blocking `SSL` transport inside the existing epoll, kqueue,
   or poll loop: `--tls-cert` and `--tls-key` (or
