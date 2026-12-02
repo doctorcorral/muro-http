@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Opt-in HTTPS on the C host with OpenSSL. `c/host_tls.c` is a
+  non-blocking `SSL` transport inside the existing epoll, kqueue,
+  or poll loop: `--tls-cert` and `--tls-key` (or
+  `MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`), TLS 1.2 minimum,
+  ALPN `http/1.1` with `no_application_protocol` for a client that
+  offers neither, and an exit 2 for a certificate or key that does
+  not load or match. `MuroHttpConfig.transport` is NULL on plain
+  TCP, so the plain path keeps `read(2)` and `write(2)`. New targets
+  `c/muro-hello-tls`, `c/muro-hello-book-tls`, `c-tls`,
+  `c-tls-check`, `c-conformance-tls`, and `c-sanitize-tls`;
+  `make c-check` and the plain binaries do not link OpenSSL.
+  `c/test_tls.py` adds 35 HTTPS and ALPN cases per server and runs
+  `c/test_conformance.py` over HTTPS (`--tls CERT KEY`, 71/71) and
+  plain HTTP (71/71) on both `-tls` builds.
+
 ## 0.1.0 — 2026-12-01
 
 - Release `0.1.0`. The library version is `0.1.0`.

@@ -5,7 +5,13 @@ CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generate
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check
+.PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls
+
+# HTTPS is opt-in: only the -tls targets compile c/host_tls.c and link
+# OpenSSL. c-check and the plain binaries do not need it. Override
+# both on a host without pkg-config, e.g. OPENSSL_LIBS="-lssl -lcrypto".
+OPENSSL_CFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null)
+OPENSSL_LIBS ?= $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto)
 
 bench/loadgen: bench/loadgen.c
 	$(CC) -Wall -Wextra -Werror -std=c11 -O2 -o $@ bench/loadgen.c -pthread
@@ -193,6 +199,36 @@ c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
 c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(HOST)
 
+# TLS builds. Same host and book objects as the plain servers. The
+# transport is chosen at run time: no --tls-cert, no TLS.
+c/host_tls.o: c/host_tls.c c/host_tls.h c/muro_http.h
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -c -o $@ c/host_tls.c
+
+c/hello_tls.o: examples/hello/hello.c c/host_tls.h c/muro_http.h
+	$(CC) $(CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/hello/hello.c
+
+c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS)
+
+c/muro-hello-book-tls: c/hello_tls.o c/host_tls.o $(BOOK_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(BOOK_HOST) $(OPENSSL_LIBS)
+
+c-tls: c/muro-hello-tls c/muro-hello-book-tls
+
+# HTTPS and ALPN cases, then the HTTP/1.1 suite over TLS, on both
+# servers. Needs the openssl CLI for the throwaway certificate.
+c-tls-check: c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py c/muro-hello-book-tls c/muro-hello-book
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py c/muro-hello-tls c/muro-hello
+
+c-conformance-tls: c/muro-hello-tls c/muro-hello-book-tls
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py --conformance-only c/muro-hello-book-tls
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py --conformance-only c/muro-hello-tls
+
+c-sanitize-tls:
+	$(MAKE) clean
+	$(MAKE) c-tls-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
+
 c-conformance: c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello
 
@@ -231,7 +267,7 @@ c-sanitize:
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 clean:
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_step_slice c/test_book_host bench/loadgen fuzz/step_fuzz
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_step_slice c/test_book_host bench/loadgen fuzz/step_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.

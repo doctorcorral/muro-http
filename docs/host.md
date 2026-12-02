@@ -345,6 +345,22 @@ there. `MURO_HTTP_WORKERS` and `--workers` are 1 through 64. The
 default is 1 and does not fork. `--wait poll` or
 `MURO_HTTP_WAIT=poll` forces `poll(2)`.
 
+### Transport
+
+`MuroHttpConfig.transport` is the byte stream under the step. NULL
+is plain TCP: `read(2)` and `write(2)` on the socket and nothing
+else. `c/host_tls.c` is the OpenSSL transport. `open` makes one
+`SSL` per accepted socket. `SSL_ERROR_WANT_READ` and
+`SSL_ERROR_WANT_WRITE` come back as `EAGAIN`, so the handshake and
+every record wait in the same loop as any other socket. A read that
+waits on a writable socket sets `rd_blocked`, and the slot watches
+for writable until that read runs again. A record can leave
+decrypted bytes inside the transport after the socket has drained
+(`pending`); `read_pending` reads those after each turn, and the
+body reader checks `pending` before it waits. Close sends one
+non-blocking `close_notify` unless the session failed. The step
+and the books see the same bytes either way.
+
 ## Limits
 
 - The core binds one IPv4 address. The default is `127.0.0.1`.

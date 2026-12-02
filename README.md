@@ -64,6 +64,35 @@ variables in `--help`.
 `c/muro-stream`, which pulls chunked and known-length bodies. Those
 servers are documented in [docs/examples.md](docs/examples.md).
 
+### HTTPS
+
+HTTPS is opt-in and uses OpenSSL (`libssl` and `libcrypto`, found
+with `pkg-config openssl`). Only the `-tls` targets link it; the
+plain binaries and `make c-check` do not need it:
+
+```sh
+make c-tls   # c/muro-hello-tls and c/muro-hello-book-tls
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -days 30 -subj /CN=localhost -keyout key.pem -out cert.pem
+./c/muro-hello-book-tls --port 8443 --tls-cert cert.pem --tls-key key.pem
+curl -k https://127.0.0.1:8443/
+```
+
+`--tls-cert` is a PEM certificate chain and `--tls-key` its PEM
+private key (or `MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`). A
+file that does not load, or a key that does not match, exits 2
+before listening. TLS 1.2 is the minimum. ALPN offers `http/1.1`;
+a client that offers ALPN without `http/1.1` gets
+`no_application_protocol`, and a client with no ALPN is served
+HTTP/1.1. A plain HTTP request or other junk on the TLS port fails
+the handshake and is closed. Without the TLS flags a `-tls` binary
+is plain HTTP. A plain binary given the TLS flags exits 1. The
+handshake, reads, and writes are non-blocking inside the same
+epoll, kqueue, or poll loop, under the same idle, header, and body
+deadlines; workers inherit the loaded context. Another server links
+`c/host_tls.o` and calls `muro_http_tls_attach(&cfg)` (`c/host_tls.h`)
+after `muro_http_config_parse`.
+
 ### A handler of your own
 
 `c/muro_http.h` is the reusable server. The snippet below is a
@@ -118,11 +147,16 @@ run is the C host.
 ```sh
 make c-check
 make c-conformance
+make c-tls-check   # needs OpenSSL and the openssl CLI
 ```
 
 `make c-check` compiles with `-Wall -Wextra -Werror -std=c11 -O2`
 and runs the C drivers. `make c-conformance` runs
-`c/test_conformance.py` against `c/muro-hello`. Book type-checking,
+`c/test_conformance.py` against `c/muro-hello`. `make c-tls-check`
+runs `c/test_tls.py` on both `-tls` servers with a throwaway
+self-signed certificate: HTTPS and ALPN cases, then the same
+conformance suite over HTTPS and over plain HTTP on that binary.
+`make c-sanitize-tls` runs it under ASan and UBSan. Book type-checking,
 emit comparison, and `mix test` are in
 [docs/check.md](docs/check.md).
 
@@ -214,6 +248,7 @@ and the wait. The backend contract is
 priv/muro/http/     muro books
 c/muro_http.h       reusable C server API
 c/host.c, c/step.c  socket adapter and one-connection step
+c/host_tls.c        optional OpenSSL transport (`-tls` builds)
 c/generated/        committed C emit
 examples/hello      c/muro-hello
 examples/stream     c/muro-stream

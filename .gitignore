@@ -26,6 +26,8 @@ c/test_book_host
 c/muro-httpd
 c/muro-hello
 c/muro-hello-book
+c/muro-hello-tls
+c/muro-hello-book-tls
 c/muro-stream
 /bench/loadgen
 /bench/go-hello/go-hello

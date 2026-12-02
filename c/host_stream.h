@@ -23,6 +23,8 @@ struct MuroHttpBody {
 
 struct HostIn {
   int fd;
+  const MuroHttpTransport *xt; /* NULL is plain read(2) on fd */
+  void *xc;
   uint64_t max_body;
   uint8_t *hold;
   size_t hold_len;
@@ -48,6 +50,8 @@ struct HostIn {
 };
 
 void host_in_init(struct HostIn *in, int fd, uint64_t max_body);
+/* Body reads go through xt and xc. host_in_reset keeps them. */
+void host_in_set_transport(struct HostIn *in, const MuroHttpTransport *xt, void *xc);
 void host_in_reset(struct HostIn *in);
 void host_in_close(struct HostIn *in);
 

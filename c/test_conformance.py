@@ -11,11 +11,16 @@ Limits this server already has, and this file checks on the wire:
   any other header block past 16384     -> 431, close
   Content-Length or chunk size past --max-body -> 413, close
   idle silence longer than --idle-ms    -> close, no status
+
+With --tls CERT KEY the same cases run over HTTPS: the server gets
+--tls-cert and --tls-key, and every client socket is TLS with ALPN
+http/1.1. c/test_tls.py drives that against the -tls builds.
 """
 
 import os
 import select
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -25,6 +30,20 @@ HELLO = b"hello\n"
 # Book cap. A request line with no LF in this many bytes is 414.
 # A header block longer than this is 431.
 HDR_CAP = 16384
+
+# Set by --tls CERT KEY, or by c/test_tls.py: {"cert", "key", "ctx"}.
+TLS = None
+
+
+def tls_client_context():
+    """A test client: TLS 1.2 or newer, ALPN http/1.1, and no
+    certificate check, because the certificate is a throwaway."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
 
 results = []
 
@@ -85,6 +104,8 @@ class Server:
         ]
         if self.max_body is not None:
             argv += ["--max-body", str(self.max_body)]
+        if TLS:
+            argv += ["--tls-cert", TLS["cert"], "--tls-key", TLS["key"]]
         env = {k: v for k, v in os.environ.items() if not k.startswith("MURO_")}
         env["MURO_HTTP_WAIT"] = "epoll"
         self.proc = subprocess.Popen(
@@ -186,6 +207,16 @@ class Conn:
     def __init__(self, port, timeout=3):
         self.s = socket.create_connection((HOST, port), timeout=timeout)
         self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if TLS:
+            raw = self.s
+            try:
+                self.s = TLS["ctx"].wrap_socket(raw)
+            except Exception:
+                raw.close()
+                raise
+            if self.s.selected_alpn_protocol() != "http/1.1":
+                self.s.close()
+                raise Fail("alpn %r" % self.s.selected_alpn_protocol())
         self.buf = b""
 
     def close(self):
@@ -201,7 +232,9 @@ class Conn:
 
     def shutdown_write(self):
         try:
-            self.s.shutdown(socket.SHUT_WR)
+            # SSLSocket.shutdown drops the TLS state, and the response
+            # still has to be read. Half-close the TCP socket under it.
+            socket.socket.shutdown(self.s, socket.SHUT_WR)
         except OSError:
             pass
 
@@ -214,6 +247,8 @@ class Conn:
             b = self.s.recv(8192)
         except socket.timeout:
             return False
+        except (ssl.SSLZeroReturnError, ssl.SSLEOFError):
+            return True
         if not b:
             return True
         self.buf += b
@@ -1099,8 +1134,13 @@ def run_many(srv):
     )
 
 
-def main():
-    bin_path = sys.argv[1] if len(sys.argv) > 1 else "c/muro-hello"
+def main(argv=None):
+    global TLS
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) >= 3 and args[0] == "--tls":
+        TLS = {"cert": args[1], "key": args[2], "ctx": tls_client_context()}
+        args = args[3:]
+    bin_path = args[0] if args else "c/muro-hello"
     fails = 0
     main_srv = Server(bin_path, idle_ms=4000, max_conn=40)
     try:

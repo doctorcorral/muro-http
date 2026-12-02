@@ -50,6 +50,22 @@ is not
 in that target. It reads a trace on stdin. It is not a pass/fail
 driver.
 
+`make c-tls-check` builds `c/muro-hello-tls` and
+`c/muro-hello-book-tls` (OpenSSL) and runs `c/test_tls.py` against
+each with a throwaway P-256 certificate from the `openssl` CLI. It
+checks startup refusals (missing or mismatched certificate and key,
+a plain binary given the TLS flags), HTTPS GET, POST with
+Content-Length and chunked bodies (including streamed bodies past
+16384 bytes), keep-alive reuse, pipelining, decrypted bytes left in
+the transport under `MURO_TEST_IN_CAP=256`, ALPN `http/1.1` from
+Python, `openssl s_client`, and `curl`, `no_application_protocol`
+for an h2-only offer, TLS 1.2 and 1.3 accepted and 1.1 refused,
+plain HTTP and junk on the TLS port closed, a stalled handshake that
+neither blocks other connections nor outlives the idle deadline,
+`close_notify`, two workers, and drain. Then it runs
+`c/test_conformance.py --tls CERT KEY` and the plain suite on the
+same binary. `make c-sanitize-tls` is the same under ASan and UBSan.
+
 `c/shim.c` defines `muro__ALLOC` as a bump arena. The classifier
 driver links `c/generated/request.c` and the shim. It does not link
 `decide.c`. `request.muro` does not import that book. Do not link
