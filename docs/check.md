@@ -39,6 +39,14 @@ the emit of `priv/muro/http2/h2.muro`. It needs no host, socket, or
 OpenSSL, and it is part of `make c-check` and `make c-sanitize`. See
 [http2.md](http2.md).
 
+`make c-h2sem-check` builds and runs `c/test_h2sem` on
+`c/generated/h2sem.c`, the emit of `priv/muro/http2/h2sem.muro`. It
+compares the flow-control windows and the field rules with an
+independent C statement of them on hand vectors, boundary sweeps, and
+over a million seeded random cases, and fails if the book allocated.
+It needs no host, socket, or OpenSSL, and it is part of `make c-check`
+and `make c-sanitize`. See [h2sem.md](h2sem.md).
+
 ## C driver
 
 `make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,

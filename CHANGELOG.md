@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Add `priv/muro/http2/h2sem.muro`, a checked book for HTTP/2
+  flow control and field semantics (RFC 9113 sections 5.2, 6.9, and
+  8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
+  overflow, scoped to the connection or the stream), the DATA octets
+  that may be sent, DATA received against both windows, and changes
+  of `SETTINGS_INITIAL_WINDOW_SIZE`; and a field-block validator for
+  requests, responses, and trailers (name and value octets,
+  pseudo-header order, role, duplicates and required fields,
+  `CONNECT`, `:status`, connection-specific fields, `te`, and
+  `content-length` counted against DATA). Emitted to
+  `c/generated/h2sem.{c,h}`, `lib/muro_http/h2sem.ex`, and
+  `test/h2sem_test.exs`. The host functions do not allocate. The book
+  proves the window and field rules for all arguments and holds 195
+  closed equations, and `c/test_h2sem.c` (`make c-h2sem-check`, part
+  of `make c-check` and `make c-sanitize`) compares the emitted C with
+  an independent C reference on hand vectors, boundary sweeps, and
+  over a million seeded random cases. See `docs/h2sem.md`.
 - Add the first slice of a checked HTTP/2 book, `priv/muro/http2/h2.muro`
   (RFC 9113): the connection preface, the frame header decode and
   encode with the reserved bit and the 24-bit and 31-bit limits, the
