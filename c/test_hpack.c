@@ -865,8 +865,8 @@ static int decode_block(Dyn *d, const uint8_t *b, size_t n, Hdr *out, int *nout,
       return (int)st;
     }
     uint64_t rep = hpack_fldRep(f), idx = hpack_fldIdx(f);
-    uint64_t nOff = f.muro__as.fld.muro__f_3, nLen = f.muro__as.fld.muro__f_4, nHuff = f.muro__as.fld.muro__f_5;
-    uint64_t vOff = f.muro__as.fld.muro__f_6, vLen = f.muro__as.fld.muro__f_7, vHuff = f.muro__as.fld.muro__f_8;
+    uint64_t nOff = hpack_fldNameOff(f), nLen = hpack_fldNameLen(f), nHuff = hpack_fldNameHuff(f);
+    uint64_t vOff = hpack_fldValueOff(f), vLen = hpack_fldValueLen(f), vHuff = hpack_fldValueHuff(f);
     if (rep == 2) {
       d->cap = idx;
       while (hpack_overCap(d->used, d->cap)) dyn_evict_oldest(d);
@@ -940,33 +940,62 @@ static void test_appendix_c(void) {
     if (x->fresh) truncation_sweep(x->fresh, x->blk, x->n, bd, nb);
   }
   /* The Huffman strings of C.4 and C.6 are the encoder's output for the
-     decoded text. */
+     decoded text. Walk each sequence with a live dynamic table so later
+     blocks that use dynamic indices still parse, and re-encode every
+     Huffman literal. */
+  Dyn t4, t6;
+  dyn_init(&t4, 4096);
+  dyn_init(&t6, 256);
+  int huff_reenc = 0;
   for (size_t v = 0; v < sizeof VECS / sizeof VECS[0]; v++) {
     const Vec *x = &VECS[v];
-    if (x->id[2] != '4' && x->id[2] != '6') continue;
-    uint64_t off = 0; uint8_t seen = 0; Dyn t; dyn_init(&t, 4096);
-    muro__slice s = sl(x->blk, x->n);
+    int is4 = x->id[2] == '4';
+    int is6 = x->id[2] == '6';
+    if (!is4 && !is6) continue;
+    Dyn *t = is4 ? &t4 : &t6;
+    muro__slice slc = sl(x->blk, x->n);
+    uint64_t off = 0;
+    uint8_t seen = 0;
     while (off < x->n) {
-      hpack_Fld f = hpack_parseField(s, off, 0, 4096, seen);
-      if (hpack_fldSt(f) && hpack_fldSt(f) != 4) break;  /* dynamic indices need the table; skip them here */
-      if (hpack_fldSt(f)) { break; }
-      uint64_t nOff = f.muro__as.fld.muro__f_3, nLen = f.muro__as.fld.muro__f_4, nHuff = f.muro__as.fld.muro__f_5;
-      uint64_t vOff = f.muro__as.fld.muro__f_6, vLen = f.muro__as.fld.muro__f_7, vHuff = f.muro__as.fld.muro__f_8;
-      uint8_t raw[300], enc[300];
-      if (hpack_fldRep(f) != 2 && hpack_fldRep(f) != 0) {
-        if (hpack_fldIdx(f) == 0 && nHuff) {
-          size_t rl = get_str(x->blk, nOff, nLen, 1, raw);
-          CHECK(book_huff_encode(raw, rl, enc) == nLen && memcmp(enc, x->blk + nOff, nLen) == 0, "%s: name re-encodes", x->id);
+      hpack_Fld f = hpack_parseField(slc, off, t->count, t->limit, seen);
+      CHECK(hpack_fldSt(f) == 0, "%s: re-encode walk status %llu at %llu", x->id,
+            (unsigned long long)hpack_fldSt(f), (unsigned long long)off);
+      uint64_t rep = hpack_fldRep(f), idx = hpack_fldIdx(f);
+      uint64_t nOff = hpack_fldNameOff(f), nLen = hpack_fldNameLen(f), nHuff = hpack_fldNameHuff(f);
+      uint64_t vOff = hpack_fldValueOff(f), vLen = hpack_fldValueLen(f), vHuff = hpack_fldValueHuff(f);
+      uint8_t name[256], value[256], enc[300];
+      size_t nl = 0, vl = 0;
+      if (rep == 2) {
+        t->cap = idx;
+        while (hpack_overCap(t->used, t->cap)) dyn_evict_oldest(t);
+      } else if (rep != 0) {
+        if (idx == 0) {
+          nl = get_str(x->blk, nOff, nLen, nHuff, name);
+          if (nHuff) {
+            CHECK(book_huff_encode(name, nl, enc) == nLen && memcmp(enc, x->blk + nOff, (size_t)nLen) == 0,
+                  "%s: name re-encodes", x->id);
+            huff_reenc++;
+          }
+        } else if (idx <= 61) {
+          muro__slice nm = hpack_staticName(idx);
+          nl = nm.n; memcpy(name, nm.p, nm.n < 256 ? nm.n : 255);
+        } else {
+          uint64_t slot = hpack_ringSlot(t->top, hpack_dynPos(idx), t->slots);
+          nl = t->ent[slot].nl; memcpy(name, t->ent[slot].name, 256);
         }
+        vl = get_str(x->blk, vOff, vLen, vHuff, value);
         if (vHuff) {
-          size_t rl = get_str(x->blk, vOff, vLen, 1, raw);
-          CHECK(book_huff_encode(raw, rl, enc) == vLen && memcmp(enc, x->blk + vOff, vLen) == 0, "%s: value re-encodes", x->id);
+          CHECK(book_huff_encode(value, vl, enc) == vLen && memcmp(enc, x->blk + vOff, (size_t)vLen) == 0,
+                "%s: value re-encodes", x->id);
+          huff_reenc++;
         }
+        if (rep == 1) dyn_add(t, name, nl, value, vl);
       }
       seen = hpack_seenAfter(seen, f);
       off = hpack_fldNext(f);
     }
   }
+  CHECK(huff_reenc > 0, "C.4 and C.6 re-encoded %d Huffman strings, want a positive count", huff_reenc);
   /* Mutating bytes of the blocks: any status 0..9, and an ok block reads
      only inside the slice (checked under ASan). */
   for (int i = 0; i < 200000; i++) {

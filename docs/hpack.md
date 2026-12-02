@@ -51,8 +51,13 @@ connection error `COMPRESSION_ERROR` (RFC 7541 §3.1, RFC 9113 §4.3);
   indexed, 1 incremental, 2 size update, 3 never indexed, 4 without
   indexing), the index (or the new maximum for a size update), where a
   literal name and value lie in the block and whether each is Huffman
-  coded, and the next offset. A Huffman string is checked whole before
-  `parseField` accepts it.
+  coded, and the next offset. `fldSt`, `fldRep`, `fldIdx`, and
+  `fldNext` read those words. `fldName` and `fldValueOf` are the
+  literal name and value as a view of the block; `fldNameOff`,
+  `fldNameLen`, `fldNameHuff`, `fldValueOff`, `fldValueLen`, and
+  `fldValueHuff` are the offset, length, and Huffman flag (0 or 1) of
+  each. A Huffman string is checked whole before `parseField` accepts
+  it.
 - `huffOctet` decodes one octet of a Huffman string into at most two
   symbols (`hdCount`, `hdSym1`, `hdSym2`), and `huffEnd` judges the
   padding. `huffPush` and `huffFlush` encode one octet at a time into at
@@ -111,8 +116,9 @@ It checks:
   against the reference (EOS, padding over 7 bits, padding that is not
   ones);
 - every header block of RFC 7541 Appendix C.2 and C.3 to C.6, raw and
-  Huffman, each decoded octet by octet with a ring dynamic table kept in
-  the test from `parseField` and the book's accounting words, against
+  Huffman, each walked representation by representation via
+  `parseField` with a ring dynamic table kept in the test from the
+  book's accounting words, against
   the RFC's decoded header list, table size, and table entries after
   each block, including the C.5 and C.6 evictions at a 256-octet table;
   the Huffman strings of C.4 and C.6 are the encoder's output; every

@@ -3376,6 +3376,41 @@ def fldValueOf : run Π (+ s : Slice) → Π (+ f : Fld) → Slice :=
     match f motive (λ _ → Slice)
       | fld st rep i nOff nLen nHuff vOff vLen vHuff next => slice s vOff vLen
 
+-- Offset, length, and Huffman flag of a literal name or value in the
+-- block. 0 when that string is absent (an indexed field, a size
+-- update, or a literal whose name is an index). The flags are 1 when
+-- the octets at that offset are Huffman coded. A C host reads these
+-- instead of the fields of Fld.
+def fldNameOff : run Π (+ f : Fld) → U64 :=
+  λ (+ f : Fld) →
+    match f motive (λ _ → U64)
+      | fld st rep i nOff nLen nHuff vOff vLen vHuff next => nOff
+
+def fldNameLen : run Π (+ f : Fld) → U64 :=
+  λ (+ f : Fld) →
+    match f motive (λ _ → U64)
+      | fld st rep i nOff nLen nHuff vOff vLen vHuff next => nLen
+
+def fldNameHuff : run Π (+ f : Fld) → U64 :=
+  λ (+ f : Fld) →
+    match f motive (λ _ → U64)
+      | fld st rep i nOff nLen nHuff vOff vLen vHuff next => nHuff
+
+def fldValueOff : run Π (+ f : Fld) → U64 :=
+  λ (+ f : Fld) →
+    match f motive (λ _ → U64)
+      | fld st rep i nOff nLen nHuff vOff vLen vHuff next => vOff
+
+def fldValueLen : run Π (+ f : Fld) → U64 :=
+  λ (+ f : Fld) →
+    match f motive (λ _ → U64)
+      | fld st rep i nOff nLen nHuff vOff vLen vHuff next => vLen
+
+def fldValueHuff : run Π (+ f : Fld) → U64 :=
+  λ (+ f : Fld) →
+    match f motive (λ _ → U64)
+      | fld st rep i nOff nLen nHuff vOff vLen vHuff next => vHuff
+
 -- The same answers with Nat and Bool in and out, for the ExUnit
 -- suite, which does not take or compare raw machine words.
 
