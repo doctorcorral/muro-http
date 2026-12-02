@@ -113,6 +113,8 @@ typedef int (*MuroHttpHandler)(const MuroHttpRequest *req, MuroHttpResponse *res
    it. read and write return >0, or -1 with errno; EAGAIN means wait.
    read returns 0 at a clean end of stream. read_wants_write is 1
    when the last EAGAIN from read waits on a writable socket.
+   write_wants_read is 1 when the last EAGAIN from write waits on a
+   readable socket; TLS can need peer bytes before it can go on.
    pending is 1 when bytes already arrived that the next read returns
    without the socket becoming readable. close sends what a clean
    end needs, best effort, then frees conn. The host closes the fd. */
@@ -123,6 +125,7 @@ struct MuroHttpTransport {
   ssize_t (*write)(void *conn, const uint8_t *src, size_t n);
   int (*pending)(void *conn);
   int (*read_wants_write)(void *conn);
+  int (*write_wants_read)(void *conn);
   void (*close)(void *conn);
   void *ctx;
 };

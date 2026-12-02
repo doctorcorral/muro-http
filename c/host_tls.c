@@ -24,7 +24,8 @@
 typedef struct TlsConn {
   SSL *ssl;
   int fatal; /* SSL_ERROR_SSL or SSL_ERROR_SYSCALL: no close_notify */
-  int read_wants_write;
+  int read_wants_write; /* the last read returned WANT_WRITE */
+  int write_wants_read; /* the last write returned WANT_READ */
 } TlsConn;
 
 static SSL_CTX *tls_ctx;
@@ -63,18 +64,23 @@ static void log_ssl(const char *what, const char *path) {
   ERR_clear_error();
 }
 
-/* EAGAIN for a retry the host waits on. Anything else is a hard
-   error: the host closes the slot. */
+/* EAGAIN for a retry the host waits on. Each direction records what
+   it waits for: a read can wait on a writable socket and a write on
+   a readable one (a handshake or key update in flight). The host
+   arms the matching readiness for that direction. Anything else is a
+   hard error: the host closes the slot. */
 static ssize_t tls_fail(TlsConn *c, int rc, int writing) {
   int err = SSL_get_error(c->ssl, rc);
   int saved = errno;
   switch (err) {
   case SSL_ERROR_WANT_READ:
-    if (!writing) c->read_wants_write = 0;
+    if (writing) c->write_wants_read = 1;
+    else c->read_wants_write = 0;
     errno = EAGAIN;
     return -1;
   case SSL_ERROR_WANT_WRITE:
-    if (!writing) c->read_wants_write = 1;
+    if (writing) c->write_wants_read = 0;
+    else c->read_wants_write = 1;
     errno = EAGAIN;
     return -1;
   case SSL_ERROR_ZERO_RETURN:
@@ -148,7 +154,10 @@ static ssize_t tls_write(void *conn, const uint8_t *src, size_t n) {
   if (n == 0) return 0;
   ERR_clear_error();
   rc = SSL_write_ex(c->ssl, src, n, &put);
-  if (rc == 1) return (ssize_t)put;
+  if (rc == 1) {
+    c->write_wants_read = 0;
+    return (ssize_t)put;
+  }
   return tls_fail(c, rc, 1);
 }
 
@@ -163,6 +172,11 @@ static int tls_pending(void *conn) {
 static int tls_read_wants_write(void *conn) {
   TlsConn *c = conn;
   return c->read_wants_write;
+}
+
+static int tls_write_wants_read(void *conn) {
+  TlsConn *c = conn;
+  return c->write_wants_read;
 }
 
 /* One non-blocking SSL_shutdown sends close_notify when the socket
@@ -180,7 +194,8 @@ static void tls_close(void *conn) {
 }
 
 static const MuroHttpTransport tls_transport = {
-    tls_open, tls_read, tls_write, tls_pending, tls_read_wants_write, tls_close, NULL,
+    tls_open,           tls_read,           tls_write, tls_pending,
+    tls_read_wants_write, tls_write_wants_read, tls_close, NULL,
 };
 
 int muro_http_tls_attach(MuroHttpConfig *cfg) {

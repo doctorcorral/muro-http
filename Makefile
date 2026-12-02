@@ -155,6 +155,9 @@ c/test_serve: c/test_serve.o $(HOST)
 c/test_workers: c/test_workers.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST)
 
+c/test_transport: c/test_transport.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST)
+
 c/muro-httpd: c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) -lsqlite3
 
@@ -236,7 +239,7 @@ c-conformance: c/muro-hello
 c-conformance-book: c/muro-hello-book
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-book
 
-c-check: bench/loadgen c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
+c-check: bench/loadgen c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
 	./c/test_classify
 	./c/test_conn
 	./c/test_scan_cache
@@ -251,6 +254,7 @@ c-check: bench/loadgen c/test_classify c/test_conn c/test_scan_cache c/test_sess
 	./c/test_tags
 	./c/test_serve
 	./c/test_workers
+	./c/test_transport
 	./c/test_hello
 	./c/test_e2e c/muro-httpd
 	./c/test_http11
@@ -267,7 +271,7 @@ c-sanitize:
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 clean:
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_step_slice c/test_book_host bench/loadgen fuzz/step_fuzz
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_slice c/test_book_host bench/loadgen fuzz/step_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.

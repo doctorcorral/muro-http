@@ -60,7 +60,13 @@ void host_in_reset(struct HostIn *in) {
   in->pub.in = in;
 }
 
-void host_in_close(struct HostIn *in) { host_in_reset(in); }
+/* No transport pointer outlives the connection, even briefly. */
+void host_in_close(struct HostIn *in) {
+  if (!in) return;
+  in->xt = NULL;
+  in->xc = NULL;
+  host_in_reset(in);
+}
 
 void host_in_capture(struct HostIn *in, const uint8_t *buf, size_t n) {
   muro__slice sl;

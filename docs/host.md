@@ -352,14 +352,34 @@ is plain TCP: `read(2)` and `write(2)` on the socket and nothing
 else. `c/host_tls.c` is the OpenSSL transport. `open` makes one
 `SSL` per accepted socket. `SSL_ERROR_WANT_READ` and
 `SSL_ERROR_WANT_WRITE` come back as `EAGAIN`, so the handshake and
-every record wait in the same loop as any other socket. A read that
-waits on a writable socket sets `rd_blocked`, and the slot watches
-for writable until that read runs again. A record can leave
-decrypted bytes inside the transport after the socket has drained
-(`pending`); `read_pending` reads those after each turn, and the
-body reader checks `pending` before it waits. Close sends one
-non-blocking `close_notify` unless the session failed. The step
-and the books see the same bytes either way.
+every record wait in the same loop as any other socket.
+
+A transport call can wait on the opposite readiness, and the
+transport says which (`read_wants_write`, `write_wants_read`). The
+host arms what that call waits for:
+
+- `rd_blocked`: the last read returned `EAGAIN` waiting for a
+  writable socket. The slot watches for writable as well as
+  readable, and a writable event runs the read again.
+- `wr_blocked`: the last write returned `EAGAIN` waiting for a
+  readable socket. The parked span is not watched for writable (the
+  socket would report ready at once and the retry would spin). The
+  slot watches for readable, and the next readable event clears
+  `wr_blocked` and resumes the write.
+- A streamed body read (`muro_http_body_read`) honors
+  `read_wants_write` too. `host_io_once` waits for writable on that
+  fd while the read is blocked that way, and the poll fallback past
+  eight nested reads polls for `POLLOUT` instead of `POLLIN`.
+
+A record can leave decrypted bytes inside the transport after the
+socket has drained (`pending`); `read_pending` reads those after
+each turn, and the body reader checks `pending` before it waits.
+Close drops the body reader's transport pointer, sends one
+non-blocking `close_notify` unless the session failed, and frees the
+transport connection. The step and the books see the same bytes
+either way. `c/test_transport.c` exercises both blocked directions,
+the streamed body wait, and the nested poll fallback with a mock
+transport.
 
 ## Limits
 
