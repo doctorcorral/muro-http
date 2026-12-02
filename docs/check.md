@@ -34,6 +34,11 @@ seed corpus, and fuzzes for 45 seconds. The macOS job runs
 `make c-check` with kqueue. It does not run the conformance suite,
 which starts the hello server with `--wait epoll`.
 
+`make c-h2-check` builds and runs `c/test_h2` on `c/generated/h2.c`,
+the emit of `priv/muro/http2/h2.muro`. It needs no host, socket, or
+OpenSSL, and it is part of `make c-check` and `make c-sanitize`. See
+[http2.md](http2.md).
+
 ## C driver
 
 `make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,
