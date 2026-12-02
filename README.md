@@ -238,6 +238,7 @@ and the wait. The backend contract is
 | Doc | What it covers |
 | --- | --- |
 | [docs/http-core.md](docs/http-core.md) | Request classifier, connection step, session stepper |
+| [docs/http2.md](docs/http2.md) | HTTP/2 framing and stream-state book (RFC 9113) |
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/host.md](docs/host.md) | Host loop, reply order, writing a backend, limits |
 | [docs/examples.md](docs/examples.md) | Hello, stream, and challenge servers |
@@ -247,7 +248,7 @@ and the wait. The backend contract is
 
 ```
 priv/muro/http/     muro books
-priv/muro/http2/    HTTP/2 HPACK book
+priv/muro/http2/    HTTP/2 framing, stream-state, and HPACK books
 c/muro_http.h       reusable C server API
 c/host.c, c/step.c  socket adapter and one-connection step
 c/host_tls.c        optional OpenSSL transport (`-tls` builds)
