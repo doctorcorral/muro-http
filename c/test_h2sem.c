@@ -108,7 +108,7 @@ static RWin ref_initial(uint64_t old, uint64_t nw, int64_t w) {
   RWin r = { C_CONN, E_FLOW, w };
   if (nw > (uint64_t)MAXW) return r;
   int64_t moved = w + ((int64_t)nw - (int64_t)old);
-  if (moved > MAXW) return r;
+  if (moved > MAXW || moved < MINW) return r;
   r.cls = C_OK; r.code = E_NONE; r.val = moved;
   return r;
 }
@@ -224,6 +224,19 @@ static void test_flow_hand(void) {
   w = book_initial(65535, MAXW, 65535);
   CHECK(w.cls == C_OK && w.val == MAXW, "initial window to max");
   CHECK(h2sem_winValue(h2sem_initialUpdate(65535, 65535, 7)) == 7, "unchanged setting");
+  /* The result stays in [-2^31, 2^31-1]. initialUpdate(2, 0,
+     -2147483647) would become -2147483649 without the lower bound. */
+  w = book_initial(2, 0, -2147483647LL);
+  CHECK(w.cls == C_CONN && w.code == E_FLOW && w.val == -2147483647LL,
+        "initial window under min");
+  w = book_initial(1, 0, -2147483647LL);
+  CHECK(w.cls == C_OK && w.val == MINW, "initial window to min");
+  w = book_initial(0, 0, -2147483647LL);
+  CHECK(w.cls == C_OK && w.val == -2147483647LL, "initial window at -(2^31-1)");
+  w = book_initial(1, 0, -2147483646LL);
+  CHECK(w.cls == C_OK && w.val == -2147483647LL, "initial window to -(2^31-1)");
+  w = book_initial(1, 0, MINW);
+  CHECK(w.cls == C_CONN && w.code == E_FLOW && w.val == MINW, "initial window from min shrinks under");
   /* Constants. */
   CHECK(h2sem_maxWindow() == MAXW && h2sem_minWindow() == MINW && h2sem_defaultWindow() == 65535,
         "window constants");

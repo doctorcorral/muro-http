@@ -7,14 +7,14 @@
   8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
   overflow, scoped to the connection or the stream), the DATA octets
   that may be sent, DATA received against both windows, and changes
-  of `SETTINGS_INITIAL_WINDOW_SIZE`; and a field-block validator for
+  of `SETTINGS_INITIAL_WINDOW_SIZE` (results stay in [-2^31, 2^31-1], including a lower-bound guard); and a field-block validator for
   requests, responses, and trailers (name and value octets,
   pseudo-header order, role, duplicates and required fields,
   `CONNECT`, `:status`, connection-specific fields, `te`, and
   `content-length` counted against DATA). Emitted to
   `c/generated/h2sem.{c,h}`, `lib/muro_http/h2sem.ex`, and
   `test/h2sem_test.exs`. The host functions do not allocate. The book
-  proves the window and field rules for all arguments and holds 195
+  proves the window and field rules for all arguments and holds 199
   closed equations, and `c/test_h2sem.c` (`make c-h2sem-check`, part
   of `make c-check` and `make c-sanitize`) compares the emitted C with
   an independent C reference on hand vectors, boundary sweeps, and

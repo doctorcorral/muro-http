@@ -14,7 +14,11 @@
 -- Windows are I64 words holding a signed 31-bit window: a window may
 -- go negative after SETTINGS_INITIAL_WINDOW_SIZE shrinks (§6.9.2) and
 -- never exceeds 2^31-1. Every window function takes windows in
--- [-2^31, 2^31-1]; the results stay in that range. Results are a Win
+-- [-2^31, 2^31-1]; the results stay in that range. initialUpdate also
+-- refuses a result below -2^31 (FLOW_CONTROL_ERROR, same as a result
+-- above 2^31-1). In any reachable RFC 9113 run that starts from a
+-- non-negative window, the result is at least -(2^31-1), so that
+-- lower bound does not change RFC behavior. Results are a Win
 -- or an Acct: a class word (Class: 0 ok, 1 blocked, 2 stream error,
 -- 3 connection error), an RFC 9113 §7 error code, and the windows
 -- after the event. A refused event keeps the windows it refuses.
@@ -341,24 +345,38 @@ def shiftWindow : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64) �
   λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) →
     addi w (subi (asI64 new) (asI64 old))
 
-def initialPick : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64) → Π (+ big : WBool) → Π (+ over : WBool) → Win :=
-  λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) → λ (+ big : WBool) → λ (+ over : WBool) →
+def initialOver : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64) → WBool :=
+  λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) →
+    lti maxWindow (shiftWindow old new w)
+
+def initialUnder : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64) → WBool :=
+  λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) →
+    lti (shiftWindow old new w) minWindow
+
+def initialPick : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64) → Π (+ big : WBool) → Π (+ over : WBool) → Π (+ under : WBool) → Win :=
+  λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) → λ (+ big : WBool) → λ (+ over : WBool) → λ (+ under : WBool) →
     match big motive (λ _ → Win)
       | wtrue => win clsConnW codeFlow w
       | wfalse =>
           (match over motive (λ _ → Win)
             | wtrue => win clsConnW codeFlow w
-            | wfalse => win clsOkW codeNone (shiftWindow old new w))
+            | wfalse =>
+                (match under motive (λ _ → Win)
+                  | wtrue => win clsConnW codeFlow w
+                  | wfalse => win clsOkW codeNone (shiftWindow old new w)))
 
 -- SETTINGS_INITIAL_WINDOW_SIZE moves from old (the value in effect,
 -- at most 2^31-1) to new: one stream's send window w moves by
 -- new - old (§6.9.2). The connection window does not move; do not
 -- call this for it. new above 2^31-1, or a stream window that would
--- pass 2^31-1, is a connection FLOW_CONTROL_ERROR. A negative result
--- is allowed.
+-- pass 2^31-1 or fall below -2^31, is a connection FLOW_CONTROL_ERROR.
+-- A negative result is allowed as long as it is at least -2^31. In any
+-- reachable RFC 9113 run that starts from a non-negative window, the
+-- result is at least -(2^31-1), so the lower bound does not change
+-- RFC behavior.
 def initialUpdate : run Π (+ old : U64) → Π (+ new : U64) → Π (+ w : I64) → Win :=
   λ (+ old : U64) → λ (+ new : U64) → λ (+ w : I64) →
-    initialPick old new w (initialTooBig new) (lti maxWindow (shiftWindow old new w))
+    initialPick old new w (initialTooBig new) (initialOver old new w) (initialUnder old new w)
 
 -- Getters.
 
@@ -1389,19 +1407,29 @@ def recv-within : evidence Π (c : I64) → Π (s : I64) → Π (len : U64) → 
 -- FLOW_CONTROL_ERROR for every old value and window.
 def initial-too-big : evidence Π (old : U64) → Π (new : U64) → Π (w : I64) → Π (h : {initialTooBig new ≡ wtrue : WBool}) → {initialUpdate old new w ≡ win clsConnW codeFlow w : Win} :=
   λ (old : U64) → λ (new : U64) → λ (w : I64) → λ (h : {initialTooBig new ≡ wtrue : WBool}) →
-    rewrite h motive (λ z → {initialPick old new w z (lti maxWindow (shiftWindow old new w)) ≡ win clsConnW codeFlow w : Win}) in refl
+    rewrite h motive (λ z → {initialPick old new w z (initialOver old new w) (initialUnder old new w) ≡ win clsConnW codeFlow w : Win}) in refl
 
 -- A stream window pushed past 2^31-1 is too.
-def initial-overflow : evidence Π (old : U64) → Π (new : U64) → Π (w : I64) → Π (h1 : {initialTooBig new ≡ wfalse : WBool}) → Π (h2 : {lti maxWindow (shiftWindow old new w) ≡ wtrue : WBool}) → {initialUpdate old new w ≡ win clsConnW codeFlow w : Win} :=
-  λ (old : U64) → λ (new : U64) → λ (w : I64) → λ (h1 : {initialTooBig new ≡ wfalse : WBool}) → λ (h2 : {lti maxWindow (shiftWindow old new w) ≡ wtrue : WBool}) →
-    rewrite h1 motive (λ z → {initialPick old new w z (lti maxWindow (shiftWindow old new w)) ≡ win clsConnW codeFlow w : Win}) in
-      rewrite h2 motive (λ y → {initialPick old new w wfalse y ≡ win clsConnW codeFlow w : Win}) in refl
+def initial-overflow : evidence Π (old : U64) → Π (new : U64) → Π (w : I64) → Π (h1 : {initialTooBig new ≡ wfalse : WBool}) → Π (h2 : {initialOver old new w ≡ wtrue : WBool}) → {initialUpdate old new w ≡ win clsConnW codeFlow w : Win} :=
+  λ (old : U64) → λ (new : U64) → λ (w : I64) → λ (h1 : {initialTooBig new ≡ wfalse : WBool}) → λ (h2 : {initialOver old new w ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {initialPick old new w z (initialOver old new w) (initialUnder old new w) ≡ win clsConnW codeFlow w : Win}) in
+      rewrite h2 motive (λ y → {initialPick old new w wfalse y (initialUnder old new w) ≡ win clsConnW codeFlow w : Win}) in refl
 
--- Otherwise the window moves by new - old, negative results included.
-def initial-shifts : evidence Π (old : U64) → Π (new : U64) → Π (w : I64) → Π (h1 : {initialTooBig new ≡ wfalse : WBool}) → Π (h2 : {lti maxWindow (shiftWindow old new w) ≡ wfalse : WBool}) → {initialUpdate old new w ≡ win clsOkW codeNone (shiftWindow old new w) : Win} :=
-  λ (old : U64) → λ (new : U64) → λ (w : I64) → λ (h1 : {initialTooBig new ≡ wfalse : WBool}) → λ (h2 : {lti maxWindow (shiftWindow old new w) ≡ wfalse : WBool}) →
-    rewrite h1 motive (λ z → {initialPick old new w z (lti maxWindow (shiftWindow old new w)) ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in
-      rewrite h2 motive (λ y → {initialPick old new w wfalse y ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in refl
+-- A stream window pushed below -2^31 is a connection FLOW_CONTROL_ERROR
+-- too, and the window is kept.
+def initial-underflow : evidence Π (old : U64) → Π (new : U64) → Π (w : I64) → Π (h1 : {initialTooBig new ≡ wfalse : WBool}) → Π (h2 : {initialOver old new w ≡ wfalse : WBool}) → Π (h3 : {initialUnder old new w ≡ wtrue : WBool}) → {initialUpdate old new w ≡ win clsConnW codeFlow w : Win} :=
+  λ (old : U64) → λ (new : U64) → λ (w : I64) → λ (h1 : {initialTooBig new ≡ wfalse : WBool}) → λ (h2 : {initialOver old new w ≡ wfalse : WBool}) → λ (h3 : {initialUnder old new w ≡ wtrue : WBool}) →
+    rewrite h1 motive (λ z → {initialPick old new w z (initialOver old new w) (initialUnder old new w) ≡ win clsConnW codeFlow w : Win}) in
+      rewrite h2 motive (λ y → {initialPick old new w wfalse y (initialUnder old new w) ≡ win clsConnW codeFlow w : Win}) in
+        rewrite h3 motive (λ x → {initialPick old new w wfalse wfalse x ≡ win clsConnW codeFlow w : Win}) in refl
+
+-- Otherwise the window moves by new - old, negative results included
+-- as long as they stay at least -2^31.
+def initial-shifts : evidence Π (old : U64) → Π (new : U64) → Π (w : I64) → Π (h1 : {initialTooBig new ≡ wfalse : WBool}) → Π (h2 : {initialOver old new w ≡ wfalse : WBool}) → Π (h3 : {initialUnder old new w ≡ wfalse : WBool}) → {initialUpdate old new w ≡ win clsOkW codeNone (shiftWindow old new w) : Win} :=
+  λ (old : U64) → λ (new : U64) → λ (w : I64) → λ (h1 : {initialTooBig new ≡ wfalse : WBool}) → λ (h2 : {initialOver old new w ≡ wfalse : WBool}) → λ (h3 : {initialUnder old new w ≡ wfalse : WBool}) →
+    rewrite h1 motive (λ z → {initialPick old new w z (initialOver old new w) (initialUnder old new w) ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in
+      rewrite h2 motive (λ y → {initialPick old new w wfalse y (initialUnder old new w) ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in
+        rewrite h3 motive (λ x → {initialPick old new w wfalse wfalse x ≡ win clsOkW codeNone (shiftWindow old new w) : Win}) in refl
 
 -- Fields (§8). A fault is final: fieldStep and blockEnd keep a state
 -- that holds one, for every mode, name, and value.
@@ -1756,3 +1784,12 @@ def init-to-max : evidence {initialN 65535 2147483647 sPos 65535 ≡ wres clsOk 
 def init-over-window : evidence {initialN 65535 2147483647 sPos 65536 ≡ wres clsConn flowControlError (vPos 65536) : WinRes} := refl
 def init-too-big : evidence {initialN 65535 2147483648 sPos 0 ≡ wres clsConn flowControlError (vPos 0) : WinRes} := refl
 def init-too-big-negative : evidence {initialN 65535 4294967295 sNeg 3 ≡ wres clsConn flowControlError (vNeg 3) : WinRes} := refl
+-- A shrink that would pass below -2^31 is a connection FLOW_CONTROL_ERROR
+-- and keeps the window (initialUpdate 2 0 -2147483647).
+def init-under-window : evidence {initialN 2 0 sNeg 2147483647 ≡ wres clsConn flowControlError (vNeg 2147483647) : WinRes} := refl
+-- Landing on -2^31 is allowed.
+def init-to-min : evidence {initialN 1 0 sNeg 2147483647 ≡ wres clsOk noError (vNeg 2147483648) : WinRes} := refl
+-- Landing on -(2^31-1) is allowed.
+def init-at-min-plus : evidence {initialN 0 0 sNeg 2147483647 ≡ wres clsOk noError (vNeg 2147483647) : WinRes} := refl
+-- Shrinking the minimum window itself falls below -2^31.
+def init-from-min : evidence {initialN 1 0 sNeg 2147483648 ≡ wres clsConn flowControlError (vNeg 2147483648) : WinRes} := refl

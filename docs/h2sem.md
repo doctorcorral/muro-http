@@ -48,7 +48,11 @@ FLOW_CONTROL_ERROR).
 Windows are I64 words holding a signed 31-bit window. A window may go
 negative after `SETTINGS_INITIAL_WINDOW_SIZE` shrinks (§6.9.2) and may
 never exceed 2^31-1. Every window function takes windows in
-[-2^31, 2^31-1], and its results stay in that range.
+[-2^31, 2^31-1], and its results stay in that range. `initialUpdate`
+also refuses a result below -2^31, with the same connection
+FLOW_CONTROL_ERROR as a result above 2^31-1. In any reachable RFC 9113
+run that starts from a non-negative window, the result is at least
+-(2^31-1), so that lower bound does not change RFC behavior.
 
 | Function | Meaning |
 |---|---|
@@ -128,7 +132,7 @@ never exceeds a window, even a negative one.
 
 | Function | Meaning |
 |---|---|
-| `exceeds w len` | `len > 0` and `w < len` (signed) |
+| `exceeds w len` | `len > 0` and `w` does not cover `len`. A negative window is always exceeded. When `w ≥ 0`, the test is the unsigned comparison `asU64 w < len`, which is exact for every U64 length (a signed `w < len` would not be, once `len` is too large to fit in I64) |
 | `recvPick c s len cOver sOver` | `dataRecv` once the two tests are words |
 | `dataRecv c s len` | the result above |
 
@@ -140,15 +144,21 @@ initialUpdate old new w : Win
 
 When `SETTINGS_INITIAL_WINDOW_SIZE` changes from `old` to `new`, every
 stream window moves by `new - old`. A `new` above 2^31-1, or a stream
-window that would pass 2^31-1, is a connection FLOW_CONTROL_ERROR with
-`w` kept. The result may be negative. The connection window is not
-changed by this setting; a host does not call `initialUpdate` for it.
+window that would pass 2^31-1 or fall below -2^31, is a connection
+FLOW_CONTROL_ERROR with `w` kept. The result may be negative, as long
+as it stays at least -2^31. The lower bound is a guard on the stated
+window range: in any reachable RFC 9113 run that starts from a
+non-negative window, the result is at least -(2^31-1), so the guard
+does not change RFC behavior. The connection window is not changed by
+this setting; a host does not call `initialUpdate` for it.
 
 | Function | Meaning |
 |---|---|
 | `initialTooBig v` | `v > 2^31-1` |
 | `shiftWindow old new w` | `w + (new - old)` |
-| `initialPick old new w big over` | the decision once the two tests are words |
+| `initialOver old new w` | the shifted window is above 2^31-1 |
+| `initialUnder old new w` | the shifted window is below -2^31 |
+| `initialPick old new w big over under` | the decision once the three tests are words |
 | `initialUpdate old new w` | the result above |
 
 ## Field blocks (§8.1, §8.2, §8.3)
@@ -167,6 +177,10 @@ an `Hs`. It keeps the first fault, and once a fault is set every later
 `fieldStep` and `blockEnd` returns the state unchanged. Every fault is
 a malformed message, which §8.1.1 makes a stream error of type
 PROTOCOL_ERROR: `hsCode st` is `codeNone` or `codeProtocol`.
+`dataStep` is not like this: it does not take or keep a previous fault
+(it is only a function of `hasLen`, `len`, `got`, and `n`). The host
+must stop at the first `dataStep` fault (18, `fLengthOver`) rather than
+keep calling it.
 
 ### Faults
 
@@ -276,7 +290,8 @@ one DATA frame without padding. Without a length, `dataStep` adds `n`
 (saturating at 2^64-1) and never faults. With a length, a frame that
 would pass it gives fault 18 with `got` kept. `finishStream`, at
 END_STREAM, gives 19 when a length was given and `got` differs, else
-0.
+0. Unlike `Hs`, `dataStep` is stateless in the fault bit: a later call
+does not see an earlier fault, so the host must stop at the first one.
 
 A response to HEAD, or a 204 or 304 response, carries no content even
 with `content-length` (RFC 9110 §8.6). The host passes `hasLen` 0 for
@@ -358,9 +373,9 @@ Every proof below holds for all arguments.
     FLOW_CONTROL_ERROR; the connection window drops by `len`.
   - `recv-within`: otherwise both windows drop by `len`.
 - **SETTINGS:**
-  - `initial-too-big`, `initial-overflow`: a new value above 2^31-1,
-    or a resulting window above it, is a connection FLOW_CONTROL_ERROR
-    with the window kept.
+  - `initial-too-big`, `initial-overflow`, `initial-underflow`: a new
+    value above 2^31-1, or a resulting window above 2^31-1 or below
+    -2^31, is a connection FLOW_CONTROL_ERROR with the window kept.
   - `initial-shifts`: otherwise the window moves by `new - old`.
 - **Fields:**
   - `fault-sticks`, `fault-sticks-end`: once set, a fault is never
@@ -382,7 +397,7 @@ Every proof below holds for all arguments.
   - `length-within`: otherwise `got` grows by `n`.
   - `length-short`: a different total at the end gives 19.
 
-The book also holds 195 closed equations, and each one is an ExUnit
+The book also holds 199 closed equations, and each one is an ExUnit
 test. They cover valid and invalid requests (CONNECT,
 OPTIONS `*`, other schemes, pseudo-header order), every
 pseudo-header fault, the 16 delimiter octets of RFC 9110 §5.6.2 in
