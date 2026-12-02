@@ -5,7 +5,7 @@ CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generate
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check
+.PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check
 
 # HTTPS is opt-in: only the -tls targets compile c/host_tls.c and link
 # OpenSSL. c-check and the plain binaries do not need it. Override
@@ -19,7 +19,7 @@ bench/loadgen: bench/loadgen.c
 SAN_CFLAGS = -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -I c -I c/generated -include c/shim.h -g -fno-omit-frame-pointer -fsanitize=address,undefined
 SAN_LDFLAGS = -fsanitize=address,undefined
 
-all: c/muro-httpd c/muro-hello c/muro-stream c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2
+all: c/muro-httpd c/muro-hello c/muro-stream c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2 c/test_hpack
 
 c/%.o: c/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -61,6 +61,9 @@ c/admit.o: c/generated/admit.c c/shim.h
 
 c/h2.o: c/generated/h2.c c/shim.h
 	$(CC) $(CFLAGS) -c -o $@ c/generated/h2.c
+
+c/hpack.o: c/generated/hpack.c c/shim.h
+	$(CC) $(CFLAGS) -c -o $@ c/generated/hpack.c
 
 c/request.o: c/generated/request.c c/shim.h
 	$(CC) $(CFLAGS) -c -o $@ c/generated/request.c
@@ -126,6 +129,14 @@ c/test_h2: c/test_h2.o c/h2.o c/shim.o
 
 c-h2-check: c/test_h2
 	./c/test_h2
+
+# HPACK (priv/muro/http2/hpack.muro). Pure functions of octets: no host,
+# no socket, no OpenSSL.
+c/test_hpack: c/test_hpack.o c/hpack.o c/shim.o
+	$(CC) $(LDFLAGS) -o $@ c/test_hpack.o c/hpack.o c/shim.o
+
+c-hpack-check: c/test_hpack
+	./c/test_hpack
 
 c/test_sess: c/test_sess.o c/session.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_sess.o c/session.o c/shim.o
@@ -250,9 +261,10 @@ c-conformance: c/muro-hello
 c-conformance-book: c/muro-hello-book
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-book
 
-c-check: bench/loadgen c/test_h2 c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
+c-check: bench/loadgen c/test_h2 c/test_hpack c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
 	./c/test_classify
 	./c/test_h2
+	./c/test_hpack
 	./c/test_conn
 	./c/test_scan_cache
 	./c/test_sess
@@ -283,7 +295,7 @@ c-sanitize:
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 clean:
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_slice c/test_book_host c/test_h2 bench/loadgen fuzz/step_fuzz
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_slice c/test_book_host c/test_h2 c/test_hpack bench/loadgen fuzz/step_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.
