@@ -145,6 +145,7 @@ typedef struct Server {
   MuroHttpHandler handler;
   void *user;
   uint64_t max_body;
+  int h2_streams;
   int drain_ms;
   int draining;
   uint64_t drain_deadline;
@@ -644,7 +645,7 @@ static int ensure_app(Server *sv, Slot *s) {
   }
   if (rc < 0) return -1;
   if (sv->xt->alpn_h2 && sv->xt->alpn_h2(s->xc)) {
-    s->h2 = host_h2_new(sv->handler, sv->user, sv->max_body);
+    s->h2 = host_h2_new(sv->handler, sv->user, sv->max_body, sv->h2_streams);
     if (!s->h2) return -1;
     s->app = 2;
     s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
@@ -1214,6 +1215,7 @@ void muro_http_config_init(MuroHttpConfig *cfg) {
   cfg->max_body = 8 * 1024 * 1024;
   cfg->drain_ms = 1000;
   cfg->workers = 1;
+  cfg->h2_max_streams = HOST_H2_DEFAULT_STREAMS;
 }
 
 void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
@@ -1229,6 +1231,7 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --max-body N           body cap in bytes. default 8388608\n"
           "  --drain-ms N           SIGINT/SIGTERM drain. default 1000\n"
           "  --workers N            processes. default 1, max 64\n"
+          "  --h2-max-streams N     HTTP/2 concurrent streams. default 100, max 256\n"
           "  --wait NAME            poll, kqueue, or epoll. default is native\n"
           "  --tls-cert PEM         serve HTTPS with this certificate chain\n"
           "  --tls-key PEM          private key for --tls-cert\n"
@@ -1236,7 +1239,8 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "Environment, used when the flag is absent: MURO_HTTP_BIND,\n"
           "MURO_HTTP_PORT, MURO_HTTP_IDLE_MS, MURO_HTTP_MAX_CONNECTIONS,\n"
           "MURO_HTTP_MAX_BODY, MURO_HTTP_DRAIN_MS, MURO_HTTP_WORKERS,\n"
-          "MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT, MURO_HTTP_TLS_KEY.\n"
+          "MURO_HTTP_H2_MAX_STREAMS, MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT,\n"
+          "MURO_HTTP_TLS_KEY.\n"
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
           "and ALPN http/1.1. Without the TLS flags the port is plain HTTP.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
@@ -1266,6 +1270,8 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
   if (take_env_i(cfg, "MURO_HTTP_MAX_BODY", 0, 2147483647L, &cfg->max_body) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_DRAIN_MS", 0, 86400000L, &cfg->drain_ms) < 0) return -1;
   if (take_env_i(cfg, "MURO_HTTP_WORKERS", 1, 64, &cfg->workers) < 0) return -1;
+  if (take_env_i(cfg, "MURO_HTTP_H2_MAX_STREAMS", 1, HOST_H2_MAX_STREAMS, &cfg->h2_max_streams) < 0)
+    return -1;
   {
     const char *wait = getenv("MURO_HTTP_WAIT");
     if (wait && (!wait[0] || !host_poll_supported(wait))) {
@@ -1371,6 +1377,10 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
     slot = &cfg->workers;
     lo = 1;
     hi = 64;
+  } else if (strcmp(a, "--h2-max-streams") == 0) {
+    slot = &cfg->h2_max_streams;
+    lo = 1;
+    hi = HOST_H2_MAX_STREAMS;
   } else {
     return 0;
   }
@@ -1651,7 +1661,8 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   /* The flag parser already caps 1..1024. A caller that fills the
      struct directly gets the same refusal, before any allocation. */
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
-      cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0)
+      cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0 ||
+      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS)
     return -1;
   stop_flag = 0;
   draining_flag = 0;
@@ -1665,6 +1676,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   sv.idle_ms = cfg->idle_ms;
   sv.max_conn = cfg->max_conn;
   sv.max_body = (uint64_t)cfg->max_body;
+  sv.h2_streams = cfg->h2_max_streams;
   sv.drain_ms = cfg->drain_ms;
   sv.channel = channel;
   sv.in_cap = env_in_cap();
@@ -2383,7 +2395,8 @@ int muro_http_serve(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *us
   const char *bind;
   struct in_addr probe;
   if (!cfg || !handler || cfg->port < 0 || cfg->port > 65535 || cfg->idle_ms < 1 ||
-      cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0)
+      cfg->max_conn < 1 || cfg->max_conn > 1024 || cfg->max_body < 0 || cfg->drain_ms < 0 ||
+      cfg->h2_max_streams < 0 || cfg->h2_max_streams > HOST_H2_MAX_STREAMS)
     return -1;
   if ((cfg->tls_cert || cfg->tls_key) && !cfg->transport) {
     fprintf(stderr, "%s: --tls-cert and --tls-key need a -tls build (OpenSSL)\n", cfg_name(cfg));
