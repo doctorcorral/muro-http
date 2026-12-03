@@ -173,6 +173,17 @@ c/test_h2sem: c/test_h2sem.o c/h2sem.o c/shim.o
 c-h2sem-check: c/test_h2sem
 	./c/test_h2sem
 
+# Same host as c/host_h2.o, plus allocation-failure hooks. The macro
+# is not defined on the server objects.
+c/host_h2_test.o: c/host_h2.c c/host_h2.h
+	$(CC) $(CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/host_h2.c
+
+c/test_h2_host.o: c/test_h2_host.c c/host_h2.h
+	$(CC) $(CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/test_h2_host.c
+
+c/test_h2_host: c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o
+	$(CC) $(LDFLAGS) -o $@ c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o
+
 c/test_sess: c/test_sess.o c/session.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_sess.o c/session.o c/shim.o
 
@@ -296,11 +307,12 @@ c-conformance: c/muro-hello
 c-conformance-book: c/muro-hello-book
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-book
 
-c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
+c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
 	./c/test_classify
 	./c/test_h2
 	./c/test_hpack
 	./c/test_h2sem
+	./c/test_h2_host
 	./c/test_conn
 	./c/test_scan_cache
 	./c/test_sess
@@ -333,7 +345,7 @@ c-sanitize:
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 clean:
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem bench/loadgen fuzz/step_fuzz
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host bench/loadgen fuzz/step_fuzz
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.

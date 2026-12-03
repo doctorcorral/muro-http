@@ -504,7 +504,8 @@ is entered before it sends the rest of the body.
 The books were not changed for that. HTTP/2 runs only after TLS
 ALPN selects `h2`. A cleartext connection preface is an HTTP/1.1
 request. There is no push, no response trailers (request trailers
-are checked and then discarded), and no `h2c` upgrade. The request
+must carry `END_STREAM`, and are checked and then discarded), and
+no `h2c` upgrade. The request
 body is buffered up to `max_body` before the handler runs. A
 handler `close_after` does not close the HTTP/2 connection. The
 server allows 32 concurrent streams and 64 stream slots; a header

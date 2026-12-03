@@ -102,11 +102,31 @@ static muro__slice S(const uint8_t *p, size_t n) {
   return muro__slice_of(p, n);
 }
 
+#ifdef MURO_H2_TEST_HOOKS
+static int h2_fail_dyn;
+static int h2_fail_body;
+
+void host_h2_test_fail_dyn(int n) { h2_fail_dyn = n < 0 ? 0 : n; }
+void host_h2_test_fail_body(int n) { h2_fail_body = n < 0 ? 0 : n; }
+#endif
+
 static uint8_t *dup_bytes(const uint8_t *p, size_t n) {
   uint8_t *d = malloc(n ? n : 1);
   if (!d) return NULL;
   if (n && p) memcpy(d, p, n);
   return d;
+}
+
+/* Copies for a dynamic-table insert. A test build can fail this before
+   the ring moves. Production builds are plain dup_bytes. */
+static uint8_t *dyn_dup(const uint8_t *p, size_t n) {
+#ifdef MURO_H2_TEST_HOOKS
+  if (h2_fail_dyn > 0) {
+    h2_fail_dyn--;
+    return NULL;
+  }
+#endif
+  return dup_bytes(p, n);
 }
 
 static int grow(uint8_t **b, size_t *n, size_t *cap, const void *p, size_t k) {
@@ -147,29 +167,44 @@ static void dyn_evict(H2Dyn *d) {
   d->count--;
 }
 
-static void dyn_add(H2Dyn *d, const uint8_t *n, size_t nl, const uint8_t *v, size_t vl) {
+/* 0: inserted, or the entry does not fit and the table was only evicted.
+   -1: the copies could not be allocated. The ring, top, and count are
+   unchanged on -1, so the decoder does not skip a slot. */
+static int dyn_add(H2Dyn *d, const uint8_t *n, size_t nl, const uint8_t *v, size_t vl) {
   uint64_t e = hpack_entryOctets((uint64_t)nl, (uint64_t)vl);
+  uint8_t *nn, *vv;
   H2Ent *x;
+  if (!d->slots || !hpack_entryFits(e, d->cap)) {
+    while (d->count > 0 && (hpack_mustEvict(d->used, e, d->cap) || !d->slots || d->count >= d->slots))
+      dyn_evict(d);
+    return 0;
+  }
+  nn = dyn_dup(n, nl);
+  if (!nn) return -1;
+  vv = dyn_dup(v, vl);
+  if (!vv) {
+    free(nn);
+    return -1;
+  }
   while (d->count > 0 && hpack_mustEvict(d->used, e, d->cap)) dyn_evict(d);
   while (d->count >= d->slots && d->count > 0) dyn_evict(d);
-  if (!hpack_entryFits(e, d->cap) || !d->slots) return;
+  if (!d->slots || d->count >= d->slots || !hpack_entryFits(e, d->cap)) {
+    free(nn);
+    free(vv);
+    return 0;
+  }
   d->top = hpack_ringNext(d->top, d->slots);
   x = &d->ent[d->top];
   free(x->name);
   free(x->value);
-  x->name = dup_bytes(n, nl);
-  x->value = dup_bytes(v, vl);
-  if (!x->name || !x->value) {
-    free(x->name);
-    free(x->value);
-    x->name = x->value = NULL;
-    return;
-  }
+  x->name = nn;
+  x->value = vv;
   x->nl = nl;
   x->vl = vl;
   x->size = e;
   d->count++;
   d->used += e;
+  return 0;
 }
 
 static void dyn_set_cap(H2Dyn *d, uint64_t cap) {
@@ -573,9 +608,17 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
 
 static void maybe_respond(HostH2 *c, H2Stream *s);
 
+/* -1 over the block cap, -2 the buffer could not grow. */
 static int append_hdr(H2Stream *s, const uint8_t *p, size_t n) {
   if (n > H2_HDR_MAX || s->hdr_len > H2_HDR_MAX - n) return -1;
-  return grow(&s->hdr, &s->hdr_len, &s->hdr_cap, p, n);
+  if (grow(&s->hdr, &s->hdr_len, &s->hdr_cap, p, n) < 0) return -2;
+  return 0;
+}
+
+static void clear_hdr(H2Stream *s) {
+  free(s->hdr);
+  s->hdr = NULL;
+  s->hdr_len = s->hdr_cap = 0;
 }
 
 static int frag_range(uint64_t flags, const uint8_t *p, uint64_t len, size_t *off, size_t *n) {
@@ -593,7 +636,10 @@ static int frag_range(uint64_t flags, const uint8_t *p, uint64_t len, size_t *of
   return 0;
 }
 
-static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, int trailer) {
+/* keep is 0 when the block is discarded (reset, refused, or a stream
+   error). The dynamic table still moves. A decode failure is a
+   connection error. Semantic checks run only when keep is 1. */
+static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, int trailer, int keep) {
   H2Field tmp[H2_FIELDS];
   int nt = 0;
   uint64_t off = 0;
@@ -619,7 +665,7 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
     if (rep == 2) {
       dyn_set_cap(&c->dec, idx);
     } else {
-      if (nt >= H2_FIELDS) {
+      if (keep && nt >= H2_FIELDS) {
         fields_free(tmp, nt);
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
         return -1;
@@ -652,14 +698,25 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
           goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
           return -1;
         }
-        if (rep == 1) dyn_add(&c->dec, nm, nl, vl, vl_n);
+        if (rep == 1 && dyn_add(&c->dec, nm, nl, vl, vl_n) < 0) {
+          free(nm);
+          free(vl);
+          fields_free(tmp, nt);
+          goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+          return -1;
+        }
       }
-      tmp[nt].name = nm;
-      tmp[nt].value = vl;
-      tmp[nt].nl = nl;
-      tmp[nt].vl = vl_n;
-      nt++;
-      hs = h2sem_fieldStep(mode, hs, S(nm, nl), S(vl, vl_n));
+      if (!keep) {
+        free(nm);
+        free(vl);
+      } else {
+        tmp[nt].name = nm;
+        tmp[nt].value = vl;
+        tmp[nt].nl = nl;
+        tmp[nt].vl = vl_n;
+        nt++;
+        hs = h2sem_fieldStep(mode, hs, S(nm, nl), S(vl, vl_n));
+      }
     }
     seen = hpack_seenAfter(seen, f);
     next = hpack_fldNext(f);
@@ -669,6 +726,10 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
       return -1;
     }
     off = next;
+  }
+  if (!keep) {
+    fields_free(tmp, nt);
+    return 0;
   }
   hs = h2sem_blockEnd(mode, hs);
   if (h2sem_hsFault(hs)) {
@@ -690,22 +751,29 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
 }
 
 static int finish_block(HostH2 *c, H2Stream *s) {
+  int drop;
   int trailer;
   int rc;
+  const uint8_t *blk;
+  size_t n;
   if (!s) return 0;
-  if (s->block_drop || s->rst_sent) {
-    free(s->hdr);
-    s->hdr = NULL;
-    s->hdr_len = s->hdr_cap = 0;
-    s->block_drop = 0;
+  drop = s->block_drop || s->rst_sent;
+  /* A second block is trailers. RFC 9113 §8.1 requires END_STREAM on
+     that HEADERS frame. The flag is recorded from HEADERS only. */
+  trailer = s->headers_done && !drop;
+  blk = s->hdr ? s->hdr : (const uint8_t *)"";
+  n = s->hdr_len;
+  if (trailer && !s->hdr_es) {
+    rc = decode_block(c, s, blk, n, 1, 1);
+    clear_hdr(s);
+    if (rc < 0 || c->goaway || s->rst_sent) return rc;
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_protocolError);
     return 0;
   }
-  trailer = s->headers_done;
-  rc = decode_block(c, s, s->hdr ? s->hdr : (const uint8_t *)"", s->hdr_len, trailer);
-  free(s->hdr);
-  s->hdr = NULL;
-  s->hdr_len = s->hdr_cap = 0;
-  if (rc < 0 || c->goaway || s->rst_sent) return rc;
+  rc = decode_block(c, s, blk, n, trailer, drop ? 0 : 1);
+  clear_hdr(s);
+  s->block_drop = 0;
+  if (rc < 0 || c->goaway || s->rst_sent || drop) return rc < 0 ? rc : 0;
   if (s->hdr_es) {
     uint64_t fin;
     s->end_recv = 1;
@@ -715,6 +783,7 @@ static int finish_block(HostH2 *c, H2Stream *s) {
       return 0;
     }
     maybe_respond(c, s);
+    if (c->goaway) return -1;
   }
   return 0;
 }
@@ -892,9 +961,10 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   if (rc < 0) {
     free(extra);
     free(body);
-    if (owe)
-      (void)queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0);
-    else
+    if (owe) {
+      if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    } else
       stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return;
   }
@@ -904,9 +974,10 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     body_n = 0;
     if (read_pull(pull, pull_user, c->max_body, &body, &body_n) < 0) {
       free(extra);
-      if (owe)
-        (void)queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0);
-      else
+      if (owe) {
+        if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+          goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      } else
         stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
@@ -920,8 +991,8 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     body = NULL;
     body_n = 0;
   }
-  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n) < 0)
-    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n) < 0 && !c->goaway)
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
   free(body);
   free(extra);
 }
@@ -1043,17 +1114,23 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     fu = 0;
     nf = 0;
     if (enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
-                  0) < 0)
+                  0) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
+    }
     no_body = 1;
     body_len = 0;
   }
   copy = dup_bytes(final, fu);
-  if (!copy) return -1;
+  if (!copy) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
   if (!no_body && body_len && body) {
     body_copy = dup_bytes(body, body_len);
     if (!body_copy) {
       free(copy);
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
   } else {
@@ -1062,7 +1139,12 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   }
   if (!failed) {
     for (k = 0; k < nf; k++) {
-      if (insert[k]) dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl);
+      if (insert[k] && dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl) < 0) {
+        free(copy);
+        free(body_copy);
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return -1;
+      }
     }
   }
   free(s->resp_block);
@@ -1142,6 +1224,23 @@ static int send_one(HostH2 *c, H2Stream *s) {
   return 0;
 }
 
+/* Drop a closed stream once its response is fully queued and no header
+   block is open. last_sid stays, so the id remains closed (RFC 9113
+   5.1.1) and a later HEADERS on it is a connection error. An open
+   CONTINUATION (expect != 0) keeps every slot: the block may still
+   arrive and must update the HPACK table. */
+static void release_done(HostH2 *c) {
+  int i;
+  if (c->expect) return;
+  for (i = 0; i < H2_STREAMS; i++) {
+    H2Stream *s = &c->streams[i];
+    if (!s->used) continue;
+    if (s->st != h2_muro__tag_StreamState_ssClosed) continue;
+    if (s->resp_ready || s->block_drop || s->hdr) continue;
+    stream_release(s);
+  }
+}
+
 static void pump(HostH2 *c) {
   int guard = 0;
   int progress = 1;
@@ -1153,6 +1252,7 @@ static void pump(HostH2 *c) {
       if (send_one(c, &c->streams[i])) progress = 1;
     }
   }
+  if (!c->goaway) release_done(c);
 }
 
 static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags) {
@@ -1200,9 +1300,22 @@ static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
   if (!n || s->discard || s->rst_sent || s->responded) return 0;
   if (n > c->max_body || s->req_len > c->max_body - n) {
     s->discard = 1;
-    return queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0);
+    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return c->goaway ? -1 : 0;
   }
-  return grow(&s->req_body, &s->req_len, &s->req_cap, p, n);
+#ifdef MURO_H2_TEST_HOOKS
+  if (h2_fail_body > 0) {
+    h2_fail_body--;
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+#endif
+  if (grow(&s->req_body, &s->req_len, &s->req_cap, p, n) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  return 0;
 }
 
 static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const uint8_t *p,
@@ -1260,22 +1373,70 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
       return 0;
     }
     maybe_respond(c, s);
+    if (c->goaway) return -1;
   }
   return 0;
+}
+
+/* headers_frame is 1 for HEADERS (padding and priority are real) and 0
+   for CONTINUATION. RFC 9113 §6.10 defines only END_HEADERS there; the
+   whole payload is the fragment, and END_STREAM is not read. */
+static int take_hdr_frag(HostH2 *c, H2Stream *s, uint64_t flags, const uint8_t *p, uint64_t len,
+                         int headers_frame) {
+  size_t off = 0, n = 0;
+  const uint8_t *frag;
+  size_t fn;
+  int rc;
+  if (!s) return 0;
+  if (headers_frame) {
+    if (frag_range(flags, p, len, &off, &n) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+      return -1;
+    }
+    frag = p + off;
+    fn = n;
+    if (flags & h2_flagEndStream()) s->hdr_es = 1;
+  } else {
+    frag = p;
+    fn = (size_t)len;
+  }
+  rc = append_hdr(s, frag, fn);
+  if (rc == -1) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+    return -1;
+  }
+  if (rc < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (flags & h2_flagEndHeaders()) return finish_block(c, s);
+  return 0;
+}
+
+static int refuse_new(HostH2 *c, uint64_t sid, h2_Event ev) {
+  h2_Fault f = h2_fault(implied_state(c, sid, NULL), ev);
+  if (f == h2_muro__tag_Fault_fNone) return 0;
+  if (h2_faultClass(f) == h2_muro__tag_Class_clsConn) {
+    goaway(c, (uint64_t)h2_faultCode(f));
+    return -1;
+  }
+  emit_rst(c, sid, (uint64_t)h2_faultCode(f));
+  return 1;
 }
 
 static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t *p, uint64_t len) {
   H2Stream *s = find_stream(c, sid);
   int created = 0;
   int too_many = 0;
-  size_t off = 0, n = 0;
   uint64_t code = 0;
   int st;
+  int opened;
+  h2_Event ev;
   if (!s) {
-    if (sid < c->last_sid) {
-      goaway(c, (uint64_t)h2_muro__tag_ErrCode_streamClosed);
-      return -1;
-    }
+    ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvHeadersEnd
+                                      : h2_muro__tag_Event_evRecvHeaders;
+    opened = refuse_new(c, sid, ev);
+    if (opened != 0) return opened;
     too_many = count_active(c) >= H2_MAX_CONCURRENT;
     if (c->peer_goaway) too_many = 1;
     s = alloc_stream(c, sid);
@@ -1293,52 +1454,24 @@ static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t 
   }
   if (st > 0) {
     stream_rst(c, s, code);
-    if (!(flags & h2_flagEndHeaders())) s->block_drop = 1;
-    return 0;
+    s->block_drop = 1;
+    return take_hdr_frag(c, s, flags, p, len, 1);
   }
-  if (flags & h2_flagEndStream()) s->hdr_es = 1;
   if ((created && too_many) || s->rst_sent) {
     stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_refusedStream);
-    if (!(flags & h2_flagEndHeaders())) s->block_drop = 1;
-    return 0;
+    s->block_drop = 1;
+    return take_hdr_frag(c, s, flags, p, len, 1);
   }
-  if (frag_range(flags, p, len, &off, &n) < 0) {
-    goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
-    return -1;
-  }
-  if (append_hdr(s, p + off, n) < 0) {
-    goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
-    return -1;
-  }
-  if (flags & h2_flagEndHeaders()) return finish_block(c, s);
-  return 0;
+  return take_hdr_frag(c, s, flags, p, len, 1);
 }
 
 static int on_cont(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t *p, uint64_t len) {
   H2Stream *s = find_stream(c, sid);
-  size_t off = 0, n = 0;
-  if (flags & h2_flagEndStream()) {
-    if (s) s->hdr_es = 1;
-  }
-  if (!s || s->block_drop || s->rst_sent) {
-    if (s && (flags & h2_flagEndHeaders())) {
-      free(s->hdr);
-      s->hdr = NULL;
-      s->hdr_len = s->hdr_cap = 0;
-      s->block_drop = 0;
-    }
-    return 0;
-  }
-  if (frag_range(flags, p, len, &off, &n) < 0) {
+  if (!s) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
     return -1;
   }
-  if (append_hdr(s, p + off, n) < 0) {
-    goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
-    return -1;
-  }
-  if (flags & h2_flagEndHeaders()) return finish_block(c, s);
-  return 0;
+  return take_hdr_frag(c, s, flags, p, len, 0);
 }
 
 static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, uint64_t flags,
@@ -1353,7 +1486,10 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
       return -1;
     }
   }
-  if (sid != 0 && (sid & 1) == 0) {
+  /* RFC 9113 §5.1.1: only a client-initiated stream (HEADERS) must use
+     an odd id. PRIORITY and the other frames follow the book, which
+     allows an idle even id. */
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders && sid != 0 && (sid & 1) == 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
     return -1;
   }
@@ -1363,12 +1499,13 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
   }
   if (cls == h2_muro__tag_Class_clsIgnore) return 0;
   if (cls == h2_muro__tag_Class_clsStream) {
+    int headers = ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders;
     st = state_recv(c, ty, flags, sid, &s, &code);
     if (st < 0) {
       goaway(c, code);
       return -1;
     }
-    if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders && !s && sid > c->last_sid) {
+    if (headers && !s && sid > c->last_sid) {
       s = alloc_stream(c, sid);
       if (!s) {
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
@@ -1379,6 +1516,11 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     }
     if (s) stream_rst(c, s, (uint64_t)ecode);
     else if (sid) emit_rst(c, sid, (uint64_t)ecode);
+    /* The field block is still part of the HPACK context. */
+    if (headers && s) {
+      s->block_drop = 1;
+      return take_hdr_frag(c, s, flags, p, len, 1);
+    }
     return 0;
   }
   if (ty == (uint64_t)h2_muro__tag_FrameType_ftSettings) return on_settings(c, p, len, flags);
@@ -1520,7 +1662,11 @@ static int process_in(HostH2 *c) {
         goaway(c, (uint64_t)h2_codeOf(v));
         return -1;
       }
-      if (cls == h2_muro__tag_Class_clsStream) {
+      /* HEADERS and CONTINUATION carry an HPACK block. Wait for every
+         octet so a stream error still updates the dynamic table. */
+      if (cls == h2_muro__tag_Class_clsStream &&
+          ty != (uint64_t)h2_muro__tag_FrameType_ftHeaders &&
+          ty != (uint64_t)h2_muro__tag_FrameType_ftContinuation) {
         uint64_t code = 0;
         H2Stream *s = NULL;
         int st = state_recv(c, ty, flags, sid, &s, &code);
@@ -1546,6 +1692,7 @@ static int process_in(HostH2 *c) {
 
 static int drive(HostH2 *c) {
   int rc = process_in(c);
+  if (rc < 0 && !c->goaway) goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
   if (!c->goaway) pump(c);
   return c->goaway ? -1 : rc;
 }

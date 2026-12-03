@@ -665,7 +665,11 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
     ssize_t n = slot_read(sv, s, buf, sizeof buf);
     if (n > 0) {
       got = 1;
-      (void)host_h2_input(s->h2, buf, (size_t)n);
+      if (host_h2_input(s->h2, buf, (size_t)n) < 0) {
+        /* GOAWAY is queued. Stop reading and let h2_flush write it. */
+        s->want_read = 0;
+        break;
+      }
       if ((size_t)n < sizeof buf && !s->xc) break;
       continue;
     }

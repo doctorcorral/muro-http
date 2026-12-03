@@ -140,6 +140,10 @@ def enc_lit_name(name, value):
     return bytes([0x00]) + enc_raw(name) + enc_raw(value)
 
 
+def enc_inc_name(name, value):
+    return bytes([0x40]) + enc_raw(name) + enc_raw(value)
+
+
 def frame(ty, flags, sid, payload=b""):
     return (
         len(payload).to_bytes(3, "big")
@@ -690,13 +694,174 @@ def test_continuation(port):
     cut = 2
     conn = open_h2(
         port,
-        headers(1, block[:cut], end_stream=False, end_headers=False)
-        + continuation(1, block[cut:], end_stream=True, end_headers=True),
+        headers(1, block[:cut], end_stream=True, end_headers=False)
+        + continuation(1, block[cut:], end_stream=False, end_headers=True),
     )
     try:
         expect_response(conn, 1, 200, b"hello\n")
+        if conn.goaway:
+            raise Fail("goaway %s" % (conn.goaway,))
     finally:
         conn.s.close()
+
+
+def test_continuation_undefined_flags(port):
+    """PADDED|PRIORITY|END_STREAM on CONTINUATION are ignored.
+
+    END_STREAM is only on the following DATA frame. The continuation
+    payload is the rest of the field block, with no pad or priority
+    prefix. Honouring those flags would desync HPACK or end the stream
+    before the body arrives.
+    """
+    block = req_block(3, b"/echo")
+    cut = 2
+    flags = 0x01 | 0x04 | 0x08 | 0x20
+    conn = open_h2(
+        port,
+        headers(1, block[:cut], end_stream=False, end_headers=False)
+        + frame(9, flags, 1, block[cut:])
+        + data_frame(1, b"xyzzy", end_stream=True),
+    )
+    try:
+        expect_response(conn, 1, 200, b"xyzzy")
+        if conn.goaway:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
+def test_discard_hpack(port):
+    """A refused block that indexes incrementally still updates HPACK.
+
+    Thirty-two open streams make stream 65 REFUSED_STREAM. Its block
+    inserts four dynamic entries. After those streams are reset, stream
+    67 addresses the entries by index.
+    """
+    parts = []
+    for i in range(32):
+        parts.append(headers(1 + 2 * i, req_block(2, b"/"), end_stream=False))
+    inserted = (
+        enc_lit(2, b"GET", True)
+        + enc_lit(7, b"https", True)
+        + enc_lit(1, b"127.0.0.1", True)
+        + enc_lit(4, b"/", True)
+    )
+    parts.append(headers(65, inserted, end_stream=True))
+    for i in range(32):
+        parts.append(rst_frame(1 + 2 * i, 8))
+    reused = enc_indexed(65) + enc_indexed(64) + enc_indexed(63) + enc_indexed(62)
+    parts.append(headers(67, reused, end_stream=True))
+    conn = open_h2(port, b"".join(parts))
+    try:
+        def ready():
+            bad = conn.streams.get(65) or {}
+            good = conn.streams.get(67) or {}
+            return bad.get("rst") == 7 and good.get("end") and good.get("headers")
+
+        if not conn.until(ready, 5):
+            st = conn.streams.get(65) or {}
+            raise Fail("rst65 %s goaway %s streams %d" % (st.get("rst"), conn.goaway, len(conn.streams)))
+        expect_response(conn, 67, 200, b"hello\n")
+        if conn.goaway:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
+def test_reclaim_last_sid(port):
+    conn = open_h2(
+        port,
+        headers(1, req_block(2, b"/"), end_stream=True)
+        + headers(3, req_block(2, b"/"), end_stream=True),
+    )
+    try:
+        expect_response(conn, 1, 200, b"hello\n")
+        expect_response(conn, 3, 200, b"hello\n")
+        conn.send(headers(3, req_block(2, b"/"), end_stream=True))
+        ok = conn.until(lambda: conn.goaway is not None, 3)
+        if not ok or conn.goaway[1] != 5:
+            raise Fail("goaway %s" % (conn.goaway,))
+        st = conn.streams.get(3) or new_stream()
+        if st["data"] != b"hello\n":
+            raise Fail("body %r" % st["data"])
+    finally:
+        conn.s.close()
+
+
+def test_trailers_need_end_stream(port):
+    trailer = enc_inc_name(b"x-trail", b"yes")
+    later = req_block(2, b"/") + enc_indexed(62)
+    conn = open_h2(
+        port,
+        headers(1, req_block(3, b"/echo"), end_stream=False)
+        + data_frame(1, b"body-1", end_stream=False)
+        + headers(1, trailer, end_stream=False)
+        + data_frame(1, b"more", end_stream=True)
+        + headers(3, later, end_stream=True),
+    )
+    try:
+        ok = conn.until(lambda: (conn.streams.get(1) or {}).get("rst") == 1, 3)
+        st = conn.streams.get(1) or new_stream()
+        if not ok or st["rst"] != 1:
+            raise Fail("rst %s status %s data %r goaway %s" % (
+                st["rst"], status_of(st), st["data"], conn.goaway))
+        if status_of(st) == 200:
+            raise Fail("echoed %r" % st["data"])
+        expect_response(conn, 3, 200, b"hello\n")
+        if conn.goaway:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
+def test_priority_even_sid(port):
+    prio = frame(2, 0, 2, b"\x00\x00\x00\x00\x0f")
+    conn = open_h2(
+        port,
+        prio
+        + headers(1, req_block(2, b"/"), end_stream=True)
+        + headers(3, req_block(2, b"/"), end_stream=True),
+    )
+    try:
+        expect_response(conn, 1, 200, b"hello\n")
+        expect_response(conn, 3, 200, b"hello\n")
+        if conn.goaway:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
+def test_headers_even_sid(port):
+    conn = open_h2(port, headers(2, req_block(2, b"/"), end_stream=True))
+    try:
+        ok = conn.until(lambda: conn.goaway is not None, 3)
+        if not ok or conn.goaway[1] != 1:
+            raise Fail("goaway %s" % (conn.goaway,))
+    finally:
+        conn.s.close()
+
+
+def test_body_over_max(tls_bin, cert, key):
+    srv = Srv(tls_bin, ["--tls-cert", cert, "--tls-key", key, "--max-body", "8"])
+    try:
+        conn = open_h2(
+            srv.port,
+            headers(1, req_block(3, b"/echo"), end_stream=False)
+            + data_frame(1, b"0123456789abcdef", end_stream=True)
+            + headers(3, req_block(2, b"/"), end_stream=True),
+        )
+        try:
+            expect_response(conn, 1, 413, b"")
+            expect_response(conn, 3, 200, b"hello\n")
+            if conn.goaway:
+                raise Fail("goaway %s" % (conn.goaway,))
+        finally:
+            conn.s.close()
+    finally:
+        srv.stop()
+        bad = srv.fault()
+        if bad and sys.exc_info()[0] is None:
+            raise Fail(bad)
 
 
 def test_max_concurrent(port):
@@ -803,6 +968,13 @@ def main():
         check("h2-missing-method-then-good", lambda: test_missing_method(port))
         check("h2-data-on-closed-then-good", lambda: test_data_closed(port))
         check("h2-continuation", lambda: test_continuation(port))
+        check("h2-continuation-undefined-flags", lambda: test_continuation_undefined_flags(port))
+        check("h2-discard-hpack", lambda: test_discard_hpack(port))
+        check("h2-reclaim-last-sid", lambda: test_reclaim_last_sid(port))
+        check("h2-trailers-end-stream", lambda: test_trailers_need_end_stream(port))
+        check("h2-priority-even-sid", lambda: test_priority_even_sid(port))
+        check("h2-headers-even-sid", lambda: test_headers_even_sid(port))
+        check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))
         check("alpn-http/1.1", lambda: test_alpn_http11(port))
         check("alpn-none", lambda: test_alpn_none(port))

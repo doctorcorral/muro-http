@@ -408,22 +408,38 @@ max frame 16384). After a valid preface it adds a connection
 window through `initialUpdate` and is the window for streams opened
 later. `SETTINGS_MAX_FRAME_SIZE` caps each `DATA` frame the server
 sends. `PING` is acked with the same 8 octets. `HEADERS` and
-`CONTINUATION` are one header block. The request body is buffered
-up to `max_body`, then the handler runs. Response `DATA` is split
-by the peer max frame size and by `dataSend` on the connection and
-stream windows, and it resumes when a `WINDOW_UPDATE` arrives.
-Receive windows start at 65535 and are replenished by the length
-of each accepted `DATA` frame.
+`CONTINUATION` are one header block. Only `END_HEADERS` is defined
+on `CONTINUATION`; any other flag is ignored and every payload
+octet is a fragment. `END_STREAM` is the flag on `HEADERS`. A
+field block the host discards (a refused stream, a stream already
+reset, or a stream error on `HEADERS`) is still decoded, so the
+HPACK dynamic table stays aligned with the peer. A decode failure
+is `GOAWAY` `COMPRESSION_ERROR`. The request body is buffered up
+to `max_body`, then the handler runs. A body past that cap is
+answered `413` with no body and the connection stays up. An
+allocation failure while updating the dynamic table, buffering
+the body, or queueing the response is `GOAWAY` `INTERNAL_ERROR`,
+and the connection stops reading. Response `DATA` is split by the
+peer max frame size and by `dataSend` on the connection and stream
+windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive
+windows start at 65535 and are replenished by the length of each
+accepted `DATA` frame.
 
 A connection error queues `GOAWAY` with `last_sid` (the highest
 stream id accepted on `HEADERS`) and the book's code, then the host
 closes after those bytes are written. A stream error sends
 `RST_STREAM` and the connection stays up. A bad preface is
 `GOAWAY` `PROTOCOL_ERROR` after the initial `SETTINGS`. More than
-32 open streams gets `RST_STREAM` `REFUSED_STREAM`. The idle
-deadline sends `GOAWAY` `NO_ERROR`. A peer `GOAWAY` refuses new
-streams. Plaintext bytes that look like a preface stay on the
-HTTP/1.1 path.
+32 open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
+block is trailers and must carry `END_STREAM`; without it the
+stream is `RST_STREAM` `PROTOCOL_ERROR` and later `DATA` is not
+the request body. `HEADERS` on a non-zero even stream id is
+`GOAWAY` `PROTOCOL_ERROR`. `PRIORITY` on an idle even stream is
+ignored. A finished stream in state closed leaves its slot. The
+id stays closed, so `HEADERS` on it is `GOAWAY` `STREAM_CLOSED`.
+The idle deadline sends `GOAWAY` `NO_ERROR`. A peer `GOAWAY`
+refuses new streams. Plaintext bytes that look like a preface stay
+on the HTTP/1.1 path.
 
 ## Limits
 

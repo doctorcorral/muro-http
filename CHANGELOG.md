@@ -17,8 +17,16 @@
   concurrent streams. A connection error is GOAWAY and then close.
   A stream error is RST_STREAM and the connection stays up. Plain
   binaries still do not link OpenSSL. `make c-check` builds the
-  `-tls` servers and runs `c/test_h2_tls.py` (17 cases on each of
+  `-tls` servers and runs `c/test_h2_tls.py` (24 cases on each of
   `c/muro-hello-tls` and `c/muro-hello-book-tls`).
+- Correct HTTP/2 connection accounting on the C host. A discarded
+  field block still updates the HPACK dynamic table. `CONTINUATION`
+  honors only `END_HEADERS`. Trailers require `END_STREAM`.
+  `HEADERS` on an even stream id is a connection error; `PRIORITY`
+  on an even idle stream is ignored. A closed stream id stays
+  closed after its slot is dropped. An allocation failure sends
+  `GOAWAY` `INTERNAL_ERROR` and the connection stops reading. A
+  body past `max_body` is `413` and the connection stays up.
 - Add `priv/muro/http2/h2sem.muro`, a checked book for HTTP/2
   flow control and field semantics (RFC 9113 sections 5.2, 6.9, and
   8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
