@@ -105,6 +105,11 @@ static const uint8_t INC_BLOCK[] = {0x42, 0x03, 'G', 'E', 'T'};
 static const uint8_t POST_BLOCK[] = {0x83, 0x87, 0x01, 0x09, '1', '2', '7', '.', '0', '.',
                                      '0', '.', '1', 0x04, 0x05, '/', 'e', 'c', 'h', 'o'};
 
+/* Literal without indexing, Huffman name and value "a" (5-bit code
+   00011 plus EOS padding 111). The first allocation in decode is the
+   Huffman output buffer, not a static-table copy. */
+static const uint8_t HUFF_BLOCK[] = {0x00, 0x81, 0x1f, 0x81, 0x1f};
+
 static size_t preface_settings(uint8_t *b, size_t cap) {
   size_t n = 0;
   if (cap < sizeof PREFACE - 1) return 0;
@@ -196,11 +201,64 @@ static void test_body_cap_stays_up(void) {
   host_h2_free(c);
 }
 
+static void feed_get_oom(void (*fail)(int), int n, const char *what) {
+  uint8_t b[256];
+  size_t len;
+  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  len = preface_settings(b, sizeof b);
+  len += put_frame(b + len, sizeof b - len, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+  fail(n);
+  CHECK(host_h2_input(c, b, len) < 0, "%s input", what);
+  expect_internal(c, what);
+  fail(0);
+  host_h2_free(c);
+}
+
+static void test_copy_oom(void) {
+  /* Indexed :method GET is the first field; take_index copies it. */
+  feed_get_oom(host_h2_test_fail_copy, 1, "copy oom");
+}
+
+static void test_huff_oom(void) {
+  uint8_t b[256];
+  size_t n;
+  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  n = preface_settings(b, sizeof b);
+  n += put_frame(b + n, sizeof b - n, 1, 0x05, 1, HUFF_BLOCK, sizeof HUFF_BLOCK);
+  host_h2_test_fail_copy(1);
+  CHECK(host_h2_input(c, b, n) < 0, "huff oom input");
+  expect_internal(c, "huff oom");
+  host_h2_test_fail_copy(0);
+  host_h2_free(c);
+}
+
+static void test_h1_oom(void) {
+  feed_get_oom(host_h2_test_fail_h1, 1, "h1 oom");
+}
+
+static void test_resp_header_oom(void) {
+  feed_get_oom(host_h2_test_fail_resp, 1, "resp header oom");
+}
+
+static void test_resp_body_oom(void) {
+  /* The handler copies headers first, then the body. */
+  feed_get_oom(host_h2_test_fail_resp, 2, "resp body oom");
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
   test_body_oom();
   test_body_cap_stays_up();
+  test_copy_oom();
+  test_huff_oom();
+  test_h1_oom();
+  test_resp_header_oom();
+  test_resp_body_oom();
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);
     return 1;

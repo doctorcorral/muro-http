@@ -417,9 +417,11 @@ HPACK dynamic table stays aligned with the peer. A decode failure
 is `GOAWAY` `COMPRESSION_ERROR`. The request body is buffered up
 to `max_body`, then the handler runs. A body past that cap is
 answered `413` with no body and the connection stays up. An
-allocation failure while updating the dynamic table, buffering
-the body, or queueing the response is `GOAWAY` `INTERNAL_ERROR`,
-and the connection stops reading. Response `DATA` is split by the
+allocation failure while copying a decoded field, building the
+HTTP/1.1 request image, updating the dynamic table, buffering
+the body, copying the handler response, or queueing the
+response is `GOAWAY` `INTERNAL_ERROR`, and the connection
+stops reading. Response `DATA` is split by the
 peer max frame size and by `dataSend` on the connection and stream
 windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive
 windows start at 65535 and are replenished by the length of each

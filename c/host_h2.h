@@ -40,6 +40,9 @@ int host_h2_closing(const HostH2 *c);
 #ifdef MURO_H2_TEST_HOOKS
 void host_h2_test_fail_dyn(int n);
 void host_h2_test_fail_body(int n);
+void host_h2_test_fail_copy(int n);
+void host_h2_test_fail_h1(int n);
+void host_h2_test_fail_resp(int n);
 #endif
 
 #endif

@@ -105,9 +105,15 @@ static muro__slice S(const uint8_t *p, size_t n) {
 #ifdef MURO_H2_TEST_HOOKS
 static int h2_fail_dyn;
 static int h2_fail_body;
+static int h2_fail_copy;
+static int h2_fail_h1;
+static int h2_fail_resp;
 
 void host_h2_test_fail_dyn(int n) { h2_fail_dyn = n < 0 ? 0 : n; }
 void host_h2_test_fail_body(int n) { h2_fail_body = n < 0 ? 0 : n; }
+void host_h2_test_fail_copy(int n) { h2_fail_copy = n < 0 ? 0 : n; }
+void host_h2_test_fail_h1(int n) { h2_fail_h1 = n < 0 ? 0 : n; }
+void host_h2_test_fail_resp(int n) { h2_fail_resp = n < 0 ? 0 : n; }
 #endif
 
 static uint8_t *dup_bytes(const uint8_t *p, size_t n) {
@@ -221,24 +227,38 @@ static void dyn_free(H2Dyn *d) {
   memset(d, 0, sizeof *d);
 }
 
+/* 0 copied, -2 the bytes could not be allocated. */
 static int copy_str(uint8_t **out, size_t *out_n, const uint8_t *p, size_t n) {
+#ifdef MURO_H2_TEST_HOOKS
+  if (h2_fail_copy > 0) {
+    h2_fail_copy--;
+    return -2;
+  }
+#endif
   uint8_t *d = dup_bytes(p, n);
-  if (!d) return -1;
+  if (!d) return -2;
   *out = d;
   *out_n = n;
   return 0;
 }
 
 /* Huffman octets are already accepted by parseField. huffOctet yields
-   the symbols; huffEnd is the padding check. */
+   the symbols; huffEnd is the padding check. 0 decoded, -1 a Huffman
+   or length error, -2 allocation failure. */
 static int dec_str(const uint8_t *b, uint64_t off, uint64_t len, uint64_t huff, uint8_t **out,
                    size_t *out_n) {
   uint8_t *p;
   size_t t = 0;
   if (!huff) return copy_str(out, out_n, len ? b + off : (const uint8_t *)"", (size_t)len);
   if (len > (H2_HDR_MAX / 2)) return -1;
+#ifdef MURO_H2_TEST_HOOKS
+  if (h2_fail_copy > 0) {
+    h2_fail_copy--;
+    return -2;
+  }
+#endif
   p = malloc((size_t)len * 2 + 1);
-  if (!p) return -1;
+  if (!p) return -2;
   {
     hpack_Hd st = hpack_hdStart();
     uint64_t i;
@@ -259,15 +279,19 @@ static int dec_str(const uint8_t *b, uint64_t off, uint64_t len, uint64_t huff, 
   return 0;
 }
 
+/* 0 filled, -1 a bad index, -2 a copy could not be allocated. */
 static int take_index(H2Dyn *d, uint64_t idx, uint8_t **n, size_t *nl, uint8_t **v, size_t *vl) {
+  int rc;
   if (hpack_staticValid(idx)) {
     muro__slice sn = hpack_staticName(idx);
     muro__slice sv = hpack_staticValue(idx);
-    if (copy_str(n, nl, sn.p, sn.n) < 0) return -1;
-    if (copy_str(v, vl, sv.p, sv.n) < 0) {
+    rc = copy_str(n, nl, sn.p, sn.n);
+    if (rc < 0) return rc;
+    rc = copy_str(v, vl, sv.p, sv.n);
+    if (rc < 0) {
       free(*n);
       *n = NULL;
-      return -1;
+      return rc;
     }
     return 0;
   }
@@ -277,11 +301,13 @@ static int take_index(H2Dyn *d, uint64_t idx, uint8_t **n, size_t *nl, uint8_t *
     uint64_t slot;
     if (pos >= d->count) return -1;
     slot = hpack_ringSlot(d->top, pos, d->slots);
-    if (copy_str(n, nl, d->ent[slot].name, d->ent[slot].nl) < 0) return -1;
-    if (copy_str(v, vl, d->ent[slot].value, d->ent[slot].vl) < 0) {
+    rc = copy_str(n, nl, d->ent[slot].name, d->ent[slot].nl);
+    if (rc < 0) return rc;
+    rc = copy_str(v, vl, d->ent[slot].value, d->ent[slot].vl);
+    if (rc < 0) {
       free(*n);
       *n = NULL;
-      return -1;
+      return rc;
     }
   }
   return 0;
@@ -671,32 +697,41 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
         return -1;
       }
       if (rep == 0 || idx != 0) {
-        if (take_index(&c->dec, idx, &nm, &nl, &vl, &vl_n) < 0) {
+        int trc = take_index(&c->dec, idx, &nm, &nl, &vl, &vl_n);
+        if (trc < 0) {
           fields_free(tmp, nt);
-          goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
+          goaway(c, (uint64_t)(trc == -2 ? h2_muro__tag_ErrCode_internalError
+                                         : h2_muro__tag_ErrCode_compressionError));
           return -1;
         }
       }
       if (rep != 0) {
         if (idx == 0) {
+          int nrc;
           free(nm);
           nm = NULL;
-          if (dec_str(blk, hpack_fldNameOff(f), hpack_fldNameLen(f), hpack_fldNameHuff(f), &nm,
-                      &nl) < 0) {
+          nrc = dec_str(blk, hpack_fldNameOff(f), hpack_fldNameLen(f), hpack_fldNameHuff(f), &nm,
+                        &nl);
+          if (nrc < 0) {
             free(vl);
             fields_free(tmp, nt);
-            goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
+            goaway(c, (uint64_t)(nrc == -2 ? h2_muro__tag_ErrCode_internalError
+                                           : h2_muro__tag_ErrCode_compressionError));
             return -1;
           }
         }
         free(vl);
         vl = NULL;
-        if (dec_str(blk, hpack_fldValueOff(f), hpack_fldValueLen(f), hpack_fldValueHuff(f), &vl,
-                    &vl_n) < 0) {
-          free(nm);
-          fields_free(tmp, nt);
-          goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
-          return -1;
+        {
+          int vrc = dec_str(blk, hpack_fldValueOff(f), hpack_fldValueLen(f), hpack_fldValueHuff(f),
+                            &vl, &vl_n);
+          if (vrc < 0) {
+            free(nm);
+            fields_free(tmp, nt);
+            goaway(c, (uint64_t)(vrc == -2 ? h2_muro__tag_ErrCode_internalError
+                                           : h2_muro__tag_ErrCode_compressionError));
+            return -1;
+          }
         }
         if (rep == 1 && dyn_add(&c->dec, nm, nl, vl, vl_n) < 0) {
           free(nm);
@@ -788,6 +823,17 @@ static int finish_block(HostH2 *c, H2Stream *s) {
   return 0;
 }
 
+/* 0 ok, -1 a request-image error, -2 the buffer could not grow. */
+static int h1_grow(H2Stream *s, size_t *cap, const void *p, size_t k) {
+#ifdef MURO_H2_TEST_HOOKS
+  if (h2_fail_h1 > 0) {
+    h2_fail_h1--;
+    return -1;
+  }
+#endif
+  return grow(&s->h1, &s->h1_n, cap, p, k);
+}
+
 static int build_h1(H2Stream *s) {
   const uint8_t *method = NULL, *path = NULL, *auth = NULL;
   size_t method_n = 0, path_n = 0, auth_n = 0;
@@ -817,12 +863,12 @@ static int build_h1(H2Stream *s) {
   }
   if (!method || !path) return -1;
   if (has_crlf(method, method_n) || has_crlf(path, path_n) || has_crlf(auth, auth_n)) return -1;
-  if (grow(&s->h1, &s->h1_n, &cap, method, method_n) < 0) return -1;
+  if (h1_grow(s, &cap, method, method_n) < 0) return -2;
   s->method_off = 0;
   s->method_n = method_n;
-  if (grow(&s->h1, &s->h1_n, &cap, " ", 1) < 0) return -1;
+  if (h1_grow(s, &cap, " ", 1) < 0) return -2;
   s->target_off = s->h1_n;
-  if (grow(&s->h1, &s->h1_n, &cap, path, path_n) < 0) return -1;
+  if (h1_grow(s, &cap, path, path_n) < 0) return -2;
   s->target_n = path_n;
   q = path_n;
   for (i = 0; i < (int)path_n; i++) {
@@ -840,24 +886,24 @@ static int build_h1(H2Stream *s) {
     s->query_off = s->target_off + q;
     s->query_n = 0;
   }
-  if (grow(&s->h1, &s->h1_n, &cap, " HTTP/1.1\r\n", 11) < 0) return -1;
+  if (h1_grow(s, &cap, " HTTP/1.1\r\n", 11) < 0) return -2;
   s->ver_off = s->target_off + s->target_n + 1;
   s->ver_n = 8;
   if (!have_host && auth && auth_n) {
-    if (grow(&s->h1, &s->h1_n, &cap, "Host: ", 6) < 0) return -1;
-    if (grow(&s->h1, &s->h1_n, &cap, auth, auth_n) < 0) return -1;
-    if (grow(&s->h1, &s->h1_n, &cap, "\r\n", 2) < 0) return -1;
+    if (h1_grow(s, &cap, "Host: ", 6) < 0) return -2;
+    if (h1_grow(s, &cap, auth, auth_n) < 0) return -2;
+    if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
   }
   for (i = 0; i < s->nfields; i++) {
     H2Field *f = &s->fields[i];
     if (!f->nl || f->name[0] == ':') continue;
     if (has_crlf(f->name, f->nl) || has_crlf(f->value, f->vl)) return -1;
-    if (grow(&s->h1, &s->h1_n, &cap, f->name, f->nl) < 0) return -1;
-    if (grow(&s->h1, &s->h1_n, &cap, ": ", 2) < 0) return -1;
-    if (f->vl && grow(&s->h1, &s->h1_n, &cap, f->value, f->vl) < 0) return -1;
-    if (grow(&s->h1, &s->h1_n, &cap, "\r\n", 2) < 0) return -1;
+    if (h1_grow(s, &cap, f->name, f->nl) < 0) return -2;
+    if (h1_grow(s, &cap, ": ", 2) < 0) return -2;
+    if (f->vl && h1_grow(s, &cap, f->value, f->vl) < 0) return -2;
+    if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
   }
-  if (grow(&s->h1, &s->h1_n, &cap, "\r\n", 2) < 0) return -1;
+  if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
   return 0;
 }
 
@@ -917,9 +963,16 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return;
   }
-  if (build_h1(s) < 0) {
-    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_protocolError);
-    return;
+  {
+    int brc = build_h1(s);
+    if (brc == -2) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return;
+    }
+    if (brc < 0) {
+      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+      return;
+    }
   }
   memset(&req, 0, sizeof req);
   req.method = (MuroHttpSlice){s->h1 + s->method_off, s->method_n};
@@ -937,10 +990,16 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   pull = resp.pull;
   pull_user = resp.pull_user;
   if (rc >= 0 && resp.headers && resp.headers_len) {
+#ifdef MURO_H2_TEST_HOOKS
+    if (h2_fail_resp > 0) {
+      h2_fail_resp--;
+      extra = NULL;
+    } else
+#endif
     extra = malloc(resp.headers_len + 1);
     if (!extra) {
       muro_http_reset();
-      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
     memcpy(extra, resp.headers, resp.headers_len);
@@ -948,12 +1007,18 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     extra_n = resp.headers_len;
   }
   if (rc >= 0 && !pull && resp.body && resp.body_len) {
+#ifdef MURO_H2_TEST_HOOKS
+    if (h2_fail_resp > 0) {
+      h2_fail_resp--;
+      body = NULL;
+    } else
+#endif
     body = dup_bytes(resp.body, resp.body_len);
     body_n = resp.body_len;
     if (!body) {
       free(extra);
       muro_http_reset();
-      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
   }

@@ -24,9 +24,12 @@
   honors only `END_HEADERS`. Trailers require `END_STREAM`.
   `HEADERS` on an even stream id is a connection error; `PRIORITY`
   on an even idle stream is ignored. A closed stream id stays
-  closed after its slot is dropped. An allocation failure sends
-  `GOAWAY` `INTERNAL_ERROR` and the connection stops reading. A
-  body past `max_body` is `413` and the connection stays up.
+  closed after its slot is dropped. An allocation failure while
+  copying a decoded field, building the HTTP/1.1 request image,
+  updating the dynamic table, buffering the body, copying the
+  handler response, or queueing the response sends `GOAWAY`
+  `INTERNAL_ERROR` and the connection stops reading. A body past
+  `max_body` is `413` and the connection stays up.
 - Add `priv/muro/http2/h2sem.muro`, a checked book for HTTP/2
   flow control and field semantics (RFC 9113 sections 5.2, 6.9, and
   8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
