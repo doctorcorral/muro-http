@@ -35,14 +35,20 @@ int host_h2_want_read(const HostH2 *c);
 /* 1 once the peer should see no further frames after the pending bytes. */
 int host_h2_closing(const HostH2 *c);
 
-/* Test builds fail the next n dynamic-table or request-body allocations.
-   Production objects do not define MURO_H2_TEST_HOOKS. */
+/* Test builds only. Each host_h2_test_fail_* arms a failure on the
+   nth later allocation of that kind: _dyn a dynamic-table insert
+   copy, _body the request-body buffer, _copy a decoded-field or
+   Huffman buffer, _h1 the HTTP/1.1 request image, and _resp a
+   handler response header or body copy. _resp_left is the remaining
+   count after those copies. Production objects do not define
+   MURO_H2_TEST_HOOKS. */
 #ifdef MURO_H2_TEST_HOOKS
 void host_h2_test_fail_dyn(int n);
 void host_h2_test_fail_body(int n);
 void host_h2_test_fail_copy(int n);
 void host_h2_test_fail_h1(int n);
 void host_h2_test_fail_resp(int n);
+int host_h2_test_fail_resp_left(void);
 #endif
 
 #endif

@@ -245,8 +245,23 @@ static void test_resp_header_oom(void) {
 }
 
 static void test_resp_body_oom(void) {
-  /* The handler copies headers first, then the body. */
-  feed_get_oom(host_h2_test_fail_resp, 2, "resp body oom");
+  /* The handler copies headers first, then the body. n=2 must skip
+     the header malloc and fail the body dup, which also frees the
+     copied headers. A "fail the next n" hook would stop on the
+     header malloc and leave the counter at 1. */
+  uint8_t b[256];
+  size_t len;
+  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  len = preface_settings(b, sizeof b);
+  len += put_frame(b + len, sizeof b - len, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+  host_h2_test_fail_resp(2);
+  CHECK(host_h2_input(c, b, len) < 0, "resp body oom input");
+  expect_internal(c, "resp body oom");
+  CHECK(host_h2_test_fail_resp_left() == 0, "resp body oom stopped on the header copy");
+  host_h2_test_fail_resp(0);
+  host_h2_free(c);
 }
 
 int main(void) {

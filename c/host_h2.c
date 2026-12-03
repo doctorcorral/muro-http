@@ -114,6 +114,11 @@ void host_h2_test_fail_body(int n) { h2_fail_body = n < 0 ? 0 : n; }
 void host_h2_test_fail_copy(int n) { h2_fail_copy = n < 0 ? 0 : n; }
 void host_h2_test_fail_h1(int n) { h2_fail_h1 = n < 0 ? 0 : n; }
 void host_h2_test_fail_resp(int n) { h2_fail_resp = n < 0 ? 0 : n; }
+int host_h2_test_fail_resp_left(void) { return h2_fail_resp; }
+
+/* 1 when this is the nth armed call, which must fail. Earlier calls
+   decrement the counter and succeed. */
+static int fail_nth(int *left) { return *left > 0 && --*left == 0; }
 #endif
 
 static uint8_t *dup_bytes(const uint8_t *p, size_t n) {
@@ -127,10 +132,7 @@ static uint8_t *dup_bytes(const uint8_t *p, size_t n) {
    the ring moves. Production builds are plain dup_bytes. */
 static uint8_t *dyn_dup(const uint8_t *p, size_t n) {
 #ifdef MURO_H2_TEST_HOOKS
-  if (h2_fail_dyn > 0) {
-    h2_fail_dyn--;
-    return NULL;
-  }
+  if (fail_nth(&h2_fail_dyn)) return NULL;
 #endif
   return dup_bytes(p, n);
 }
@@ -230,10 +232,7 @@ static void dyn_free(H2Dyn *d) {
 /* 0 copied, -2 the bytes could not be allocated. */
 static int copy_str(uint8_t **out, size_t *out_n, const uint8_t *p, size_t n) {
 #ifdef MURO_H2_TEST_HOOKS
-  if (h2_fail_copy > 0) {
-    h2_fail_copy--;
-    return -2;
-  }
+  if (fail_nth(&h2_fail_copy)) return -2;
 #endif
   uint8_t *d = dup_bytes(p, n);
   if (!d) return -2;
@@ -252,10 +251,7 @@ static int dec_str(const uint8_t *b, uint64_t off, uint64_t len, uint64_t huff, 
   if (!huff) return copy_str(out, out_n, len ? b + off : (const uint8_t *)"", (size_t)len);
   if (len > (H2_HDR_MAX / 2)) return -1;
 #ifdef MURO_H2_TEST_HOOKS
-  if (h2_fail_copy > 0) {
-    h2_fail_copy--;
-    return -2;
-  }
+  if (fail_nth(&h2_fail_copy)) return -2;
 #endif
   p = malloc((size_t)len * 2 + 1);
   if (!p) return -2;
@@ -823,17 +819,16 @@ static int finish_block(HostH2 *c, H2Stream *s) {
   return 0;
 }
 
-/* 0 ok, -1 a request-image error, -2 the buffer could not grow. */
+/* 0 ok, -1 the buffer could not grow (or a test hook failed this
+   call). build_h1 remaps that -1 to -2. */
 static int h1_grow(H2Stream *s, size_t *cap, const void *p, size_t k) {
 #ifdef MURO_H2_TEST_HOOKS
-  if (h2_fail_h1 > 0) {
-    h2_fail_h1--;
-    return -1;
-  }
+  if (fail_nth(&h2_fail_h1)) return -1;
 #endif
   return grow(&s->h1, &s->h1_n, cap, p, k);
 }
 
+/* 0 ok, -1 a request-image error, -2 the buffer could not grow. */
 static int build_h1(H2Stream *s) {
   const uint8_t *method = NULL, *path = NULL, *auth = NULL;
   size_t method_n = 0, path_n = 0, auth_n = 0;
@@ -991,10 +986,9 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   pull_user = resp.pull_user;
   if (rc >= 0 && resp.headers && resp.headers_len) {
 #ifdef MURO_H2_TEST_HOOKS
-    if (h2_fail_resp > 0) {
-      h2_fail_resp--;
+    if (fail_nth(&h2_fail_resp))
       extra = NULL;
-    } else
+    else
 #endif
     extra = malloc(resp.headers_len + 1);
     if (!extra) {
@@ -1008,10 +1002,9 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   }
   if (rc >= 0 && !pull && resp.body && resp.body_len) {
 #ifdef MURO_H2_TEST_HOOKS
-    if (h2_fail_resp > 0) {
-      h2_fail_resp--;
+    if (fail_nth(&h2_fail_resp))
       body = NULL;
-    } else
+    else
 #endif
     body = dup_bytes(resp.body, resp.body_len);
     body_n = resp.body_len;
@@ -1371,8 +1364,7 @@ static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
     return c->goaway ? -1 : 0;
   }
 #ifdef MURO_H2_TEST_HOOKS
-  if (h2_fail_body > 0) {
-    h2_fail_body--;
+  if (fail_nth(&h2_fail_body)) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
