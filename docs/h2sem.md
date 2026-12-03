@@ -13,7 +13,9 @@ read a socket, parse frames (`h2.muro` does, see [http2.md](http2.md)),
 or decode HPACK. Every function a host calls returns a word, a `WBool`,
 or an `unboxed` record, so the C host path allocates nothing:
 `c/test_h2sem.c` asserts `muro_http_allocs() == 0` after more than eight
-million calls. The C host does not call the book yet.
+million calls. On an ALPN `h2` connection, `c/host_h2.c` calls
+`windowUpdate`, `dataSend`, `dataRecv`, `initialUpdate`, `fieldStep`,
+`blockEnd`, `dataStep`, and `finishStream`.
 
 Records are read only through the getter functions listed below. C
 code never names a `muro__f_*` field.

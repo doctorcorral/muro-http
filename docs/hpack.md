@@ -12,10 +12,11 @@ size update rules (§4.2, §6.3), and the dynamic table accounting (§4.1,
 It does not read a socket, join `CONTINUATION` frames, or keep the
 dynamic table's strings. The host owns that storage. The book tells it
 how many octets an entry costs, whether to evict, and which ring slot
-holds an index. This is slice 2 of the HTTP/2 book: the framing and
-stream states are `h2.muro`, and the C host and ALPN `h2` wiring are
-not part of this slice. The HTTP/1.1 books and the TLS transport are
-unchanged.
+holds an index. Framing and stream states are `h2.muro`. On an ALPN
+`h2` connection, `c/host_h2.c` calls `parseField`, the static-table
+and integer helpers, and `huffOctet` / `huffEnd`, and it stores the
+dynamic-table strings for both the decoder and the encoder. The
+HTTP/1.1 books do not depend on this book.
 
 ## Status words
 

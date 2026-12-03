@@ -9,8 +9,11 @@ structural rules of each frame type, the field-block rule for
 
 The book is a set of pure functions of octets and small enums. It does
 not read a socket, keep a clock, decode HPACK, count flow-control
-windows, or number streams. The C host does not call it yet, and the
-HTTP/1.1 books and the TLS transport do not depend on it.
+windows, or number streams. `c/host_h2.c` calls `checkPreface`,
+`checkFrame`, `nextExpect`, `next`, `fault`, and `encOctet` on a TLS
+connection whose ALPN result is `h2`. HPACK is
+[hpack.md](hpack.md). Windows and header semantics are
+[h2sem.md](h2sem.md). The HTTP/1.1 books do not depend on this book.
 
 ## Preface
 
@@ -133,8 +136,11 @@ equations whose arguments and results are not raw machine words. The
 header, word, and `nextExpect` equations are skipped there (the
 generated file lists them) and are covered by the C driver.
 
-## Not here yet
+## C host
 
-HPACK, the stream and connection flow-control windows, stream
-numbering and the concurrency limit, the `SETTINGS` ack timeout,
-`GOAWAY` bookkeeping, and the C host and ALPN `h2` wiring.
+The framing book still does not decode HPACK or count windows. Those
+are the other two HTTP/2 books. `c/host_h2.c` keeps the stream table,
+the dynamic-table strings, and the bytes, and it calls the three
+books. `c/host_tls.c` offers ALPN `h2` and then `http/1.1`. A
+connection that selects `h2` is handled there. `http/1.1`, no ALPN,
+and plaintext stay on the HTTP/1.1 path. See [host.md](host.md).

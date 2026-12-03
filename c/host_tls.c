@@ -1,10 +1,11 @@
 /* OpenSSL transport for the host. One SSL_CTX per process, one SSL
    per accepted socket. Every call is non-blocking: SSL_ERROR_WANT_READ
    and SSL_ERROR_WANT_WRITE come back to the host as EAGAIN, and the
-   host waits in its own epoll, kqueue, or poll. The handshake runs
-   inside the first reads, so a client that stalls in the handshake
-   holds only its own slot and expires on the idle deadline. No
-   cryptography lives here; libssl does all of it. */
+   host waits in its own epoll, kqueue, or poll. SSL_accept finishes
+   the handshake before any application read, so ALPN is known before
+   the first HTTP byte. A client that stalls in the handshake holds
+   only its own slot and expires on the idle deadline. No cryptography
+   lives here; libssl does all of it. */
 
 #include "host_tls.h"
 
@@ -31,9 +32,11 @@ typedef struct TlsConn {
 static SSL_CTX *tls_ctx;
 static char tls_name[32];
 
-/* ALPN ids in wire form, in server preference order. Only http/1.1
-   is served. An h2 entry goes first once an HTTP/2 book exists. */
+/* ALPN ids in wire form, in server preference order. "h2" is first.
+   A client that offers only "http/1.1" stays on HTTP/1.1. A client
+   that offers no ALPN never reaches the select callback. */
 static const unsigned char alpn_server[] = {
+    2, 'h', '2',
     8, 'h', 't', 't', 'p', '/', '1', '.', '1',
 };
 
@@ -193,9 +196,35 @@ static void tls_close(void *conn) {
   free(c);
 }
 
+static int tls_handshake(void *conn) {
+  TlsConn *c = conn;
+  int rc;
+  if (!c || c->fatal) return -1;
+  if (SSL_is_init_finished(c->ssl)) return 1;
+  ERR_clear_error();
+  rc = SSL_accept(c->ssl);
+  if (rc == 1) {
+    c->read_wants_write = 0;
+    return 1;
+  }
+  (void)tls_fail(c, rc, 0);
+  if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+  return -1;
+}
+
+static int tls_alpn_h2(void *conn) {
+  const unsigned char *p = NULL;
+  unsigned int n = 0;
+  TlsConn *c = conn;
+  if (!c || !c->ssl) return 0;
+  SSL_get0_alpn_selected(c->ssl, &p, &n);
+  return n == 2 && p && p[0] == 'h' && p[1] == '2';
+}
+
 static const MuroHttpTransport tls_transport = {
     tls_open,           tls_read,           tls_write, tls_pending,
     tls_read_wants_write, tls_write_wants_read, tls_close, NULL,
+    tls_handshake,      tls_alpn_h2,
 };
 
 int muro_http_tls_attach(MuroHttpConfig *cfg) {

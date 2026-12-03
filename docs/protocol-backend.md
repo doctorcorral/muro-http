@@ -465,4 +465,6 @@ differential for the reasons given there.
 `make c-conformance` on `c/muro-hello` and `make c-conformance-book`
 on `c/muro-hello-book` each pass 71 of 71. The book target is not
 part of `c-check`.
-There is no HTTP/2 backend and no Elixir or muro-beam backend.
+This step backend is HTTP/1.1. HTTP/2 is the C host after ALPN
+`h2` (`c/host_h2.c`), not a second step image. There is no Elixir
+or muro-beam backend.

@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- Serve HTTP/2 on the C host when TLS ALPN selects `h2`.
+  `c/host_tls.c` advertises `h2` and then `http/1.1`. The handshake
+  finishes with `SSL_accept` before application data is read.
+  `http/1.1`, no ALPN, and plaintext stay on the HTTP/1.1 path.
+  `c/host_h2.c` calls the emitted `h2`, `hpack`, and `h2sem` books
+  for the preface, frame checks, stream states, HPACK (including
+  the dynamic table), flow-control windows, and RFC 9113 section 8
+  header checks. The same `MuroHttpHandler` builds the response.
+  The connection covers SETTINGS and its ack, PING and its ack,
+  WINDOW_UPDATE in both directions, HEADERS plus CONTINUATION,
+  DATA limited by the peer frame size and by both send windows,
+  RST_STREAM, GOAWAY with the last accepted stream id, and 32
+  concurrent streams. A connection error is GOAWAY and then close.
+  A stream error is RST_STREAM and the connection stays up. Plain
+  binaries still do not link OpenSSL. `make c-check` builds the
+  `-tls` servers and runs `c/test_h2_tls.py` (24 cases on each of
+  `c/muro-hello-tls` and `c/muro-hello-book-tls`).
+- Correct HTTP/2 connection accounting on the C host. A discarded
+  field block still updates the HPACK dynamic table. `CONTINUATION`
+  honors only `END_HEADERS`. Trailers require `END_STREAM`.
+  `HEADERS` on an even stream id is a connection error; `PRIORITY`
+  on an even idle stream is ignored. A closed stream id stays
+  closed after its slot is dropped. An allocation failure while
+  copying a decoded field, building the HTTP/1.1 request image,
+  updating the dynamic table, buffering the body, copying the
+  handler response, or queueing the response sends `GOAWAY`
+  `INTERNAL_ERROR` and the connection stops reading. A body past
+  `max_body` is `413` and the connection stays up.
 - Add `priv/muro/http2/h2sem.muro`, a checked book for HTTP/2
   flow control and field semantics (RFC 9113 sections 5.2, 6.9, and
   8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
@@ -57,14 +85,16 @@
   non-blocking `SSL` transport inside the existing epoll, kqueue,
   or poll loop: `--tls-cert` and `--tls-key` (or
   `MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`), TLS 1.2 minimum,
-  ALPN `http/1.1` (a client that offers ALPN protocols without
-  `http/1.1` gets `no_application_protocol`; a client with no ALPN
-  extension is served HTTP/1.1), and an exit 2 for a certificate or
+  ALPN prefers `h2` and also offers `http/1.1` (a client that offers
+  only `http/1.1`, or no ALPN extension, is served HTTP/1.1; a
+  client that offers ALPN and shares neither id gets
+  `no_application_protocol`), and an exit 2 for a certificate or
   key that does not load or match. `MuroHttpConfig.transport` is NULL on plain
   TCP, so the plain path keeps `read(2)` and `write(2)`. New targets
   `c/muro-hello-tls`, `c/muro-hello-book-tls`, `c-tls`,
-  `c-tls-check`, `c-conformance-tls`, and `c-sanitize-tls`;
-  `make c-check` and the plain binaries do not link OpenSSL.
+  `c-tls-check`, `c-conformance-tls`, and `c-sanitize-tls`.
+  Plain binaries do not link OpenSSL. `make c-check` builds the
+  `-tls` servers and does not link OpenSSL into the plain binaries.
   A TLS read can wait on a writable socket and a TLS write on a
   readable one; the host arms the matching readiness for both
   (`read_wants_write` and `write_wants_read` on the transport),

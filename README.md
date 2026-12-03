@@ -67,8 +67,10 @@ servers are documented in [docs/examples.md](docs/examples.md).
 ### HTTPS
 
 HTTPS is opt-in and uses OpenSSL (`libssl` and `libcrypto`, found
-with `pkg-config openssl`). Only the `-tls` targets link it; the
-plain binaries and `make c-check` do not need it:
+with `pkg-config openssl`, or a Homebrew `openssl@3` prefix when
+that returns nothing). Only the `-tls` targets link it. Plain
+binaries do not. `make c-check` builds the `-tls` servers so the
+HTTP/2 tests run:
 
 ```sh
 make c-tls   # c/muro-hello-tls and c/muro-hello-book-tls
@@ -81,10 +83,13 @@ curl -k https://127.0.0.1:8443/
 `--tls-cert` is a PEM certificate chain and `--tls-key` its PEM
 private key (or `MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`). A
 file that does not load, or a key that does not match, exits 2
-before listening. TLS 1.2 is the minimum. ALPN offers `http/1.1`;
-a client that offers ALPN without `http/1.1` gets
-`no_application_protocol`, and a client with no ALPN is served
-HTTP/1.1. A plain HTTP request or other junk on the TLS port fails
+before listening. TLS 1.2 is the minimum. ALPN prefers `h2` and
+also offers `http/1.1`. A connection that selects `h2` is served
+HTTP/2 by `c/host_h2.c`, which calls the emitted `h2`, `hpack`, and
+`h2sem` books. A client that offers only `http/1.1`, or no ALPN, is
+served HTTP/1.1. A client that offers ALPN and shares neither id
+gets `no_application_protocol`. A plain HTTP request or other junk
+on the TLS port fails
 the handshake and is closed. Without the TLS flags a `-tls` binary
 is plain HTTP. A plain binary given the TLS flags exits 1. The
 handshake, reads, and writes are non-blocking inside the same
@@ -145,13 +150,16 @@ run is the C host.
 ### Tests
 
 ```sh
-make c-check
+make c-check          # C drivers, and c/test_h2_tls.py (needs OpenSSL)
 make c-conformance
-make c-tls-check   # needs OpenSSL and the openssl CLI
+make c-tls-check      # needs OpenSSL and the openssl CLI
 ```
 
 `make c-check` compiles with `-Wall -Wextra -Werror -std=c11 -O2`
-and runs the C drivers. `make c-conformance` runs
+and runs the C drivers, then `c/test_h2_tls.py` on both `-tls`
+servers: HTTP/2 GET, POST, HEAD, multiplexed streams, HPACK dynamic
+table reuse, flow control, SETTINGS and PING, protocol errors, and
+ALPN fallback to HTTP/1.1. `make c-conformance` runs
 `c/test_conformance.py` against `c/muro-hello`. `make c-tls-check`
 runs `c/test_tls.py` on both `-tls` servers with a throwaway
 self-signed certificate: HTTPS and ALPN cases, then the same
@@ -251,7 +259,8 @@ and the wait. The backend contract is
 priv/muro/http/     muro books
 priv/muro/http2/    HTTP/2 books: framing and stream states, HPACK, flow control and fields
 c/muro_http.h       reusable C server API
-c/host.c, c/step.c  socket adapter and one-connection step
+c/host.c, c/step.c  socket adapter and one-connection HTTP/1.1 step
+c/host_h2.c         HTTP/2 connection engine (calls the three books)
 c/host_tls.c        optional OpenSSL transport (`-tls` builds)
 c/generated/        committed C emit
 examples/hello      c/muro-hello

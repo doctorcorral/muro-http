@@ -7,7 +7,7 @@ Makes a throwaway self-signed P-256 certificate with the openssl
 CLI, then checks on the wire: startup refusals for a bad certificate
 or key, GET and POST (Content-Length, chunked, and bodies past the
 16384-byte streaming threshold), keep-alive reuse and pipelining,
-ALPN http/1.1 (Python, openssl s_client, curl), TLS 1.2 as the floor,
+ALPN (Python, openssl s_client, curl), TLS 1.2 as the floor,
 rejection of plain HTTP and junk on the TLS port, a stalled handshake
 that does not hold up other connections, close_notify on close,
 workers, and drain. Then it runs c/test_conformance.py over HTTPS,
@@ -328,7 +328,7 @@ def run_wire(tls_bin, cert, key):
 
         check("https-close-sends-close-notify", close_notify)
 
-        def alpn(offer, want):
+        def alpn_h1(offer, want):
             s = tls_conn(port, client_ctx(alpn=offer))
             got = s.selected_alpn_protocol()
             if got != want:
@@ -337,22 +337,17 @@ def run_wire(tls_bin, cert, key):
             expect(s, 200, b"hello\n")
             s.close()
 
-        check("alpn-http/1.1", lambda: alpn(("http/1.1",), "http/1.1"))
-        check("alpn-h2-then-http/1.1-picks-http/1.1", lambda: alpn(("h2", "http/1.1"), "http/1.1"))
-        check("alpn-none-still-http/1.1", lambda: alpn(None, None))
-
-        def alpn_h2_only():
-            try:
-                s = tls_conn(port, client_ctx(alpn=("h2",)))
-            except ssl.SSLError as e:
-                if "NO_APPLICATION_PROTOCOL" not in str(e).upper():
-                    raise Fail(str(e))
-                return
-            proto = s.selected_alpn_protocol()
+        def alpn_h2(offer):
+            s = tls_conn(port, client_ctx(alpn=offer))
+            got = s.selected_alpn_protocol()
             s.close()
-            raise Fail("handshake ok, alpn %r" % proto)
+            if got != "h2":
+                raise Fail("alpn %r" % got)
 
-        check("alpn-h2-only-no_application_protocol", alpn_h2_only)
+        check("alpn-http/1.1", lambda: alpn_h1(("http/1.1",), "http/1.1"))
+        check("alpn-h2-preferred", lambda: alpn_h2(("h2", "http/1.1")))
+        check("alpn-none-still-http/1.1", lambda: alpn_h1(None, None))
+        check("alpn-h2-only", lambda: alpn_h2(("h2",)))
 
         def sc_alpn():
             rc, out = s_client(port, "-alpn", "http/1.1")
@@ -373,15 +368,22 @@ def run_wire(tls_bin, cert, key):
         check("tls1.1-refused", lambda: sc_version("-tls1_1", False))
 
         if shutil.which("curl"):
-            def curl(args):
+            def curl(args, want):
                 p = subprocess.run(["curl", "-sk", "-w", "\n%{http_version} %{http_code}"] + args +
                                    ["https://%s:%d/" % (HOST, port)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-                if p.stdout != b"hello\n\n1.1 200":
+                if p.stdout != want:
                     raise Fail("%r %r" % (p.stdout, p.stderr))
 
-            check("curl-http1.1", lambda: curl(["--http1.1"]))
-            check("curl-default-alpn-falls-to-1.1", lambda: curl([]))
+            def curl_default():
+                ver = subprocess.run(["curl", "-V"], stdout=subprocess.PIPE, timeout=10).stdout
+                if b"HTTP2" in ver:
+                    curl([], b"hello\n\n2 200")
+                else:
+                    curl([], b"hello\n\n1.1 200")
+
+            check("curl-http1.1", lambda: curl(["--http1.1"], b"hello\n\n1.1 200"))
+            check("curl-default-alpn", curl_default)
 
         def plain_http():
             closed_without_http(port, get())

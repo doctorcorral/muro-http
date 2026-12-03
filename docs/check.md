@@ -55,8 +55,12 @@ and `make c-sanitize`. See [h2sem.md](h2sem.md).
 ## C driver
 
 `make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,
-and `c/muro-stream` with `-Wall -Wextra -Werror -std=c11 -O2` and
-runs them. It also runs `sh c/check_step_pure.sh` and `c/test_step`.
+`c/muro-hello-book`, `c/muro-stream`, and the two `-tls` hello
+servers with `-Wall -Wextra -Werror -std=c11 -O2` and runs them.
+The `-tls` link needs OpenSSL. Plain binaries do not link it. The
+target also runs `c/test_h2_tls.py` against both TLS servers (and
+the matching plain server for a cleartext preface). It also runs
+`sh c/check_step_pure.sh` and `c/test_step`.
 The script rejects an OS call or an OS header in `c/step.c` and
 `c/step.h`. `c/test_step` drives `examples/adapter/mem.c`: two
 keep-alive responses whose bytes point into the caller-owned send
@@ -78,8 +82,8 @@ a plain binary given the TLS flags), HTTPS GET, POST with
 Content-Length and chunked bodies (including streamed bodies past
 16384 bytes), keep-alive reuse, pipelining, decrypted bytes left in
 the transport under `MURO_TEST_IN_CAP=256`, ALPN `http/1.1` from
-Python, `openssl s_client`, and `curl`, `no_application_protocol`
-for an h2-only offer, TLS 1.2 and 1.3 accepted and 1.1 refused,
+Python, `openssl s_client`, and `curl --http1.1`, an `h2` selection
+when the client offers `h2`, TLS 1.2 and 1.3 accepted and 1.1 refused,
 plain HTTP and junk on the TLS port closed, a stalled handshake that
 neither blocks other connections nor outlives the idle deadline,
 `close_notify`, two workers, and drain. Then it runs

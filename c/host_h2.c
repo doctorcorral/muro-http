@@ -1,0 +1,1857 @@
+/* HTTP/2 on one connection. h2.muro checks the preface and each frame
+   and steps the stream state. hpack.muro decodes and encodes header
+   blocks. h2sem.muro checks windows and RFC 9113 section 8 fields.
+   Bytes, the stream table, and the handler call stay here. */
+
+#include "shim.h"
+#include "h2.h"
+#include "hpack.h"
+#include "h2sem.h"
+#include "host_h2.h"
+#include "host_date.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  H2_STREAMS = 64,
+  H2_MAX_CONCURRENT = 32,
+  H2_FIELDS = 128,
+  H2_HDR_MAX = 65536,
+  H2_OUT_PAUSE = 1 << 20,
+  H2_TABLE = 4096,
+  H2_CONN_WU = 1048576,
+  H2_IN_MAX = 256 * 1024
+};
+
+typedef struct H2Ent {
+  uint8_t *name;
+  uint8_t *value;
+  size_t nl, vl;
+  uint64_t size;
+} H2Ent;
+
+typedef struct H2Dyn {
+  H2Ent ent[128];
+  uint64_t slots, top, count, used, cap, limit;
+} H2Dyn;
+
+typedef struct H2Field {
+  uint8_t *name;
+  uint8_t *value;
+  size_t nl, vl;
+} H2Field;
+
+typedef struct H2Stream {
+  uint64_t id;
+  h2_StreamState st;
+  int64_t send_win, recv_win;
+  int used;
+  int headers_done;
+  int hdr_es;
+  int end_recv;
+  int responded;
+  int discard;
+  int rst_sent;
+  int block_drop;
+  int len_fault;
+  uint64_t has_len, length, got;
+  uint8_t *hdr;
+  size_t hdr_len, hdr_cap;
+  H2Field fields[H2_FIELDS];
+  int nfields;
+  uint8_t *req_body;
+  size_t req_len, req_cap;
+  uint8_t *h1;
+  size_t h1_n;
+  size_t method_off, method_n, target_off, target_n;
+  size_t path_off, path_n, query_off, query_n, ver_off, ver_n;
+  int resp_ready, resp_hdr_sent, resp_no_body;
+  uint8_t *resp_block;
+  size_t resp_block_len, resp_block_off;
+  uint8_t *resp_body;
+  size_t resp_body_len, resp_body_off;
+} H2Stream;
+
+struct HostH2 {
+  MuroHttpHandler handler;
+  void *user;
+  uint64_t max_body;
+  int preface_ok;
+  int saw_settings;
+  int goaway;
+  int peer_goaway;
+  int conn_wu_sent;
+  uint64_t expect;
+  uint64_t last_sid;
+  uint64_t peer_max_frame;
+  uint64_t our_max_frame;
+  uint64_t peer_init_window;
+  int64_t send_conn, recv_conn;
+  H2Dyn dec, enc;
+  H2Stream streams[H2_STREAMS];
+  uint8_t *inb;
+  size_t in_len, in_cap;
+  uint8_t *outb;
+  size_t out_len, out_cap;
+  size_t skip;
+};
+
+static muro__slice S(const uint8_t *p, size_t n) {
+  return muro__slice_of(p, n);
+}
+
+#ifdef MURO_H2_TEST_HOOKS
+static int h2_fail_dyn;
+static int h2_fail_body;
+static int h2_fail_copy;
+static int h2_fail_h1;
+static int h2_fail_resp;
+
+void host_h2_test_fail_dyn(int n) { h2_fail_dyn = n < 0 ? 0 : n; }
+void host_h2_test_fail_body(int n) { h2_fail_body = n < 0 ? 0 : n; }
+void host_h2_test_fail_copy(int n) { h2_fail_copy = n < 0 ? 0 : n; }
+void host_h2_test_fail_h1(int n) { h2_fail_h1 = n < 0 ? 0 : n; }
+void host_h2_test_fail_resp(int n) { h2_fail_resp = n < 0 ? 0 : n; }
+int host_h2_test_fail_resp_left(void) { return h2_fail_resp; }
+
+/* 1 when this is the nth armed call, which must fail. Earlier calls
+   decrement the counter and succeed. */
+static int fail_nth(int *left) { return *left > 0 && --*left == 0; }
+#endif
+
+static uint8_t *dup_bytes(const uint8_t *p, size_t n) {
+  uint8_t *d = malloc(n ? n : 1);
+  if (!d) return NULL;
+  if (n && p) memcpy(d, p, n);
+  return d;
+}
+
+/* Copies for a dynamic-table insert. A test build can fail this before
+   the ring moves. Production builds are plain dup_bytes. */
+static uint8_t *dyn_dup(const uint8_t *p, size_t n) {
+#ifdef MURO_H2_TEST_HOOKS
+  if (fail_nth(&h2_fail_dyn)) return NULL;
+#endif
+  return dup_bytes(p, n);
+}
+
+static int grow(uint8_t **b, size_t *n, size_t *cap, const void *p, size_t k) {
+  if (k > (size_t)-1 - *n) return -1;
+  if (*n + k > *cap) {
+    size_t nc = *cap ? *cap : 256;
+    while (nc < *n + k) {
+      if (nc > ((size_t)-1) / 2) return -1;
+      nc *= 2;
+    }
+    uint8_t *np = realloc(*b, nc);
+    if (!np) return -1;
+    *b = np;
+    *cap = nc;
+  }
+  if (k && p) memcpy(*b + *n, p, k);
+  *n += k;
+  return 0;
+}
+
+static void dyn_init(H2Dyn *d, uint64_t limit) {
+  memset(d, 0, sizeof *d);
+  d->limit = limit;
+  d->cap = limit;
+  d->slots = hpack_ringSlots(limit);
+  if (d->slots > 128) d->slots = 128;
+  d->top = d->slots ? d->slots - 1 : 0;
+}
+
+static void dyn_evict(H2Dyn *d) {
+  uint64_t o;
+  if (!d->count || !d->slots) return;
+  o = hpack_ringOldest(d->top, d->count, d->slots);
+  d->used = hpack_evictOne(d->used, d->ent[o].size);
+  free(d->ent[o].name);
+  free(d->ent[o].value);
+  memset(&d->ent[o], 0, sizeof d->ent[o]);
+  d->count--;
+}
+
+/* 0: inserted, or the entry does not fit and the table was only evicted.
+   -1: the copies could not be allocated. The ring, top, and count are
+   unchanged on -1, so the decoder does not skip a slot. */
+static int dyn_add(H2Dyn *d, const uint8_t *n, size_t nl, const uint8_t *v, size_t vl) {
+  uint64_t e = hpack_entryOctets((uint64_t)nl, (uint64_t)vl);
+  uint8_t *nn, *vv;
+  H2Ent *x;
+  if (!d->slots || !hpack_entryFits(e, d->cap)) {
+    while (d->count > 0 && (hpack_mustEvict(d->used, e, d->cap) || !d->slots || d->count >= d->slots))
+      dyn_evict(d);
+    return 0;
+  }
+  nn = dyn_dup(n, nl);
+  if (!nn) return -1;
+  vv = dyn_dup(v, vl);
+  if (!vv) {
+    free(nn);
+    return -1;
+  }
+  while (d->count > 0 && hpack_mustEvict(d->used, e, d->cap)) dyn_evict(d);
+  while (d->count >= d->slots && d->count > 0) dyn_evict(d);
+  if (!d->slots || d->count >= d->slots || !hpack_entryFits(e, d->cap)) {
+    free(nn);
+    free(vv);
+    return 0;
+  }
+  d->top = hpack_ringNext(d->top, d->slots);
+  x = &d->ent[d->top];
+  free(x->name);
+  free(x->value);
+  x->name = nn;
+  x->value = vv;
+  x->nl = nl;
+  x->vl = vl;
+  x->size = e;
+  d->count++;
+  d->used += e;
+  return 0;
+}
+
+static void dyn_set_cap(H2Dyn *d, uint64_t cap) {
+  d->cap = cap;
+  while (d->count > 0 && hpack_overCap(d->used, d->cap)) dyn_evict(d);
+}
+
+static void dyn_free(H2Dyn *d) {
+  uint64_t i;
+  for (i = 0; i < 128; i++) {
+    free(d->ent[i].name);
+    free(d->ent[i].value);
+  }
+  memset(d, 0, sizeof *d);
+}
+
+/* 0 copied, -2 the bytes could not be allocated. */
+static int copy_str(uint8_t **out, size_t *out_n, const uint8_t *p, size_t n) {
+#ifdef MURO_H2_TEST_HOOKS
+  if (fail_nth(&h2_fail_copy)) return -2;
+#endif
+  uint8_t *d = dup_bytes(p, n);
+  if (!d) return -2;
+  *out = d;
+  *out_n = n;
+  return 0;
+}
+
+/* Huffman octets are already accepted by parseField. huffOctet yields
+   the symbols; huffEnd is the padding check. 0 decoded, -1 a Huffman
+   or length error, -2 allocation failure. */
+static int dec_str(const uint8_t *b, uint64_t off, uint64_t len, uint64_t huff, uint8_t **out,
+                   size_t *out_n) {
+  uint8_t *p;
+  size_t t = 0;
+  if (!huff) return copy_str(out, out_n, len ? b + off : (const uint8_t *)"", (size_t)len);
+  if (len > (H2_HDR_MAX / 2)) return -1;
+#ifdef MURO_H2_TEST_HOOKS
+  if (fail_nth(&h2_fail_copy)) return -2;
+#endif
+  p = malloc((size_t)len * 2 + 1);
+  if (!p) return -2;
+  {
+    hpack_Hd st = hpack_hdStart();
+    uint64_t i;
+    for (i = 0; i < len; i++) {
+      uint64_t c;
+      st = hpack_huffOctet(st, b[off + i]);
+      c = hpack_hdCount(st);
+      if (c >= 1) p[t++] = (uint8_t)hpack_hdSym1(st);
+      if (c >= 2) p[t++] = (uint8_t)hpack_hdSym2(st);
+    }
+    if (hpack_huffEnd(st) != 0) {
+      free(p);
+      return -1;
+    }
+  }
+  *out = p;
+  *out_n = t;
+  return 0;
+}
+
+/* 0 filled, -1 a bad index, -2 a copy could not be allocated. */
+static int take_index(H2Dyn *d, uint64_t idx, uint8_t **n, size_t *nl, uint8_t **v, size_t *vl) {
+  int rc;
+  if (hpack_staticValid(idx)) {
+    muro__slice sn = hpack_staticName(idx);
+    muro__slice sv = hpack_staticValue(idx);
+    rc = copy_str(n, nl, sn.p, sn.n);
+    if (rc < 0) return rc;
+    rc = copy_str(v, vl, sv.p, sv.n);
+    if (rc < 0) {
+      free(*n);
+      *n = NULL;
+      return rc;
+    }
+    return 0;
+  }
+  if (idx < 62 || !d->slots) return -1;
+  {
+    uint64_t pos = hpack_dynPos(idx);
+    uint64_t slot;
+    if (pos >= d->count) return -1;
+    slot = hpack_ringSlot(d->top, pos, d->slots);
+    rc = copy_str(n, nl, d->ent[slot].name, d->ent[slot].nl);
+    if (rc < 0) return rc;
+    rc = copy_str(v, vl, d->ent[slot].value, d->ent[slot].vl);
+    if (rc < 0) {
+      free(*n);
+      *n = NULL;
+      return rc;
+    }
+  }
+  return 0;
+}
+
+static void fields_free(H2Field *f, int n) {
+  int i;
+  for (i = 0; i < n; i++) {
+    free(f[i].name);
+    free(f[i].value);
+  }
+}
+
+static void stream_release(H2Stream *s) {
+  int i;
+  free(s->hdr);
+  free(s->req_body);
+  free(s->h1);
+  free(s->resp_block);
+  free(s->resp_body);
+  for (i = 0; i < s->nfields; i++) {
+    free(s->fields[i].name);
+    free(s->fields[i].value);
+  }
+  memset(s, 0, sizeof *s);
+}
+
+static int out_add(HostH2 *c, const void *p, size_t n) {
+  return grow(&c->outb, &c->out_len, &c->out_cap, p, n);
+}
+
+static int put_frame(HostH2 *c, uint64_t len, uint64_t ty, uint64_t flags, uint64_t sid,
+                     const uint8_t *payload) {
+  uint8_t hdr[9];
+  uint64_t i;
+  for (i = 0; i < 9; i++) hdr[i] = h2_encOctet(len, ty, flags, sid, i);
+  if (out_add(c, hdr, 9) < 0) return -1;
+  if (len && out_add(c, payload, (size_t)len) < 0) return -1;
+  return 0;
+}
+
+static void put_u32(uint8_t p[4], uint64_t v) {
+  p[0] = (uint8_t)(v >> 24);
+  p[1] = (uint8_t)(v >> 16);
+  p[2] = (uint8_t)(v >> 8);
+  p[3] = (uint8_t)v;
+}
+
+static void put_u31(uint8_t p[4], uint64_t v) {
+  put_u32(p, v & 0x7fffffffu);
+}
+
+static void goaway(HostH2 *c, uint64_t code) {
+  uint8_t p[8];
+  if (c->goaway) return;
+  c->goaway = 1;
+  put_u31(p, c->last_sid);
+  put_u32(p + 4, code);
+  (void)put_frame(c, 8, (uint64_t)h2_muro__tag_FrameType_ftGoaway, 0, 0, p);
+}
+
+static void emit_rst(HostH2 *c, uint64_t sid, uint64_t code) {
+  uint8_t p[4];
+  put_u32(p, code);
+  (void)put_frame(c, 4, (uint64_t)h2_muro__tag_FrameType_ftRstStream, 0, sid, p);
+}
+
+/* fSend from idle or closed means the book will not take evSendRst.
+   A stream error on a closed stream still needs RST_STREAM on the
+   wire (RFC 9113 5.4.2), and the state stays where fault left it. */
+static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
+  h2_Fault f;
+  if (!s || s->rst_sent || c->goaway) return;
+  f = h2_fault(s->st, h2_muro__tag_Event_evSendRst);
+  if (f == h2_muro__tag_Fault_fNone)
+    s->st = h2_next(s->st, h2_muro__tag_Event_evSendRst);
+  else if (f == h2_muro__tag_Fault_fSend && s->st == h2_muro__tag_StreamState_ssIdle)
+    s->st = h2_muro__tag_StreamState_ssClosed;
+  s->rst_sent = 1;
+  s->resp_ready = 0;
+  emit_rst(c, s->id, code);
+}
+
+static int apply_event(H2Stream *s, h2_Event ev) {
+  h2_Fault f = h2_fault(s->st, ev);
+  h2_Class cls;
+  if (f == h2_muro__tag_Fault_fNone) {
+    s->st = h2_next(s->st, ev);
+    return 0;
+  }
+  cls = h2_faultClass(f);
+  if (cls == h2_muro__tag_Class_clsConn) return -1;
+  if (cls == h2_muro__tag_Class_clsStream) return 1;
+  return 2;
+}
+
+static H2Stream *find_stream(HostH2 *c, uint64_t id) {
+  int i;
+  for (i = 0; i < H2_STREAMS; i++) {
+    if (c->streams[i].used && c->streams[i].id == id) return &c->streams[i];
+  }
+  return NULL;
+}
+
+static int count_active(const HostH2 *c) {
+  int i, n = 0;
+  for (i = 0; i < H2_STREAMS; i++) {
+    const H2Stream *s = &c->streams[i];
+    if (!s->used) continue;
+    if (s->st == h2_muro__tag_StreamState_ssOpen ||
+        s->st == h2_muro__tag_StreamState_ssHalfClosedLocal ||
+        s->st == h2_muro__tag_StreamState_ssHalfClosedRemote ||
+        s->st == h2_muro__tag_StreamState_ssReservedLocal ||
+        s->st == h2_muro__tag_StreamState_ssReservedRemote)
+      n++;
+  }
+  return n;
+}
+
+static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
+  int i;
+  H2Stream *s = NULL;
+  for (i = 0; i < H2_STREAMS; i++) {
+    if (!c->streams[i].used) {
+      s = &c->streams[i];
+      break;
+    }
+  }
+  if (!s) {
+    for (i = 0; i < H2_STREAMS; i++) {
+      if (c->streams[i].used && c->streams[i].st == h2_muro__tag_StreamState_ssClosed &&
+          !c->streams[i].resp_ready) {
+        stream_release(&c->streams[i]);
+        s = &c->streams[i];
+        break;
+      }
+    }
+  }
+  if (!s) return NULL;
+  memset(s, 0, sizeof *s);
+  s->used = 1;
+  s->id = id;
+  s->st = h2_muro__tag_StreamState_ssIdle;
+  s->send_win = (int64_t)c->peer_init_window;
+  s->recv_win = h2sem_defaultWindow();
+  return s;
+}
+
+static int recv_event(uint64_t ty, uint64_t flags, uint64_t sid, h2_Event *ev) {
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftData) {
+    *ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvDataEnd
+                                       : h2_muro__tag_Event_evRecvData;
+    return 1;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders) {
+    *ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvHeadersEnd
+                                       : h2_muro__tag_Event_evRecvHeaders;
+    return 1;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftPriority) {
+    *ev = h2_muro__tag_Event_evRecvPriority;
+    return 1;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftRstStream) {
+    *ev = h2_muro__tag_Event_evRecvRst;
+    return 1;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate && sid != 0) {
+    *ev = h2_muro__tag_Event_evRecvWindow;
+    return 1;
+  }
+  return 0;
+}
+
+static h2_StreamState implied_state(HostH2 *c, uint64_t sid, H2Stream **out) {
+  H2Stream *s = find_stream(c, sid);
+  if (out) *out = s;
+  if (s) return s->st;
+  if (sid > c->last_sid) return h2_muro__tag_StreamState_ssIdle;
+  return h2_muro__tag_StreamState_ssClosed;
+}
+
+/* 0 ok, 1 stream error, -1 connection error. */
+static int state_recv(HostH2 *c, uint64_t ty, uint64_t flags, uint64_t sid, H2Stream **out,
+                      uint64_t *code) {
+  h2_Event ev;
+  h2_StreamState st;
+  h2_Fault f;
+  H2Stream *s = NULL;
+  if (!recv_event(ty, flags, sid, &ev)) {
+    if (out) *out = find_stream(c, sid);
+    return 0;
+  }
+  st = implied_state(c, sid, &s);
+  if (out) *out = s;
+  f = h2_fault(st, ev);
+  if (f == h2_muro__tag_Fault_fNone) {
+    if (s) s->st = h2_next(s->st, ev);
+    return 0;
+  }
+  if (code) *code = (uint64_t)h2_faultCode(f);
+  if (h2_faultClass(f) == h2_muro__tag_Class_clsConn) return -1;
+  return 1;
+}
+
+static int wu_apply(uint64_t sid, int64_t *w, uint64_t incr, uint64_t *code) {
+  h2sem_Win r = h2sem_windowUpdate(sid, *w, incr);
+  uint64_t cls = h2sem_winClass(r);
+  if (cls == h2sem_clsOkW()) {
+    *w = h2sem_winValue(r);
+    return 0;
+  }
+  if (code) *code = h2sem_winCode(r);
+  return cls == h2sem_clsConnW() ? -1 : 1;
+}
+
+static int send_wu(HostH2 *c, uint64_t sid, int64_t *w, uint64_t incr) {
+  uint64_t code = 0;
+  int rc;
+  uint8_t p[4];
+  if (!incr) return 0;
+  rc = wu_apply(sid, w, incr, &code);
+  if (rc != 0) {
+    if (rc < 0) goaway(c, code);
+    return rc;
+  }
+  put_u31(p, incr);
+  if (put_frame(c, 4, (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate, 0, sid, p) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  return 0;
+}
+
+static int enc_int(uint8_t *dst, size_t cap, size_t *u, uint64_t v, uint64_t nbits, uint64_t tag) {
+  uint64_t len = hpack_intLen(v, nbits);
+  uint64_t i;
+  if (!len || len > 8 || *u + (size_t)len > cap) return -1;
+  for (i = 0; i < len; i++) dst[*u + (size_t)i] = (uint8_t)hpack_intOctet(v, nbits, tag, i);
+  *u += (size_t)len;
+  return 0;
+}
+
+static int enc_raw(uint8_t *dst, size_t cap, size_t *u, const uint8_t *s, size_t n) {
+  if (enc_int(dst, cap, u, (uint64_t)n, 7, 0) < 0) return -1;
+  if (*u + n > cap) return -1;
+  if (n) memcpy(dst + *u, s, n);
+  *u += n;
+  return 0;
+}
+
+static int enc_rep(uint8_t *dst, size_t cap, size_t *u, uint64_t rep, uint64_t idx) {
+  hpack_Rep r = hpack_repOfCode(rep);
+  return enc_int(dst, cap, u, idx, hpack_repPrefix(r), hpack_repTag(r));
+}
+
+static uint64_t enc_find(const H2Dyn *d, const uint8_t *n, size_t nl, const uint8_t *v, size_t vl) {
+  uint64_t k;
+  for (k = 0; k < d->count; k++) {
+    uint64_t slot = hpack_ringSlot(d->top, k, d->slots);
+    const H2Ent *e = &d->ent[slot];
+    if (e->nl == nl && e->vl == vl && e->name && e->value &&
+        memcmp(e->name, n, nl) == 0 && memcmp(e->value, v, vl) == 0)
+      return 62 + k;
+  }
+  return 0;
+}
+
+/* 0 encoded, 1 encoded and the caller inserts (n, v) after the whole
+   block is accepted, -1 if the buffer cannot hold the field. A
+   dynamic-table insert waits until h2sem_blockEnd accepts the block,
+   so a rejected block does not move the encoder table. */
+static int enc_field(HostH2 *c, uint8_t *dst, size_t cap, size_t *u, const uint8_t *n, size_t nl,
+                     const uint8_t *v, size_t vl, int add) {
+  muro__slice ns = S(n, nl);
+  muro__slice vs = S(v, vl);
+  uint64_t full = hpack_staticFull(ns, vs);
+  uint64_t dyn, name_ix;
+  if (full) return enc_rep(dst, cap, u, 0, full);
+  dyn = enc_find(&c->enc, n, nl, v, vl);
+  if (dyn) return enc_rep(dst, cap, u, 0, dyn);
+  name_ix = hpack_staticNameIx(ns);
+  if (add) {
+    if (enc_rep(dst, cap, u, 1, name_ix) < 0) return -1;
+    if (!name_ix && enc_raw(dst, cap, u, n, nl) < 0) return -1;
+    if (enc_raw(dst, cap, u, v, vl) < 0) return -1;
+    return 1;
+  }
+  if (enc_rep(dst, cap, u, 4, name_ix) < 0) return -1;
+  if (!name_ix && enc_raw(dst, cap, u, n, nl) < 0) return -1;
+  return enc_raw(dst, cap, u, v, vl);
+}
+
+static int name_is(const uint8_t *n, size_t nl, const char *s) {
+  size_t i;
+  size_t m = strlen(s);
+  if (nl != m) return 0;
+  for (i = 0; i < nl; i++) {
+    uint8_t c = n[i];
+    if (c >= 'A' && c <= 'Z') c = (uint8_t)(c - 'A' + 'a');
+    if (c != (uint8_t)s[i]) return 0;
+  }
+  return 1;
+}
+
+static int skip_extra(const uint8_t *n, size_t nl) {
+  return name_is(n, nl, "connection") || name_is(n, nl, "content-length") ||
+         name_is(n, nl, "transfer-encoding") || name_is(n, nl, "date") ||
+         name_is(n, nl, "keep-alive") || name_is(n, nl, "proxy-connection") ||
+         name_is(n, nl, "upgrade");
+}
+
+static int has_crlf(const uint8_t *p, size_t n) {
+  size_t i;
+  if (!p) return 0;
+  for (i = 0; i < n; i++)
+    if (p[i] == '\r' || p[i] == '\n' || p[i] == 0) return 1;
+  return 0;
+}
+
+static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len,
+                          size_t clen, const uint8_t *body, size_t body_len, const char *extra,
+                          size_t extra_len);
+
+static void maybe_respond(HostH2 *c, H2Stream *s);
+
+/* -1 over the block cap, -2 the buffer could not grow. */
+static int append_hdr(H2Stream *s, const uint8_t *p, size_t n) {
+  if (n > H2_HDR_MAX || s->hdr_len > H2_HDR_MAX - n) return -1;
+  if (grow(&s->hdr, &s->hdr_len, &s->hdr_cap, p, n) < 0) return -2;
+  return 0;
+}
+
+static void clear_hdr(H2Stream *s) {
+  free(s->hdr);
+  s->hdr = NULL;
+  s->hdr_len = s->hdr_cap = 0;
+}
+
+static int frag_range(uint64_t flags, const uint8_t *p, uint64_t len, size_t *off, size_t *n) {
+  size_t o = 0;
+  size_t pad = 0;
+  if (flags & h2_flagPadded()) {
+    if (len < 1) return -1;
+    pad = p[0];
+    o = 1;
+  }
+  if (flags & h2_flagPriority()) o += (size_t)h2_prioNeed(h2_flagPriority());
+  if (o + pad > (size_t)len) return -1;
+  *off = o;
+  *n = (size_t)len - o - pad;
+  return 0;
+}
+
+/* keep is 0 when the block is discarded (reset, refused, or a stream
+   error). The dynamic table still moves. A decode failure is a
+   connection error. Semantic checks run only when keep is 1. */
+static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, int trailer, int keep) {
+  H2Field tmp[H2_FIELDS];
+  int nt = 0;
+  uint64_t off = 0;
+  uint8_t seen = 0;
+  h2sem_Hs hs = h2sem_hsInit();
+  h2sem_Mode mode =
+      trailer ? h2sem_muro__tag_Mode_mTrailer : h2sem_muro__tag_Mode_mRequest;
+  muro__slice sl = S(blk, n);
+  memset(tmp, 0, sizeof tmp);
+  while (off < n) {
+    hpack_Fld f = hpack_parseField(sl, off, c->dec.count, c->dec.limit, seen);
+    uint64_t st = hpack_fldSt(f);
+    uint64_t rep, idx, next;
+    uint8_t *nm = NULL, *vl = NULL;
+    size_t nl = 0, vl_n = 0;
+    if (st) {
+      fields_free(tmp, nt);
+      goaway(c, hpack_h2Code(st));
+      return -1;
+    }
+    rep = hpack_fldRep(f);
+    idx = hpack_fldIdx(f);
+    if (rep == 2) {
+      dyn_set_cap(&c->dec, idx);
+    } else {
+      if (keep && nt >= H2_FIELDS) {
+        fields_free(tmp, nt);
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+        return -1;
+      }
+      if (rep == 0 || idx != 0) {
+        int trc = take_index(&c->dec, idx, &nm, &nl, &vl, &vl_n);
+        if (trc < 0) {
+          fields_free(tmp, nt);
+          goaway(c, (uint64_t)(trc == -2 ? h2_muro__tag_ErrCode_internalError
+                                         : h2_muro__tag_ErrCode_compressionError));
+          return -1;
+        }
+      }
+      if (rep != 0) {
+        if (idx == 0) {
+          int nrc;
+          free(nm);
+          nm = NULL;
+          nrc = dec_str(blk, hpack_fldNameOff(f), hpack_fldNameLen(f), hpack_fldNameHuff(f), &nm,
+                        &nl);
+          if (nrc < 0) {
+            free(vl);
+            fields_free(tmp, nt);
+            goaway(c, (uint64_t)(nrc == -2 ? h2_muro__tag_ErrCode_internalError
+                                           : h2_muro__tag_ErrCode_compressionError));
+            return -1;
+          }
+        }
+        free(vl);
+        vl = NULL;
+        {
+          int vrc = dec_str(blk, hpack_fldValueOff(f), hpack_fldValueLen(f), hpack_fldValueHuff(f),
+                            &vl, &vl_n);
+          if (vrc < 0) {
+            free(nm);
+            fields_free(tmp, nt);
+            goaway(c, (uint64_t)(vrc == -2 ? h2_muro__tag_ErrCode_internalError
+                                           : h2_muro__tag_ErrCode_compressionError));
+            return -1;
+          }
+        }
+        if (rep == 1 && dyn_add(&c->dec, nm, nl, vl, vl_n) < 0) {
+          free(nm);
+          free(vl);
+          fields_free(tmp, nt);
+          goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+          return -1;
+        }
+      }
+      if (!keep) {
+        free(nm);
+        free(vl);
+      } else {
+        tmp[nt].name = nm;
+        tmp[nt].value = vl;
+        tmp[nt].nl = nl;
+        tmp[nt].vl = vl_n;
+        nt++;
+        hs = h2sem_fieldStep(mode, hs, S(nm, nl), S(vl, vl_n));
+      }
+    }
+    seen = hpack_seenAfter(seen, f);
+    next = hpack_fldNext(f);
+    if (next <= off || next > n) {
+      fields_free(tmp, nt);
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
+      return -1;
+    }
+    off = next;
+  }
+  if (!keep) {
+    fields_free(tmp, nt);
+    return 0;
+  }
+  hs = h2sem_blockEnd(mode, hs);
+  if (h2sem_hsFault(hs)) {
+    fields_free(tmp, nt);
+    stream_rst(c, s, h2sem_hsCode(hs));
+    return 0;
+  }
+  if (trailer) {
+    fields_free(tmp, nt);
+    return 0;
+  }
+  fields_free(s->fields, s->nfields);
+  memcpy(s->fields, tmp, sizeof tmp);
+  s->nfields = nt;
+  s->has_len = h2sem_hsHasLength(hs);
+  s->length = h2sem_hsLength(hs);
+  s->headers_done = 1;
+  return 0;
+}
+
+static int finish_block(HostH2 *c, H2Stream *s) {
+  int drop;
+  int trailer;
+  int rc;
+  const uint8_t *blk;
+  size_t n;
+  if (!s) return 0;
+  drop = s->block_drop || s->rst_sent;
+  /* A second block is trailers. RFC 9113 §8.1 requires END_STREAM on
+     that HEADERS frame. The flag is recorded from HEADERS only. */
+  trailer = s->headers_done && !drop;
+  blk = s->hdr ? s->hdr : (const uint8_t *)"";
+  n = s->hdr_len;
+  if (trailer && !s->hdr_es) {
+    rc = decode_block(c, s, blk, n, 1, 1);
+    clear_hdr(s);
+    if (rc < 0 || c->goaway || s->rst_sent) return rc;
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+    return 0;
+  }
+  rc = decode_block(c, s, blk, n, trailer, drop ? 0 : 1);
+  clear_hdr(s);
+  s->block_drop = 0;
+  if (rc < 0 || c->goaway || s->rst_sent || drop) return rc < 0 ? rc : 0;
+  if (s->hdr_es) {
+    uint64_t fin;
+    s->end_recv = 1;
+    fin = h2sem_finishStream(s->has_len, s->length, s->got);
+    if (h2sem_faultCode(fin)) {
+      stream_rst(c, s, h2sem_faultCode(fin));
+      return 0;
+    }
+    maybe_respond(c, s);
+    if (c->goaway) return -1;
+  }
+  return 0;
+}
+
+/* 0 ok, -1 the buffer could not grow (or a test hook failed this
+   call). build_h1 remaps that -1 to -2. */
+static int h1_grow(H2Stream *s, size_t *cap, const void *p, size_t k) {
+#ifdef MURO_H2_TEST_HOOKS
+  if (fail_nth(&h2_fail_h1)) return -1;
+#endif
+  return grow(&s->h1, &s->h1_n, cap, p, k);
+}
+
+/* 0 ok, -1 a request-image error, -2 the buffer could not grow. */
+static int build_h1(H2Stream *s) {
+  const uint8_t *method = NULL, *path = NULL, *auth = NULL;
+  size_t method_n = 0, path_n = 0, auth_n = 0;
+  int have_host = 0;
+  int i;
+  size_t cap = 0;
+  size_t q;
+  free(s->h1);
+  s->h1 = NULL;
+  s->h1_n = 0;
+  for (i = 0; i < s->nfields; i++) {
+    H2Field *f = &s->fields[i];
+    if (f->nl && f->name[0] != ':') {
+      if (name_is(f->name, f->nl, "host")) have_host = 1;
+      continue;
+    }
+    if (name_is(f->name, f->nl, ":method")) {
+      method = f->name ? f->value : NULL;
+      method_n = f->vl;
+    } else if (name_is(f->name, f->nl, ":path")) {
+      path = f->value;
+      path_n = f->vl;
+    } else if (name_is(f->name, f->nl, ":authority")) {
+      auth = f->value;
+      auth_n = f->vl;
+    }
+  }
+  if (!method || !path) return -1;
+  if (has_crlf(method, method_n) || has_crlf(path, path_n) || has_crlf(auth, auth_n)) return -1;
+  if (h1_grow(s, &cap, method, method_n) < 0) return -2;
+  s->method_off = 0;
+  s->method_n = method_n;
+  if (h1_grow(s, &cap, " ", 1) < 0) return -2;
+  s->target_off = s->h1_n;
+  if (h1_grow(s, &cap, path, path_n) < 0) return -2;
+  s->target_n = path_n;
+  q = path_n;
+  for (i = 0; i < (int)path_n; i++) {
+    if (path[i] == '?') {
+      q = (size_t)i;
+      break;
+    }
+  }
+  s->path_off = s->target_off;
+  s->path_n = q;
+  if (q < path_n) {
+    s->query_off = s->target_off + q + 1;
+    s->query_n = path_n - q - 1;
+  } else {
+    s->query_off = s->target_off + q;
+    s->query_n = 0;
+  }
+  if (h1_grow(s, &cap, " HTTP/1.1\r\n", 11) < 0) return -2;
+  s->ver_off = s->target_off + s->target_n + 1;
+  s->ver_n = 8;
+  if (!have_host && auth && auth_n) {
+    if (h1_grow(s, &cap, "Host: ", 6) < 0) return -2;
+    if (h1_grow(s, &cap, auth, auth_n) < 0) return -2;
+    if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
+  }
+  for (i = 0; i < s->nfields; i++) {
+    H2Field *f = &s->fields[i];
+    if (!f->nl || f->name[0] == ':') continue;
+    if (has_crlf(f->name, f->nl) || has_crlf(f->value, f->vl)) return -1;
+    if (h1_grow(s, &cap, f->name, f->nl) < 0) return -2;
+    if (h1_grow(s, &cap, ": ", 2) < 0) return -2;
+    if (f->vl && h1_grow(s, &cap, f->value, f->vl) < 0) return -2;
+    if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
+  }
+  if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
+  return 0;
+}
+
+static int method_is(const H2Stream *s, const char *m) {
+  size_t n = strlen(m);
+  return s->method_n == n && s->h1 && memcmp(s->h1 + s->method_off, m, n) == 0;
+}
+
+static int read_pull(MuroHttpPull pull, void *user, uint64_t max_body, uint8_t **out, size_t *out_n) {
+  uint8_t *b = NULL;
+  size_t n = 0, cap = 0;
+  uint8_t tmp[4096];
+  if (!pull) {
+    *out = NULL;
+    *out_n = 0;
+    return 0;
+  }
+  for (;;) {
+    int r = pull(tmp, sizeof tmp, user);
+    if (r < 0) {
+      free(b);
+      return -1;
+    }
+    if (r == 0) break;
+    if ((size_t)r > max_body || n > max_body - (size_t)r) {
+      free(b);
+      return -1;
+    }
+    if (grow(&b, &n, &cap, tmp, (size_t)r) < 0) {
+      free(b);
+      return -1;
+    }
+  }
+  *out = b;
+  *out_n = n;
+  return 0;
+}
+
+static void maybe_respond(HostH2 *c, H2Stream *s) {
+  MuroHttpRequest req;
+  MuroHttpResponse resp;
+  int rc;
+  int head;
+  int no_body;
+  int send_len = 1;
+  size_t clen;
+  uint8_t *body = NULL;
+  size_t body_n = 0;
+  char *extra = NULL;
+  size_t extra_n = 0;
+  int owe = 0;
+  int status;
+  MuroHttpPull pull;
+  void *pull_user;
+  if (!s || s->responded || s->rst_sent || !s->headers_done || !s->end_recv || c->goaway) return;
+  if (!c->handler) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return;
+  }
+  {
+    int brc = build_h1(s);
+    if (brc == -2) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return;
+    }
+    if (brc < 0) {
+      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+      return;
+    }
+  }
+  memset(&req, 0, sizeof req);
+  req.method = (MuroHttpSlice){s->h1 + s->method_off, s->method_n};
+  req.target = (MuroHttpSlice){s->h1 + s->target_off, s->target_n};
+  req.path = (MuroHttpSlice){s->h1 + s->path_off, s->path_n};
+  req.query = (MuroHttpSlice){s->h1 + s->query_off, s->query_n};
+  req.version = (MuroHttpSlice){s->h1 + s->ver_off, s->ver_n};
+  req.body = (MuroHttpSlice){s->req_body, s->req_len};
+  req.buf = s->h1;
+  req.buf_n = s->h1_n;
+  memset(&resp, 0, sizeof resp);
+  rc = c->handler(&req, &resp, c->user);
+  owe = resp.owe_status;
+  status = resp.status;
+  pull = resp.pull;
+  pull_user = resp.pull_user;
+  if (rc >= 0 && resp.headers && resp.headers_len) {
+#ifdef MURO_H2_TEST_HOOKS
+    if (fail_nth(&h2_fail_resp))
+      extra = NULL;
+    else
+#endif
+    extra = malloc(resp.headers_len + 1);
+    if (!extra) {
+      muro_http_reset();
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return;
+    }
+    memcpy(extra, resp.headers, resp.headers_len);
+    extra[resp.headers_len] = 0;
+    extra_n = resp.headers_len;
+  }
+  if (rc >= 0 && !pull && resp.body && resp.body_len) {
+#ifdef MURO_H2_TEST_HOOKS
+    if (fail_nth(&h2_fail_resp))
+      body = NULL;
+    else
+#endif
+    body = dup_bytes(resp.body, resp.body_len);
+    body_n = resp.body_len;
+    if (!body) {
+      free(extra);
+      muro_http_reset();
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return;
+    }
+  }
+  muro_http_reset();
+  if (rc < 0) {
+    free(extra);
+    free(body);
+    if (owe) {
+      if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    } else
+      stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return;
+  }
+  if (pull) {
+    free(body);
+    body = NULL;
+    body_n = 0;
+    if (read_pull(pull, pull_user, c->max_body, &body, &body_n) < 0) {
+      free(extra);
+      if (owe) {
+        if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+          goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      } else
+        stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return;
+    }
+  }
+  head = method_is(s, "HEAD");
+  no_body = head || status == 204 || status == 304;
+  clen = body_n;
+  if (status == 204 || status == 304) send_len = 0;
+  if (no_body) {
+    free(body);
+    body = NULL;
+    body_n = 0;
+  }
+  if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n) < 0 && !c->goaway)
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+  free(body);
+  free(extra);
+}
+
+struct H2OutField {
+  uint8_t name[64];
+  const uint8_t *np;
+  const uint8_t *vp;
+  size_t nl, vl;
+  int add;
+};
+
+static const uint8_t *out_name(const struct H2OutField *f) {
+  return f->np ? f->np : f->name;
+}
+
+static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len, size_t clen,
+                          const uint8_t *body, size_t body_len, const char *extra, size_t extra_len) {
+  struct H2OutField fs[48];
+  int nf = 0;
+  int insert[48];
+  uint8_t final[8192];
+  size_t fu = 0;
+  h2sem_Hs hs = h2sem_hsInit();
+  char status_txt[8];
+  char len_txt[32];
+  char date[30];
+  int len_n = 0;
+  size_t i = 0;
+  int failed = 0;
+  int k;
+  uint8_t *copy;
+  uint8_t *body_copy = NULL;
+  if (!s || s->responded || s->rst_sent || c->goaway) return 0;
+  if (status < 100 || status > 999) status = 500;
+  snprintf(status_txt, sizeof status_txt, "%03d", status);
+  host_date_fill(date);
+  if (send_len) {
+    len_n = snprintf(len_txt, sizeof len_txt, "%zu", clen);
+    if (len_n < 0 || (size_t)len_n >= sizeof len_txt) send_len = 0;
+  }
+  memset(fs, 0, sizeof fs);
+  fs[nf].np = (const uint8_t *)":status";
+  fs[nf].nl = 7;
+  fs[nf].vp = (const uint8_t *)status_txt;
+  fs[nf].vl = 3;
+  nf++;
+  while (extra && i < extra_len && !failed) {
+    size_t eol = i, colon = 0, ns, ne, vs, ve, nl;
+    int saw = 0;
+    while (eol + 1 < extra_len && !(extra[eol] == '\r' && extra[eol + 1] == '\n')) eol++;
+    for (colon = i; colon < eol; colon++) {
+      if (extra[colon] == ':') {
+        saw = 1;
+        break;
+      }
+    }
+    if (saw) {
+      ns = i;
+      ne = colon;
+      vs = colon + 1;
+      while (vs < eol && (extra[vs] == ' ' || extra[vs] == '\t')) vs++;
+      ve = eol;
+      nl = ne - ns;
+      if (nl > 0 && nl < sizeof fs[0].name && nf < 48) {
+        for (k = 0; k < (int)nl; k++) {
+          uint8_t ch = (uint8_t)extra[ns + (size_t)k];
+          if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch - 'A' + 'a');
+          fs[nf].name[k] = ch;
+        }
+        if (!skip_extra(fs[nf].name, nl) && !has_crlf((const uint8_t *)extra + vs, ve - vs)) {
+          fs[nf].nl = nl;
+          fs[nf].vp = (const uint8_t *)extra + vs;
+          fs[nf].vl = ve - vs;
+          fs[nf].add = name_is(fs[nf].name, nl, "content-type");
+          nf++;
+        }
+      }
+    }
+    if (eol + 1 >= extra_len) break;
+    i = eol + 2;
+  }
+  if (send_len && len_n > 0 && nf < 48) {
+    fs[nf].np = (const uint8_t *)"content-length";
+    fs[nf].nl = 14;
+    fs[nf].vp = (const uint8_t *)len_txt;
+    fs[nf].vl = (size_t)len_n;
+    nf++;
+  }
+  if (nf < 48) {
+    fs[nf].np = (const uint8_t *)"date";
+    fs[nf].nl = 4;
+    fs[nf].vp = (const uint8_t *)date;
+    fs[nf].vl = 29;
+    nf++;
+  } else {
+    failed = 1;
+  }
+  if (!failed) {
+    for (k = 0; k < nf; k++) {
+      hs = h2sem_fieldStep(h2sem_muro__tag_Mode_mResponse, hs, S(out_name(&fs[k]), fs[k].nl),
+                           S(fs[k].vp, fs[k].vl));
+    }
+    hs = h2sem_blockEnd(h2sem_muro__tag_Mode_mResponse, hs);
+    if (h2sem_hsFault(hs)) failed = 1;
+  }
+  if (!failed) {
+    for (k = 0; k < nf; k++) {
+      int er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
+                         fs[k].add);
+      if (er < 0) {
+        failed = 1;
+        break;
+      }
+      insert[k] = er == 1;
+    }
+  }
+  if (failed) {
+    fu = 0;
+    nf = 0;
+    if (enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
+                  0) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+    no_body = 1;
+    body_len = 0;
+  }
+  copy = dup_bytes(final, fu);
+  if (!copy) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (!no_body && body_len && body) {
+    body_copy = dup_bytes(body, body_len);
+    if (!body_copy) {
+      free(copy);
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+  } else {
+    no_body = 1;
+    body_len = 0;
+  }
+  if (!failed) {
+    for (k = 0; k < nf; k++) {
+      if (insert[k] && dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl) < 0) {
+        free(copy);
+        free(body_copy);
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return -1;
+      }
+    }
+  }
+  free(s->resp_block);
+  free(s->resp_body);
+  s->resp_block = copy;
+  s->resp_block_len = fu;
+  s->resp_block_off = 0;
+  s->resp_hdr_sent = 0;
+  s->resp_no_body = no_body;
+  s->resp_body = body_copy;
+  s->resp_body_len = body_copy ? body_len : 0;
+  s->resp_body_off = 0;
+  s->resp_ready = 1;
+  s->responded = 1;
+  return 0;
+}
+
+static int send_one(HostH2 *c, H2Stream *s) {
+  if (!s->used || !s->resp_ready || s->rst_sent || c->goaway) return 0;
+  if (!s->resp_hdr_sent || s->resp_block_off < s->resp_block_len) {
+    /* The whole field block goes out at once: HEADERS, then any
+       CONTINUATION frames, with no other frame between them (RFC 9113
+       4.3). END_STREAM is set on HEADERS only; CONTINUATION defines
+       END_HEADERS alone (6.10). */
+    int es = s->resp_no_body;
+    h2_Event ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
+    if (apply_event(s, ev) != 0) {
+      s->resp_ready = 0;
+      return 0;
+    }
+    do {
+      size_t n = s->resp_block_len - s->resp_block_off;
+      int first = !s->resp_hdr_sent;
+      uint64_t flags = 0;
+      uint64_t ty;
+      if (n > c->peer_max_frame) n = (size_t)c->peer_max_frame;
+      if (s->resp_block_off + n == s->resp_block_len) flags |= h2_flagEndHeaders();
+      if (first && es) flags |= h2_flagEndStream();
+      ty = first ? (uint64_t)h2_muro__tag_FrameType_ftHeaders
+                 : (uint64_t)h2_muro__tag_FrameType_ftContinuation;
+      if (put_frame(c, n, ty, flags, s->id, s->resp_block + s->resp_block_off) < 0) {
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return 0;
+      }
+      s->resp_block_off += n;
+      s->resp_hdr_sent = 1;
+    } while (s->resp_block_off < s->resp_block_len);
+    if (es) s->resp_ready = 0;
+    return 1;
+  }
+  if (s->resp_body && s->resp_body_off < s->resp_body_len) {
+    uint64_t room = h2sem_sendable(c->send_conn, s->send_win, c->peer_max_frame);
+    size_t left = s->resp_body_len - s->resp_body_off;
+    h2sem_Acct a;
+    int last;
+    h2_Event ev;
+    uint64_t flags;
+    if (room == 0 || left == 0) return 0;
+    if ((uint64_t)left < room) room = (uint64_t)left;
+    a = h2sem_dataSend(c->send_conn, s->send_win, c->peer_max_frame, room);
+    if (h2sem_acctClass(a) != h2sem_clsOkW()) return 0;
+    last = s->resp_body_off + (size_t)room == s->resp_body_len;
+    ev = last ? h2_muro__tag_Event_evSendDataEnd : h2_muro__tag_Event_evSendData;
+    if (apply_event(s, ev) != 0) return 0;
+    c->send_conn = h2sem_acctConn(a);
+    s->send_win = h2sem_acctStream(a);
+    flags = last ? h2_flagEndStream() : 0;
+    if (put_frame(c, room, (uint64_t)h2_muro__tag_FrameType_ftData, flags, s->id,
+                  s->resp_body + s->resp_body_off) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return 0;
+    }
+    s->resp_body_off += (size_t)room;
+    if (last) s->resp_ready = 0;
+    return 1;
+  }
+  s->resp_ready = 0;
+  return 0;
+}
+
+/* Drop a closed stream once its response is fully queued and no header
+   block is open. last_sid stays, so the id remains closed (RFC 9113
+   5.1.1) and a later HEADERS on it is a connection error. An open
+   CONTINUATION (expect != 0) keeps every slot: the block may still
+   arrive and must update the HPACK table. */
+static void release_done(HostH2 *c) {
+  int i;
+  if (c->expect) return;
+  for (i = 0; i < H2_STREAMS; i++) {
+    H2Stream *s = &c->streams[i];
+    if (!s->used) continue;
+    if (s->st != h2_muro__tag_StreamState_ssClosed) continue;
+    if (s->resp_ready || s->block_drop || s->hdr) continue;
+    stream_release(s);
+  }
+}
+
+static void pump(HostH2 *c) {
+  int guard = 0;
+  int progress = 1;
+  while (progress && !c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
+    int i;
+    progress = 0;
+    for (i = 0; i < H2_STREAMS; i++) {
+      if (c->out_len >= H2_OUT_PAUSE || c->goaway) break;
+      if (send_one(c, &c->streams[i])) progress = 1;
+    }
+  }
+  if (!c->goaway) release_done(c);
+}
+
+static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags) {
+  muro__slice sl = S(p, (size_t)len);
+  uint64_t err = h2_settingsCode(h2_muro__tag_Role_roleServer, sl);
+  size_t i;
+  if (err) {
+    goaway(c, err);
+    return -1;
+  }
+  if (flags & h2_flagAck()) return 0;
+  for (i = 0; i + 6 <= (size_t)len; i += 6) {
+    uint64_t id = (h2_oct(sl, i) << 8) | h2_oct(sl, i + 1);
+    uint64_t val = h2_be32(h2_oct(sl, i + 2), h2_oct(sl, i + 3), h2_oct(sl, i + 4), h2_oct(sl, i + 5));
+    if (id == 1) {
+      uint64_t cap = val > H2_TABLE ? H2_TABLE : val;
+      dyn_set_cap(&c->enc, cap);
+    } else if (id == h2_setInitialWindow()) {
+      int si;
+      for (si = 0; si < H2_STREAMS; si++) {
+        H2Stream *s = &c->streams[si];
+        h2sem_Win w;
+        if (!s->used) continue;
+        w = h2sem_initialUpdate(c->peer_init_window, val, s->send_win);
+        if (h2sem_winClass(w) == h2sem_clsConnW()) {
+          goaway(c, h2sem_winCode(w));
+          return -1;
+        }
+        if (h2sem_winClass(w) == h2sem_clsOkW()) s->send_win = h2sem_winValue(w);
+      }
+      c->peer_init_window = val;
+    } else if (id == h2_setMaxFrame()) {
+      if (h2_maxFrameOk(val)) c->peer_max_frame = val;
+    }
+  }
+  c->saw_settings = 1;
+  if (put_frame(c, 0, (uint64_t)h2_muro__tag_FrameType_ftSettings, h2_flagAck(), 0, NULL) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  return 0;
+}
+
+static int append_body(HostH2 *c, H2Stream *s, const uint8_t *p, size_t n) {
+  if (!n || s->discard || s->rst_sent || s->responded) return 0;
+  if (n > c->max_body || s->req_len > c->max_body - n) {
+    s->discard = 1;
+    if (queue_response(c, s, 413, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return c->goaway ? -1 : 0;
+  }
+#ifdef MURO_H2_TEST_HOOKS
+  if (fail_nth(&h2_fail_body)) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+#endif
+  if (grow(&s->req_body, &s->req_len, &s->req_cap, p, n) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  return 0;
+}
+
+static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const uint8_t *p,
+                   uint64_t flen) {
+  size_t pad = 0, skip = 0, data_n;
+  const uint8_t *data;
+  int64_t sw;
+  h2sem_Acct a;
+  uint64_t cls;
+  if (flags & h2_flagPadded()) {
+    pad = p[0];
+    skip = 1;
+  }
+  if (skip + pad > (size_t)flen) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+    return -1;
+  }
+  data = p + skip;
+  data_n = (size_t)flen - skip - pad;
+  sw = s ? s->recv_win : h2sem_defaultWindow();
+  a = h2sem_dataRecv(c->recv_conn, sw, flen);
+  cls = h2sem_acctClass(a);
+  if (cls == h2sem_clsConnW()) {
+    goaway(c, h2sem_acctCode(a));
+    return -1;
+  }
+  if (cls == h2sem_clsStreamW()) {
+    c->recv_conn = h2sem_acctConn(a);
+    if (send_wu(c, 0, &c->recv_conn, flen) < 0) return -1;
+    if (s) stream_rst(c, s, h2sem_acctCode(a));
+    else emit_rst(c, sid, h2sem_acctCode(a));
+    return 0;
+  }
+  c->recv_conn = h2sem_acctConn(a);
+  if (s) s->recv_win = h2sem_acctStream(a);
+  if (flen && send_wu(c, 0, &c->recv_conn, flen) < 0) return -1;
+  if (s && flen && send_wu(c, sid, &s->recv_win, flen) < 0) return -1;
+  if (s && s->rst_sent) return 0;
+  if (s && !s->len_fault && !s->discard) {
+    h2sem_Body b = h2sem_dataStep(s->has_len, s->length, s->got, (uint64_t)data_n);
+    uint64_t bf = h2sem_bodyFault(b);
+    s->got = h2sem_bodyGot(b);
+    if (bf) {
+      s->len_fault = 1;
+      stream_rst(c, s, h2sem_faultCode(bf));
+      return 0;
+    }
+  }
+  if (s && append_body(c, s, data, data_n) < 0) return -1;
+  if (s && (flags & h2_flagEndStream())) s->end_recv = 1;
+  if (s && s->end_recv && s->headers_done && !s->rst_sent && !s->discard && !s->responded) {
+    uint64_t fin = h2sem_finishStream(s->has_len, s->length, s->got);
+    if (h2sem_faultCode(fin)) {
+      stream_rst(c, s, h2sem_faultCode(fin));
+      return 0;
+    }
+    maybe_respond(c, s);
+    if (c->goaway) return -1;
+  }
+  return 0;
+}
+
+/* headers_frame is 1 for HEADERS (padding and priority are real) and 0
+   for CONTINUATION. RFC 9113 §6.10 defines only END_HEADERS there; the
+   whole payload is the fragment, and END_STREAM is not read. */
+static int take_hdr_frag(HostH2 *c, H2Stream *s, uint64_t flags, const uint8_t *p, uint64_t len,
+                         int headers_frame) {
+  size_t off = 0, n = 0;
+  const uint8_t *frag;
+  size_t fn;
+  int rc;
+  if (!s) return 0;
+  if (headers_frame) {
+    if (frag_range(flags, p, len, &off, &n) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+      return -1;
+    }
+    frag = p + off;
+    fn = n;
+    if (flags & h2_flagEndStream()) s->hdr_es = 1;
+  } else {
+    frag = p;
+    fn = (size_t)len;
+  }
+  rc = append_hdr(s, frag, fn);
+  if (rc == -1) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+    return -1;
+  }
+  if (rc < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (flags & h2_flagEndHeaders()) return finish_block(c, s);
+  return 0;
+}
+
+static int refuse_new(HostH2 *c, uint64_t sid, h2_Event ev) {
+  h2_Fault f = h2_fault(implied_state(c, sid, NULL), ev);
+  if (f == h2_muro__tag_Fault_fNone) return 0;
+  if (h2_faultClass(f) == h2_muro__tag_Class_clsConn) {
+    goaway(c, (uint64_t)h2_faultCode(f));
+    return -1;
+  }
+  emit_rst(c, sid, (uint64_t)h2_faultCode(f));
+  return 1;
+}
+
+static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t *p, uint64_t len) {
+  H2Stream *s = find_stream(c, sid);
+  int created = 0;
+  int too_many = 0;
+  uint64_t code = 0;
+  int st;
+  int opened;
+  h2_Event ev;
+  if (!s) {
+    ev = (flags & h2_flagEndStream()) ? h2_muro__tag_Event_evRecvHeadersEnd
+                                      : h2_muro__tag_Event_evRecvHeaders;
+    opened = refuse_new(c, sid, ev);
+    if (opened != 0) return opened;
+    too_many = count_active(c) >= H2_MAX_CONCURRENT;
+    if (c->peer_goaway) too_many = 1;
+    s = alloc_stream(c, sid);
+    if (!s) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+      return -1;
+    }
+    created = 1;
+    if (sid > c->last_sid) c->last_sid = sid;
+  }
+  st = state_recv(c, (uint64_t)h2_muro__tag_FrameType_ftHeaders, flags, sid, NULL, &code);
+  if (st < 0) {
+    goaway(c, code);
+    return -1;
+  }
+  if (st > 0) {
+    stream_rst(c, s, code);
+    s->block_drop = 1;
+    return take_hdr_frag(c, s, flags, p, len, 1);
+  }
+  if ((created && too_many) || s->rst_sent) {
+    stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_refusedStream);
+    s->block_drop = 1;
+    return take_hdr_frag(c, s, flags, p, len, 1);
+  }
+  return take_hdr_frag(c, s, flags, p, len, 1);
+}
+
+static int on_cont(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t *p, uint64_t len) {
+  H2Stream *s = find_stream(c, sid);
+  if (!s) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+    return -1;
+  }
+  return take_hdr_frag(c, s, flags, p, len, 0);
+}
+
+static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, uint64_t flags,
+                        uint64_t sid, h2_Class cls, h2_ErrCode ecode) {
+  const uint8_t *p = f + 9;
+  uint64_t code = 0;
+  H2Stream *s = NULL;
+  int st;
+  if (!c->saw_settings) {
+    if (ty != (uint64_t)h2_muro__tag_FrameType_ftSettings || (flags & h2_flagAck())) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+      return -1;
+    }
+  }
+  /* RFC 9113 §5.1.1: only a client-initiated stream (HEADERS) must use
+     an odd id. PRIORITY and the other frames follow the book, which
+     allows an idle even id. */
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders && sid != 0 && (sid & 1) == 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+    return -1;
+  }
+  if (cls == h2_muro__tag_Class_clsConn) {
+    goaway(c, (uint64_t)ecode);
+    return -1;
+  }
+  if (cls == h2_muro__tag_Class_clsIgnore) return 0;
+  if (cls == h2_muro__tag_Class_clsStream) {
+    int headers = ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders;
+    st = state_recv(c, ty, flags, sid, &s, &code);
+    if (st < 0) {
+      goaway(c, code);
+      return -1;
+    }
+    if (headers && !s && sid > c->last_sid) {
+      s = alloc_stream(c, sid);
+      if (!s) {
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+        return -1;
+      }
+      if (sid > c->last_sid) c->last_sid = sid;
+      (void)state_recv(c, ty, flags, sid, NULL, NULL);
+    }
+    if (s) stream_rst(c, s, (uint64_t)ecode);
+    else if (sid) emit_rst(c, sid, (uint64_t)ecode);
+    /* The field block is still part of the HPACK context. */
+    if (headers && s) {
+      s->block_drop = 1;
+      return take_hdr_frag(c, s, flags, p, len, 1);
+    }
+    return 0;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftSettings) return on_settings(c, p, len, flags);
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftPing) {
+    if (flags & h2_flagAck()) return 0;
+    if (put_frame(c, 8, (uint64_t)h2_muro__tag_FrameType_ftPing, h2_flagAck(), 0, p) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+    return 0;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftGoaway) {
+    c->peer_goaway = 1;
+    return 0;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftWindowUpdate) {
+    uint64_t incr = h2_wordAt(S(p, (size_t)len), 0);
+    if (sid == 0) {
+      if (wu_apply(0, &c->send_conn, incr, &code) < 0) {
+        goaway(c, code);
+        return -1;
+      }
+      return 0;
+    }
+    st = state_recv(c, ty, flags, sid, &s, &code);
+    if (st < 0) {
+      goaway(c, code);
+      return -1;
+    }
+    if (st > 0) {
+      if (s) stream_rst(c, s, code);
+      else emit_rst(c, sid, code);
+      return 0;
+    }
+    if (!s) return 0;
+    st = wu_apply(sid, &s->send_win, incr, &code);
+    if (st < 0) {
+      goaway(c, code);
+      return -1;
+    }
+    if (st > 0) stream_rst(c, s, code);
+    return 0;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftHeaders) return on_headers_ok(c, flags, sid, p, len);
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftContinuation) return on_cont(c, flags, sid, p, len);
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftData) {
+    st = state_recv(c, ty, flags, sid, &s, &code);
+    if (st < 0) {
+      goaway(c, code);
+      return -1;
+    }
+    if (st > 0) {
+      /* Count the frame against the connection window, then RST.
+         evSendRst from closed is fSend; stream_rst still sends it. */
+      int rc = on_data(c, s, sid, flags, p, len);
+      if (c->goaway) return -1;
+      if (s) stream_rst(c, s, code);
+      else emit_rst(c, sid, code);
+      return rc;
+    }
+    return on_data(c, s, sid, flags, p, len);
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftRstStream) {
+    st = state_recv(c, ty, flags, sid, &s, &code);
+    if (st < 0) {
+      goaway(c, code);
+      return -1;
+    }
+    if (s) {
+      s->rst_sent = 1;
+      s->resp_ready = 0;
+    }
+    return 0;
+  }
+  if (ty == (uint64_t)h2_muro__tag_FrameType_ftPriority) {
+    st = state_recv(c, ty, flags, sid, &s, &code);
+    if (st < 0) {
+      goaway(c, code);
+      return -1;
+    }
+    if (st > 0) {
+      if (s) stream_rst(c, s, code);
+      else emit_rst(c, sid, code);
+    }
+    return 0;
+  }
+  return 0;
+}
+
+static void consume_in(HostH2 *c, size_t n) {
+  if (n > c->in_len) n = c->in_len;
+  memmove(c->inb, c->inb + n, c->in_len - n);
+  c->in_len -= n;
+}
+
+static int process_in(HostH2 *c) {
+  int guard = 0;
+  while (!c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
+    h2_Preface pre;
+    h2_Verdict v;
+    h2_Class cls;
+    uint64_t len, ty, flags, sid;
+    if (c->skip) {
+      size_t n = c->skip < c->in_len ? c->skip : c->in_len;
+      consume_in(c, n);
+      c->skip -= n;
+      if (c->skip || !c->in_len) return 0;
+      continue;
+    }
+    if (!c->preface_ok) {
+      pre = h2_checkPreface(S(c->inb, c->in_len));
+      if (pre == h2_muro__tag_Preface_prefacePartial) return 0;
+      if (pre == h2_muro__tag_Preface_prefaceBad) {
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_protocolError);
+        return -1;
+      }
+      consume_in(c, (size_t)h2_prefaceLen());
+      c->preface_ok = 1;
+      if (!c->conn_wu_sent) {
+        c->conn_wu_sent = 1;
+        if (send_wu(c, 0, &c->recv_conn, H2_CONN_WU) < 0) return -1;
+      }
+      continue;
+    }
+    if (c->in_len < 9) return 0;
+    v = h2_checkFrame(S(c->inb, c->in_len), c->our_max_frame, h2_muro__tag_Role_roleServer, c->expect);
+    cls = h2_classOf(v);
+    if (cls == h2_muro__tag_Class_clsMore) return 0;
+    len = h2_hdrLen(S(c->inb, c->in_len));
+    ty = h2_hdrType(S(c->inb, c->in_len));
+    flags = h2_hdrFlags(S(c->inb, c->in_len));
+    sid = h2_hdrSid(S(c->inb, c->in_len));
+    if (len > (uint64_t)SIZE_MAX - 9) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_frameSizzeError);
+      return -1;
+    }
+    if (c->in_len < 9 + (size_t)len) {
+      if (cls == h2_muro__tag_Class_clsConn) {
+        goaway(c, (uint64_t)h2_codeOf(v));
+        return -1;
+      }
+      /* HEADERS and CONTINUATION carry an HPACK block. Wait for every
+         octet so a stream error still updates the dynamic table. */
+      if (cls == h2_muro__tag_Class_clsStream &&
+          ty != (uint64_t)h2_muro__tag_FrameType_ftHeaders &&
+          ty != (uint64_t)h2_muro__tag_FrameType_ftContinuation) {
+        uint64_t code = 0;
+        H2Stream *s = NULL;
+        int st = state_recv(c, ty, flags, sid, &s, &code);
+        if (st < 0) {
+          goaway(c, code);
+          return -1;
+        }
+        if (s) stream_rst(c, s, (uint64_t)h2_codeOf(v));
+        else if (sid) emit_rst(c, sid, (uint64_t)h2_codeOf(v));
+        c->skip = (9 + (size_t)len) - c->in_len;
+        consume_in(c, c->in_len);
+        return 0;
+      }
+      return 0;
+    }
+    if (handle_frame(c, c->inb, len, ty, flags, sid, cls, h2_codeOf(v)) < 0) return -1;
+    if (!c->goaway)
+      c->expect = h2_nextExpect(ty, flags, sid, c->expect);
+    consume_in(c, 9 + (size_t)len);
+  }
+  return c->goaway ? -1 : 0;
+}
+
+static int drive(HostH2 *c) {
+  int rc = process_in(c);
+  if (rc < 0 && !c->goaway) goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+  if (!c->goaway) pump(c);
+  return c->goaway ? -1 : rc;
+}
+
+static int queue_preface_settings(HostH2 *c) {
+  uint8_t p[30];
+  uint8_t *w = p;
+  uint16_t ids[5] = {1, 2, 3, 4, 5};
+  uint32_t vals[5] = {H2_TABLE, 0, H2_MAX_CONCURRENT, 65535, 16384};
+  int i;
+  for (i = 0; i < 5; i++) {
+    w[0] = (uint8_t)(ids[i] >> 8);
+    w[1] = (uint8_t)ids[i];
+    w[2] = (uint8_t)(vals[i] >> 24);
+    w[3] = (uint8_t)(vals[i] >> 16);
+    w[4] = (uint8_t)(vals[i] >> 8);
+    w[5] = (uint8_t)vals[i];
+    w += 6;
+  }
+  return put_frame(c, 30, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, p);
+}
+
+HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body) {
+  HostH2 *c = calloc(1, sizeof *c);
+  if (!c) return NULL;
+  c->handler = handler;
+  c->user = user;
+  c->max_body = max_body;
+  c->peer_max_frame = h2_defaultMaxFrame();
+  c->our_max_frame = h2_defaultMaxFrame();
+  c->peer_init_window = (uint64_t)h2sem_defaultWindow();
+  c->send_conn = h2sem_defaultWindow();
+  c->recv_conn = h2sem_defaultWindow();
+  dyn_init(&c->dec, H2_TABLE);
+  dyn_init(&c->enc, H2_TABLE);
+  if (queue_preface_settings(c) < 0) {
+    host_h2_free(c);
+    return NULL;
+  }
+  return c;
+}
+
+void host_h2_free(HostH2 *c) {
+  int i;
+  if (!c) return;
+  for (i = 0; i < H2_STREAMS; i++) {
+    if (c->streams[i].used) stream_release(&c->streams[i]);
+  }
+  dyn_free(&c->dec);
+  dyn_free(&c->enc);
+  free(c->inb);
+  free(c->outb);
+  free(c);
+}
+
+int host_h2_input(HostH2 *c, const uint8_t *p, size_t n) {
+  if (!c) return -1;
+  if (c->goaway) return -1;
+  if (n && grow(&c->inb, &c->in_len, &c->in_cap, p, n) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (c->in_len > H2_IN_MAX) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
+    return -1;
+  }
+  return drive(c);
+}
+
+void host_h2_peer_closed(HostH2 *c) {
+  if (!c) return;
+  if (!c->goaway) goaway(c, (uint64_t)h2_muro__tag_ErrCode_noError);
+}
+
+void host_h2_idle(HostH2 *c) {
+  host_h2_peer_closed(c);
+}
+
+const uint8_t *host_h2_pending(const HostH2 *c, size_t *n) {
+  if (!c || !c->out_len) {
+    if (n) *n = 0;
+    return NULL;
+  }
+  if (n) *n = c->out_len;
+  return c->outb;
+}
+
+void host_h2_consume(HostH2 *c, size_t n) {
+  if (!c) return;
+  if (n > c->out_len) n = c->out_len;
+  memmove(c->outb, c->outb + n, c->out_len - n);
+  c->out_len -= n;
+  if (!c->goaway) (void)drive(c);
+}
+
+int host_h2_want_read(const HostH2 *c) {
+  if (!c || c->goaway) return 0;
+  if (c->out_len >= H2_OUT_PAUSE) return 0;
+  return 1;
+}
+
+int host_h2_closing(const HostH2 *c) {
+  return c && c->goaway;
+}

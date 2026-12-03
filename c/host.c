@@ -14,6 +14,7 @@
 #include "host_render.h"
 #include "host_date.h"
 #include "host_stream.h"
+#include "host_h2.h"
 #include "step.h"
 
 #include <arpa/inet.h>
@@ -121,6 +122,8 @@ typedef struct Slot {
   void *xc; /* transport connection. NULL on plain TCP. */
   int rd_blocked; /* the transport read waits on a writable socket */
   int wr_blocked; /* the parked write waits on a readable socket */
+  int app; /* 0 handshake, 1 HTTP/1.1, 2 HTTP/2 after ALPN "h2" */
+  struct HostH2 *h2;
 } Slot;
 
 typedef struct Server {
@@ -363,7 +366,8 @@ static void close_slot(Server *sv, Slot *s) {
   /* The forced failure has done its job once this slot closes.
      A later connection must still be able to write. */
   if (sv->write_fail_after > 0 && sv->writes_ok >= sv->write_fail_after) sv->write_fail_after = 0;
-  status_before_close(sv, s);
+  /* An HTTP/2 socket must not receive an HTTP/1.1 status line. */
+  if (s->app != 2) status_before_close(sv, s);
   host_poll_watch(sv->pq, s->fd, 0, 0);
   /* Drop the body reader's copy first, then free the transport. */
   host_in_set_transport(&s->hin, NULL, NULL);
@@ -372,6 +376,8 @@ static void close_slot(Server *sv, Slot *s) {
   s->rd_blocked = 0;
   s->wr_blocked = 0;
   close(s->fd);
+  host_h2_free(s->h2);
+  s->h2 = NULL;
   muro_http_step_shutdown(&s->step);
   host_in_close(&s->hin);
   free(s->step.in);
@@ -593,10 +599,107 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
     close_slot(sv, s);
   }
 }
+static void h2_flush(Server *sv, Slot *s) {
+  if (!s->h2) return;
+  for (;;) {
+    size_t n = 0;
+    size_t wrote = 0;
+    const uint8_t *p;
+    int er;
+    if (!s->used) return;
+    p = host_h2_pending(s->h2, &n);
+    if (!p || n == 0) {
+      s->want_write = 0;
+      s->want_read = host_h2_want_read(s->h2);
+      if (host_h2_closing(s->h2)) close_slot(sv, s);
+      return;
+    }
+    er = emit_span(sv, s, p, n, 0, &wrote);
+    if (er == 0) {
+      s->want_write = 1;
+      s->want_read = host_h2_want_read(s->h2);
+      return;
+    }
+    if (er < 0) {
+      close_slot(sv, s);
+      return;
+    }
+    host_h2_consume(s->h2, wrote);
+  }
+}
+
+/* 1 HTTP/1.1, 2 HTTP/2, 0 handshake still waiting, -1 failed. */
+static int ensure_app(Server *sv, Slot *s) {
+  int rc;
+  if (s->app == 1 || s->app == 2) return s->app;
+  if (!s->xc || !sv->xt || !sv->xt->handshake) {
+    s->app = 1;
+    return 1;
+  }
+  rc = sv->xt->handshake(s->xc);
+  if (rc == 0) {
+    s->rd_blocked = sv->xt->read_wants_write(s->xc);
+    s->want_read = 1;
+    return 0;
+  }
+  if (rc < 0) return -1;
+  if (sv->xt->alpn_h2 && sv->xt->alpn_h2(s->xc)) {
+    s->h2 = host_h2_new(sv->handler, sv->user, sv->max_body);
+    if (!s->h2) return -1;
+    s->app = 2;
+    s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+    s->want_read = 1;
+    return 2;
+  }
+  s->app = 1;
+  return 1;
+}
+
+static void h2_readable(Server *sv, Slot *s, int hangup) {
+  uint8_t buf[16384];
+  int got = 0;
+  int hit_eof = 0;
+  h2_flush(sv, s);
+  if (!s->used) return;
+  while (host_h2_want_read(s->h2)) {
+    ssize_t n = slot_read(sv, s, buf, sizeof buf);
+    if (n > 0) {
+      got = 1;
+      if (host_h2_input(s->h2, buf, (size_t)n) < 0) {
+        /* GOAWAY is queued. Stop reading and let h2_flush write it. */
+        s->want_read = 0;
+        break;
+      }
+      if ((size_t)n < sizeof buf && !s->xc) break;
+      continue;
+    }
+    if (n == 0) {
+      hit_eof = 1;
+      break;
+    }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+    close_slot(sv, s);
+    return;
+  }
+  if (!s->used) return;
+  if (s->xc) s->rd_blocked = sv->xt->read_wants_write(s->xc);
+  if (hit_eof || hangup) host_h2_peer_closed(s->h2);
+  if (got && !host_h2_closing(s->h2))
+    s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+  h2_flush(sv, s);
+  if (s->used) sync_watch(sv, s);
+}
+
 static void resume_write(Server *sv, Slot *s) {
   StepIn in;
   size_t wrote = 0;
   int rc;
+  if (s->app == 2) {
+    h2_flush(sv, s);
+    if (s->used) sync_watch(sv, s);
+    return;
+  }
   if (!s->used || !s->pend || s->pend_len == 0) return;
   rc = emit_span(sv, s, s->pend, s->pend_len, s->pend_interim, &wrote);
   if (rc == 0) {
@@ -629,7 +732,23 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
   int got = 0;
   int hit_eof = 0;
   int fresh;
+  int app;
   StepIn in;
+  if (s->app == 0) {
+    app = ensure_app(sv, s);
+    if (app == 0) {
+      sync_watch(sv, s);
+      return;
+    }
+    if (app < 0) {
+      close_slot(sv, s);
+      return;
+    }
+  }
+  if (s->app == 2) {
+    h2_readable(sv, s, hangup);
+    return;
+  }
   muro_http_step_recv(&s->step, &p, &len, &cap);
   fresh = len == 0;
   while (p && len < cap) {
@@ -713,6 +832,13 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
   if (fd_skipped(s->fd)) {
     s->deadline = 0;
     s->body_idle = 1;
+    return;
+  }
+  if (s->app == 2) {
+    s->deadline = 0;
+    host_h2_idle(s->h2);
+    h2_flush(sv, s);
+    if (s->used) sync_watch(sv, s);
     return;
   }
   phase = muro_http_step_phase(&s->step);
@@ -827,6 +953,7 @@ static int adopt_fd(Server *sv, int fd) {
                       &s->want_write, sv->handler, sv->user, sv->max_body, sv->idle_ms);
   host_in_init(&s->hin, fd, sv->max_body);
   host_in_set_transport(&s->hin, sv->xt, s->xc);
+  s->app = (sv->xt && sv->xt->handshake) ? 0 : 1;
   s->used = 1;
   sv->nconn += 1;
   memset(&in, 0, sizeof in);
@@ -1283,6 +1410,9 @@ int muro_http_config_parse(MuroHttpConfig *cfg, int argc, char **argv) {
 static int slot_idle(Slot *s) {
   int phase;
   if (!s->used) return 0;
+  /* An HTTP/2 connection has its own idle deadline. The HTTP/1.1
+     read buffer stays empty, which would look idle here. */
+  if (s->app == 2) return 0;
   phase = muro_http_step_phase(&s->step);
   if (phase == MURO_STEP_PH_IDLE) return 1;
   if (phase == MURO_STEP_PH_READ && muro_http_step_in_len(&s->step) == 0) return 1;

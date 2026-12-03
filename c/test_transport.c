@@ -113,7 +113,8 @@ static int m_wwr(void *conn) { return ((Mock *)conn)->wwr; }
 
 static void m_close(void *conn) { free(conn); }
 
-static const MuroHttpTransport mock = {m_open, m_read, m_write, m_pending, m_rwr, m_wwr, m_close, NULL};
+static const MuroHttpTransport mock = {m_open, m_read, m_write, m_pending, m_rwr, m_wwr, m_close, NULL,
+                                       NULL, NULL};
 
 /* GET answers hello. POST reads the whole body, buffered or
    streamed, and answers its length and a checksum. The reply sits in

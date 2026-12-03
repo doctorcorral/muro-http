@@ -379,7 +379,69 @@ non-blocking `close_notify` unless the session failed, and frees the
 transport connection. The step and the books see the same bytes
 either way. `c/test_transport.c` exercises both blocked directions,
 the streamed body wait, and the nested poll fallback with a mock
-transport.
+transport. `handshake` and `alpn_h2` are the last two fields of
+`MuroHttpTransport`. The mock in `c/test_transport.c` sets both to
+null, and that connection stays HTTP/1.1. A shorter positional
+initializer is a `-Wmissing-field-initializers` error.
+
+`c/host_tls.c` finishes the handshake with `SSL_accept` before any
+application read. The server ALPN list is `h2`, then `http/1.1`.
+`SSL_select_next_proto` follows that order. No ALPN extension keeps
+HTTP/1.1, because the select callback does not run. A client that
+offers ALPN and shares neither id fails the handshake.
+
+When the selected protocol is `h2`, the slot calls `c/host_h2.c`
+instead of `muro_http_step` for application bytes. That file calls
+the emitted `h2`, `hpack`, and `h2sem` functions. It does not link
+OpenSSL. The handler is the same `MuroHttpHandler`: the host builds
+an HTTP/1.1 request image (`METHOD path HTTP/1.1`, `Host` from
+`:authority` when the block has no `host`, other regular fields,
+body in `req->body`) and copies the response out before
+`muro_http_reset`. `HEAD`, 204, and 304 send no `DATA`. A handler
+`close_after` does not close the HTTP/2 connection.
+
+The server's first flight is a non-ACK `SETTINGS` (header table
+4096, push disabled, 32 concurrent streams, initial window 65535,
+max frame 16384). After a valid preface it adds a connection
+`WINDOW_UPDATE` of 1048576 octets. Client `SETTINGS` is acked.
+`SETTINGS_INITIAL_WINDOW_SIZE` adjusts every existing stream send
+window through `initialUpdate` and is the window for streams opened
+later. `SETTINGS_MAX_FRAME_SIZE` caps each `DATA` frame the server
+sends. `PING` is acked with the same 8 octets. `HEADERS` and
+`CONTINUATION` are one header block. Only `END_HEADERS` is defined
+on `CONTINUATION`; any other flag is ignored and every payload
+octet is a fragment. `END_STREAM` is the flag on `HEADERS`. A
+field block the host discards (a refused stream, a stream already
+reset, or a stream error on `HEADERS`) is still decoded, so the
+HPACK dynamic table stays aligned with the peer. A decode failure
+is `GOAWAY` `COMPRESSION_ERROR`. The request body is buffered up
+to `max_body`, then the handler runs. A body past that cap is
+answered `413` with no body and the connection stays up. An
+allocation failure while copying a decoded field, building the
+HTTP/1.1 request image, updating the dynamic table, buffering
+the body, copying the handler response, or queueing the
+response is `GOAWAY` `INTERNAL_ERROR`, and the connection
+stops reading. Response `DATA` is split by the
+peer max frame size and by `dataSend` on the connection and stream
+windows, and it resumes when a `WINDOW_UPDATE` arrives. Receive
+windows start at 65535 and are replenished by the length of each
+accepted `DATA` frame.
+
+A connection error queues `GOAWAY` with `last_sid` (the highest
+stream id accepted on `HEADERS`) and the book's code, then the host
+closes after those bytes are written. A stream error sends
+`RST_STREAM` and the connection stays up. A bad preface is
+`GOAWAY` `PROTOCOL_ERROR` after the initial `SETTINGS`. More than
+32 open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
+block is trailers and must carry `END_STREAM`; without it the
+stream is `RST_STREAM` `PROTOCOL_ERROR` and later `DATA` is not
+the request body. `HEADERS` on a non-zero even stream id is
+`GOAWAY` `PROTOCOL_ERROR`. `PRIORITY` on an idle even stream is
+ignored. A finished stream in state closed leaves its slot. The
+id stays closed, so `HEADERS` on it is `GOAWAY` `STREAM_CLOSED`.
+The idle deadline sends `GOAWAY` `NO_ERROR`. A peer `GOAWAY`
+refuses new streams. Plaintext bytes that look like a preface stay
+on the HTTP/1.1 path.
 
 ## Limits
 
