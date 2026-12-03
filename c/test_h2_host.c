@@ -1,6 +1,7 @@
-/* Allocation failures in the HTTP/2 host. MURO_H2_TEST_HOOKS is set
-   only on the host object this file links. A failure must queue
-   GOAWAY INTERNAL_ERROR and leave nothing allocated after free. */
+/* The HTTP/2 host: allocation failures and the concurrent stream
+   limit. MURO_H2_TEST_HOOKS is set only on the host object this file
+   links. An allocation failure must queue GOAWAY INTERNAL_ERROR and
+   leave nothing allocated after free. */
 
 #include "host_h2.h"
 
@@ -133,7 +134,7 @@ static void expect_internal(HostH2 *c, const char *what) {
 static void test_dyn_decode_oom(void) {
   uint8_t b[256];
   size_t n;
-  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   n = preface_settings(b, sizeof b);
@@ -147,7 +148,7 @@ static void test_dyn_decode_oom(void) {
 static void test_dyn_encode_oom(void) {
   uint8_t b[256];
   size_t n;
-  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   n = preface_settings(b, sizeof b);
@@ -162,7 +163,7 @@ static void test_body_oom(void) {
   uint8_t b[256];
   size_t n;
   static const uint8_t payload[] = {'h', 'i'};
-  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   n = preface_settings(b, sizeof b);
@@ -182,7 +183,7 @@ static void test_body_cap_stays_up(void) {
   const uint8_t *p;
   size_t pn = 0;
   uint32_t code = 99;
-  HostH2 *c = host_h2_new(handle, NULL, 8);
+  HostH2 *c = host_h2_new(handle, NULL, 8, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   n = preface_settings(b, sizeof b);
@@ -204,7 +205,7 @@ static void test_body_cap_stays_up(void) {
 static void feed_get_oom(void (*fail)(int), int n, const char *what) {
   uint8_t b[256];
   size_t len;
-  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   len = preface_settings(b, sizeof b);
@@ -224,7 +225,7 @@ static void test_copy_oom(void) {
 static void test_huff_oom(void) {
   uint8_t b[256];
   size_t n;
-  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   n = preface_settings(b, sizeof b);
@@ -251,7 +252,7 @@ static void test_resp_body_oom(void) {
      header malloc and leave the counter at 1. */
   uint8_t b[256];
   size_t len;
-  HostH2 *c = host_h2_new(handle, NULL, 1024);
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
   CHECK(c != NULL, "alloc");
   if (!c) return;
   len = preface_settings(b, sizeof b);
@@ -261,6 +262,121 @@ static void test_resp_body_oom(void) {
   expect_internal(c, "resp body oom");
   CHECK(host_h2_test_fail_resp_left() == 0, "resp body oom stopped on the header copy");
   host_h2_test_fail_resp(0);
+  host_h2_free(c);
+}
+
+
+/* Value of SETTINGS id in the first non-ACK SETTINGS frame, or -1. */
+static long settings_value(const uint8_t *p, size_t n, unsigned id) {
+  size_t i = 0;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    if (i + 9 + len > n) return -1;
+    if (p[i + 3] == 4 && !(p[i + 4] & 1)) {
+      size_t o;
+      for (o = i + 9; o + 6 <= i + 9 + len; o += 6) {
+        if ((unsigned)((p[o] << 8) | p[o + 1]) == id)
+          return (long)(((unsigned long)p[o + 2] << 24) | ((unsigned long)p[o + 3] << 16) |
+                        ((unsigned long)p[o + 4] << 8) | (unsigned long)p[o + 5]);
+      }
+      return -1;
+    }
+    i += 9 + len;
+  }
+  return -1;
+}
+
+/* RST_STREAM code for sid, or -1 when none was sent. */
+static long rst_code(const uint8_t *p, size_t n, uint32_t sid) {
+  size_t i = 0;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint32_t id;
+    if (i + 9 + len > n) return -1;
+    id = ((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+         (uint32_t)p[i + 8];
+    if (p[i + 3] == 3 && len == 4 && id == sid) {
+      return (long)(((unsigned long)p[i + 9] << 24) | ((unsigned long)p[i + 10] << 16) |
+                    ((unsigned long)p[i + 11] << 8) | (unsigned long)p[i + 12]);
+    }
+    i += 9 + len;
+  }
+  return -1;
+}
+
+static void test_streams_advertised(void) {
+  static const int want[] = {0, 1, 4, 100, 256};
+  size_t k;
+  for (k = 0; k < sizeof want / sizeof want[0]; k++) {
+    HostH2 *c = host_h2_new(handle, NULL, 1024, want[k]);
+    const uint8_t *p;
+    size_t n = 0;
+    long adv;
+    CHECK(c != NULL, "alloc %d", want[k]);
+    if (!c) continue;
+    p = host_h2_pending(c, &n);
+    adv = p ? settings_value(p, n, 3) : -1;
+    CHECK(adv == (want[k] ? want[k] : HOST_H2_DEFAULT_STREAMS), "advertised %ld for %d", adv,
+          want[k]);
+    host_h2_free(c);
+  }
+  CHECK(HOST_H2_DEFAULT_STREAMS == 100, "default is 100");
+}
+
+static void test_streams_range(void) {
+  HostH2 *c;
+  CHECK(host_h2_new(handle, NULL, 1024, -1) == NULL, "negative accepted");
+  CHECK(host_h2_new(handle, NULL, 1024, 257) == NULL, "257 accepted");
+  CHECK(host_h2_new(handle, NULL, 1024, 1 << 30) == NULL, "huge accepted");
+  c = host_h2_new(handle, NULL, 1024, 1);
+  CHECK(c != NULL, "1 refused");
+  host_h2_free(c);
+  c = host_h2_new(handle, NULL, 1024, HOST_H2_MAX_STREAMS);
+  CHECK(c != NULL, "max refused");
+  host_h2_free(c);
+}
+
+/* max streams opened in one burst are served. The next is refused with
+   REFUSED_STREAM, nothing else is reset, and the connection stays up.
+   Once the burst has been answered the slots are free again. */
+static void test_streams_cap(int max) {
+  static uint8_t b[32768];
+  HostH2 *c = host_h2_new(handle, NULL, 1024, max);
+  const uint8_t *p;
+  size_t n = 0, len;
+  uint32_t sid;
+  uint32_t last = 2 * (uint32_t)max + 1;
+  uint32_t i;
+  CHECK(c != NULL, "alloc %d", max);
+  if (!c) return;
+  len = preface_settings(b, sizeof b);
+  for (i = 0; i <= (uint32_t)max; i++) {
+    sid = 2 * i + 1;
+    len += put_frame(b + len, sizeof b - len, 1, 0x05, sid, GET_BLOCK, sizeof GET_BLOCK);
+  }
+  CHECK(host_h2_input(c, b, len) == 0, "burst of %d closed the connection", max + 1);
+  p = host_h2_pending(c, &n);
+  CHECK(p != NULL, "no output for %d", max);
+  if (p) {
+    uint32_t refused = 0, served = 0;
+    CHECK(rst_code(p, n, last) == 7, "stream %u rst %ld for cap %d", (unsigned)last,
+          rst_code(p, n, last), max);
+    for (i = 0; i < (uint32_t)max; i++) {
+      sid = 2 * i + 1;
+      if (headers_on(p, n, sid)) served++;
+      if (rst_code(p, n, sid) >= 0) refused++;
+    }
+    CHECK(served == (uint32_t)max, "served %u of %d", (unsigned)served, max);
+    CHECK(refused == 0, "%u streams under the cap were reset", (unsigned)refused);
+    CHECK(!headers_on(p, n, last), "refused stream %u got a response", (unsigned)last);
+    CHECK(!host_h2_closing(c), "cap %d queued a goaway", max);
+  }
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 1, 0x05, last + 2, GET_BLOCK, sizeof GET_BLOCK);
+  CHECK(host_h2_input(c, b, len) == 0, "stream after the burst, cap %d", max);
+  p = host_h2_pending(c, &n);
+  CHECK(p && headers_on(p, n, last + 2) && rst_code(p, n, last + 2) < 0,
+        "stream after the burst was not served, cap %d", max);
   host_h2_free(c);
 }
 
@@ -274,6 +390,13 @@ int main(void) {
   test_h1_oom();
   test_resp_header_oom();
   test_resp_body_oom();
+  test_streams_advertised();
+  test_streams_range();
+  test_streams_cap(1);
+  test_streams_cap(4);
+  test_streams_cap(32);
+  test_streams_cap(100);
+  test_streams_cap(256);
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);
     return 1;

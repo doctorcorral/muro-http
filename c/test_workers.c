@@ -619,6 +619,53 @@ static void check_refuse(void) {
   unsetenv("MURO_HTTP_WAIT");
 }
 
+static int streams_arg(MuroHttpConfig *cfg, const char *v) {
+  char *av[] = {"t", "--h2-max-streams", (char *)v};
+  int idx = 1;
+  return muro_http_config_arg(cfg, &idx, v ? 3 : 2, av);
+}
+
+static int streams_env(MuroHttpConfig *cfg, const char *v) {
+  int rc;
+  setenv("MURO_HTTP_H2_MAX_STREAMS", v, 1);
+  rc = muro_http_config_env(cfg);
+  unsetenv("MURO_HTTP_H2_MAX_STREAMS");
+  return rc;
+}
+
+static void check_h2_streams(void) {
+  MuroHttpConfig cfg;
+  muro_http_config_init(&cfg);
+  if (cfg.h2_max_streams != 100) fail("h2-streams", "default");
+  if (streams_arg(&cfg, "1") != 1 || cfg.h2_max_streams != 1) fail("h2-streams", "min");
+  if (streams_arg(&cfg, "256") != 1 || cfg.h2_max_streams != 256) fail("h2-streams", "max");
+  if (streams_arg(&cfg, "7") != 1 || cfg.h2_max_streams != 7) fail("h2-streams", "flag");
+  if (streams_arg(&cfg, "0") != -1 || cfg.h2_max_streams != 7) fail("h2-streams", "zero");
+  if (streams_arg(&cfg, "257") != -1 || cfg.h2_max_streams != 7) fail("h2-streams", "257");
+  if (streams_arg(&cfg, "-1") != -1) fail("h2-streams", "negative");
+  if (streams_arg(&cfg, "12x") != -1) fail("h2-streams", "junk");
+  if (streams_arg(&cfg, "") != -1) fail("h2-streams", "empty");
+  if (streams_arg(&cfg, NULL) != -1) fail("h2-streams", "missing");
+  muro_http_config_init(&cfg);
+  unsetenv("MURO_HTTP_H2_MAX_STREAMS");
+  if (muro_http_config_env(&cfg) != 0 || cfg.h2_max_streams != 100) fail("h2-streams", "env unset");
+  if (streams_env(&cfg, "64") != 0 || cfg.h2_max_streams != 64) fail("h2-streams", "env");
+  if (streams_env(&cfg, "0") != -1) fail("h2-streams", "env zero");
+  if (streams_env(&cfg, "257") != -1) fail("h2-streams", "env 257");
+  if (streams_env(&cfg, "many") != -1) fail("h2-streams", "env junk");
+  muro_http_config_init(&cfg);
+  {
+    char *av[] = {"t", "--h2-max-streams", "300"};
+    if (muro_http_config_parse(&cfg, 3, av) != -1) fail("h2-streams", "parse 300");
+  }
+  {
+    char *av[] = {"t", "--h2-max-streams", "32", "--workers", "2"};
+    muro_http_config_init(&cfg);
+    if (muro_http_config_parse(&cfg, 5, av) != 0 || cfg.h2_max_streams != 32 || cfg.workers != 2)
+      fail("h2-streams", "parse");
+  }
+}
+
 static void check_term(const char *wait) {
   int port = free_port();
   int out = -1;
@@ -683,6 +730,7 @@ int main(void) {
   unsetenv("MURO_HTTP_TEST_HANDOFF_SNDBUF");
   active_wait = "refuse";
   check_refuse();
+  check_h2_streams();
 #if defined(__APPLE__)
   native = "kqueue";
 #elif defined(__linux__)

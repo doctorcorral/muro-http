@@ -13,8 +13,16 @@
 
 typedef struct HostH2 HostH2;
 
-/* Queues the server preface SETTINGS. 0 on allocation failure. */
-HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body);
+/* SETTINGS_MAX_CONCURRENT_STREAMS the server advertises and enforces
+   when the caller passes 0, and the largest value it accepts. */
+#define HOST_H2_DEFAULT_STREAMS 100
+#define HOST_H2_MAX_STREAMS 256
+
+/* Queues the server preface SETTINGS. max_streams is the concurrent
+   stream limit, 1 through HOST_H2_MAX_STREAMS; 0 is the default. A
+   stream past it is refused with REFUSED_STREAM. NULL on allocation
+   failure or a max_streams outside that range. */
+HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int max_streams);
 void host_h2_free(HostH2 *c);
 
 /* Append plaintext bytes (already decrypted). 0: keep the connection.

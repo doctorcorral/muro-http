@@ -1,5 +1,5 @@
-/* muro_http_serve refuses a connection cap outside 1..1024 before it
-   allocates or listens. host_test_skipped_tick drives the read and
+/* muro_http_serve refuses a connection cap outside 1..1024 and an
+   h2_max_streams outside 0..256 before it allocates or listens. host_test_skipped_tick drives the read and
    idle arm of on_tick while the fd is on the body-read skip list. */
 #include "muro_http.h"
 
@@ -27,6 +27,18 @@ static int refuse(int max_conn) {
   return 0;
 }
 
+static int refuse_streams(int n) {
+  MuroHttpConfig cfg;
+  muro_http_config_init(&cfg);
+  cfg.h2_max_streams = n;
+  cfg.port = 0;
+  if (muro_http_serve(&cfg, on_req, NULL) != -1) {
+    fprintf(stderr, "FAIL h2_max_streams %d was accepted\n", n);
+    return 1;
+  }
+  return 0;
+}
+
 int main(void) {
   if (host_test_skipped_tick(0) != 0) {
     fprintf(stderr, "FAIL skipped tick in read left body_idle unset\n");
@@ -37,6 +49,7 @@ int main(void) {
     return 1;
   }
   if (refuse(0) || refuse(-1) || refuse(1025)) return 1;
+  if (refuse_streams(-1) || refuse_streams(257) || refuse_streams(1 << 30)) return 1;
   printf("OK\n");
   return 0;
 }

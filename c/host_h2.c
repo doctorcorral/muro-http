@@ -15,8 +15,7 @@
 #include <string.h>
 
 enum {
-  H2_STREAMS = 64,
-  H2_MAX_CONCURRENT = 32,
+  H2_MIN_SLOTS = 64,
   H2_FIELDS = 128,
   H2_HDR_MAX = 65536,
   H2_OUT_PAUSE = 1 << 20,
@@ -90,7 +89,13 @@ struct HostH2 {
   uint64_t peer_init_window;
   int64_t send_conn, recv_conn;
   H2Dyn dec, enc;
-  H2Stream streams[H2_STREAMS];
+  /* Stream slots fill in order and stay allocated until the connection
+     is freed: streams[0..nslots) are never NULL. cap is the table
+     size, max_streams the advertised and enforced concurrent limit. */
+  H2Stream **streams;
+  int nslots;
+  int cap;
+  int max_streams;
   uint8_t *inb;
   size_t in_len, in_cap;
   uint8_t *outb;
@@ -402,16 +407,16 @@ static int apply_event(H2Stream *s, h2_Event ev) {
 
 static H2Stream *find_stream(HostH2 *c, uint64_t id) {
   int i;
-  for (i = 0; i < H2_STREAMS; i++) {
-    if (c->streams[i].used && c->streams[i].id == id) return &c->streams[i];
+  for (i = 0; i < c->nslots; i++) {
+    if (c->streams[i]->used && c->streams[i]->id == id) return c->streams[i];
   }
   return NULL;
 }
 
 static int count_active(const HostH2 *c) {
   int i, n = 0;
-  for (i = 0; i < H2_STREAMS; i++) {
-    const H2Stream *s = &c->streams[i];
+  for (i = 0; i < c->nslots; i++) {
+    const H2Stream *s = c->streams[i];
     if (!s->used) continue;
     if (s->st == h2_muro__tag_StreamState_ssOpen ||
         s->st == h2_muro__tag_StreamState_ssHalfClosedLocal ||
@@ -426,18 +431,23 @@ static int count_active(const HostH2 *c) {
 static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
   int i;
   H2Stream *s = NULL;
-  for (i = 0; i < H2_STREAMS; i++) {
-    if (!c->streams[i].used) {
-      s = &c->streams[i];
+  for (i = 0; i < c->nslots; i++) {
+    if (!c->streams[i]->used) {
+      s = c->streams[i];
       break;
     }
   }
+  if (!s && c->nslots < c->cap) {
+    s = malloc(sizeof *s);
+    if (!s) return NULL;
+    c->streams[c->nslots++] = s;
+  }
   if (!s) {
-    for (i = 0; i < H2_STREAMS; i++) {
-      if (c->streams[i].used && c->streams[i].st == h2_muro__tag_StreamState_ssClosed &&
-          !c->streams[i].resp_ready) {
-        stream_release(&c->streams[i]);
-        s = &c->streams[i];
+    for (i = 0; i < c->nslots; i++) {
+      if (c->streams[i]->used && c->streams[i]->st == h2_muro__tag_StreamState_ssClosed &&
+          !c->streams[i]->resp_ready) {
+        stream_release(c->streams[i]);
+        s = c->streams[i];
         break;
       }
     }
@@ -1291,8 +1301,8 @@ static int send_one(HostH2 *c, H2Stream *s) {
 static void release_done(HostH2 *c) {
   int i;
   if (c->expect) return;
-  for (i = 0; i < H2_STREAMS; i++) {
-    H2Stream *s = &c->streams[i];
+  for (i = 0; i < c->nslots; i++) {
+    H2Stream *s = c->streams[i];
     if (!s->used) continue;
     if (s->st != h2_muro__tag_StreamState_ssClosed) continue;
     if (s->resp_ready || s->block_drop || s->hdr) continue;
@@ -1306,9 +1316,9 @@ static void pump(HostH2 *c) {
   while (progress && !c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
     int i;
     progress = 0;
-    for (i = 0; i < H2_STREAMS; i++) {
+    for (i = 0; i < c->nslots; i++) {
       if (c->out_len >= H2_OUT_PAUSE || c->goaway) break;
-      if (send_one(c, &c->streams[i])) progress = 1;
+      if (send_one(c, c->streams[i])) progress = 1;
     }
   }
   if (!c->goaway) release_done(c);
@@ -1331,8 +1341,8 @@ static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags
       dyn_set_cap(&c->enc, cap);
     } else if (id == h2_setInitialWindow()) {
       int si;
-      for (si = 0; si < H2_STREAMS; si++) {
-        H2Stream *s = &c->streams[si];
+      for (si = 0; si < c->nslots; si++) {
+        H2Stream *s = c->streams[si];
         h2sem_Win w;
         if (!s->used) continue;
         w = h2sem_initialUpdate(c->peer_init_window, val, s->send_win);
@@ -1495,7 +1505,7 @@ static int on_headers_ok(HostH2 *c, uint64_t flags, uint64_t sid, const uint8_t 
                                       : h2_muro__tag_Event_evRecvHeaders;
     opened = refuse_new(c, sid, ev);
     if (opened != 0) return opened;
-    too_many = count_active(c) >= H2_MAX_CONCURRENT;
+    too_many = count_active(c) >= c->max_streams;
     if (c->peer_goaway) too_many = 1;
     s = alloc_stream(c, sid);
     if (!s) {
@@ -1759,7 +1769,7 @@ static int queue_preface_settings(HostH2 *c) {
   uint8_t p[30];
   uint8_t *w = p;
   uint16_t ids[5] = {1, 2, 3, 4, 5};
-  uint32_t vals[5] = {H2_TABLE, 0, H2_MAX_CONCURRENT, 65535, 16384};
+  uint32_t vals[5] = {H2_TABLE, 0, (uint32_t)c->max_streams, 65535, 16384};
   int i;
   for (i = 0; i < 5; i++) {
     w[0] = (uint8_t)(ids[i] >> 8);
@@ -1773,9 +1783,19 @@ static int queue_preface_settings(HostH2 *c) {
   return put_frame(c, 30, (uint64_t)h2_muro__tag_FrameType_ftSettings, 0, 0, p);
 }
 
-HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body) {
-  HostH2 *c = calloc(1, sizeof *c);
+HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int max_streams) {
+  HostH2 *c;
+  if (max_streams == 0) max_streams = HOST_H2_DEFAULT_STREAMS;
+  if (max_streams < 1 || max_streams > HOST_H2_MAX_STREAMS) return NULL;
+  c = calloc(1, sizeof *c);
   if (!c) return NULL;
+  c->max_streams = max_streams;
+  c->cap = 2 * max_streams > H2_MIN_SLOTS ? 2 * max_streams : H2_MIN_SLOTS;
+  c->streams = calloc((size_t)c->cap, sizeof *c->streams);
+  if (!c->streams) {
+    free(c);
+    return NULL;
+  }
   c->handler = handler;
   c->user = user;
   c->max_body = max_body;
@@ -1796,9 +1816,11 @@ HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body) {
 void host_h2_free(HostH2 *c) {
   int i;
   if (!c) return;
-  for (i = 0; i < H2_STREAMS; i++) {
-    if (c->streams[i].used) stream_release(&c->streams[i]);
+  for (i = 0; i < c->nslots; i++) {
+    if (c->streams[i]->used) stream_release(c->streams[i]);
+    free(c->streams[i]);
   }
+  free(c->streams);
   dyn_free(&c->dec);
   dyn_free(&c->enc);
   free(c->inb);

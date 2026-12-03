@@ -508,7 +508,9 @@ must carry `END_STREAM`, and are checked and then discarded), and
 no `h2c` upgrade. The request
 body is buffered up to `max_body` before the handler runs. A
 handler `close_after` does not close the HTTP/2 connection. The
-server allows 32 concurrent streams and 64 stream slots; a header
+server allows 100 concurrent streams by default (`--h2-max-streams`,
+1 through 256) and keeps twice that many stream slots, at least 64,
+allocated on first use; a header
 block stops at 64 KiB and 128 fields. `SETTINGS_MAX_HEADER_LIST_SIZE`
 from the peer is accepted and not enforced. Response header fields
 are encoded without Huffman.
