@@ -4,7 +4,7 @@ TLS 1.3 comparison of muro-http against nginx 1.30.7 and
 h2o 2.3.0-DEV, 3 December 2026. The headline is multiplexed
 HTTP/2: the checked book server (`c/muro-hello-book-tls`)
 reaches 709,590 req/s at `-m 100`, 2.85× nginx and 2.70× h2o.
-Handwritten C (`c/muro-hello-tls`) stays within 1–2% of the
+Handwritten C (`c/muro-hello-tls`) stays within 3% of the
 book path across the matrix.
 
 The older loopback HTTP/1.1 (no TLS) comparison, measured
@@ -108,7 +108,7 @@ nginx leads this single-stream case by a small margin
 
 ## Notes
 
-The checked book path and handwritten C stayed within 1–2% of
+The checked book path and handwritten C stayed within 3% of
 each other across the whole matrix. The multiplexed HTTP/2
 modes (`-m 32` and `-m 100`) are where muro-http pulls ahead
 of nginx and h2o. Single-stream HTTP/2 and TLS HTTP/1.1 are
