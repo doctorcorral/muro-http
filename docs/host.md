@@ -443,6 +443,16 @@ The idle deadline sends `GOAWAY` `NO_ERROR`. A peer `GOAWAY`
 refuses new streams. Plaintext bytes that look like a preface stay
 on the HTTP/1.1 path.
 
+`make c-h2spec` runs [h2spec](https://github.com/summerwind/h2spec)
+2.6.0 against `c/muro-hello-tls` and `c/muro-hello-book-tls`, first
+the default suite and then `--strict`. `c/h2spec.sh` makes a
+throwaway certificate, starts each server on an ephemeral port, and
+fails unless every case passes. Both servers pass all 146 default
+cases and all 147 strict cases. The target is not part of
+`make c-check`, because it needs h2spec on `PATH` (or `H2SPEC`) and
+the openssl CLI. `H2SPEC_TIMEOUT` sets the per-case timeout in
+seconds (default 2).
+
 ## Limits
 
 - The core binds one IPv4 address. The default is `127.0.0.1`.

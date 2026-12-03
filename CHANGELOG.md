@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Add `make c-h2spec` and `c/h2spec.sh`. They run h2spec 2.6.0
+  over TLS against `c/muro-hello-tls` and `c/muro-hello-book-tls`,
+  the default suite and then `--strict`, with a throwaway
+  certificate and an ephemeral port, and fail unless every case
+  passes. Both servers pass all 146 default cases and all 147
+  strict cases, including under ASan and UBSan. The target needs
+  h2spec on `PATH` (or `H2SPEC`) and is not part of `make c-check`.
 - Serve HTTP/2 on the C host when TLS ALPN selects `h2`.
   `c/host_tls.c` advertises `h2` and then `http/1.1`. The handshake
   finishes with `SSL_accept` before application data is read.
