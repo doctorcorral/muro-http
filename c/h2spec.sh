@@ -29,11 +29,17 @@ cleanup() {
   fi
   rm -rf "$dir"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
   -nodes -days 1 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
-  -keyout "$dir/server.key" -out "$dir/server.pem" >/dev/null 2>&1
+  -keyout "$dir/server.key" -out "$dir/server.pem" >"$dir/openssl.out" 2>&1; then
+  echo "h2spec: openssl failed to make a test certificate" >&2
+  cat "$dir/openssl.out" >&2
+  exit 1
+fi
 
 status=0
 for bin in "$@"; do
