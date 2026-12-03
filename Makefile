@@ -5,7 +5,7 @@ CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generate
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check
+.PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
 
 # HTTPS is opt-in for the link: only the -tls targets compile
 # c/host_tls.c and link OpenSSL. Plain binaries do not. c-check builds
@@ -299,6 +299,12 @@ c-conformance-tls: c/muro-hello-tls c/muro-hello-book-tls
 c-sanitize-tls:
 	$(MAKE) clean
 	$(MAKE) c-tls-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
+
+# h2spec 2.6.0 (default suite, then --strict) against both -tls
+# servers. Not part of c-check: it needs h2spec on PATH (or H2SPEC)
+# and the openssl CLI.
+c-h2spec: c/muro-hello-tls c/muro-hello-book-tls
+	sh c/h2spec.sh c/muro-hello-tls c/muro-hello-book-tls
 
 c-conformance: c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello

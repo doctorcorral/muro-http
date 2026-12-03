@@ -153,6 +153,7 @@ run is the C host.
 make c-check          # C drivers, and c/test_h2_tls.py (needs OpenSSL)
 make c-conformance
 make c-tls-check      # needs OpenSSL and the openssl CLI
+make c-h2spec         # h2spec 2.6.0 on PATH and the openssl CLI
 ```
 
 `make c-check` compiles with `-Wall -Wextra -Werror -std=c11 -O2`
@@ -164,7 +165,10 @@ ALPN fallback to HTTP/1.1. `make c-conformance` runs
 runs `c/test_tls.py` on both `-tls` servers with a throwaway
 self-signed certificate: HTTPS and ALPN cases, then the same
 conformance suite over HTTPS and over plain HTTP on that binary.
-`make c-sanitize-tls` runs it under ASan and UBSan. Book type-checking,
+`make c-sanitize-tls` runs it under ASan and UBSan. `make c-h2spec`
+runs h2spec, the default suite and then `--strict`, on both `-tls`
+servers. It needs h2spec on `PATH` (or `H2SPEC`) and the openssl CLI.
+Book type-checking,
 emit comparison, and `mix test` are in
 [docs/check.md](docs/check.md).
 
