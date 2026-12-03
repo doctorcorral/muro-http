@@ -12,18 +12,20 @@ timeout, the connection cap (1 through 1024 per worker), a log-name
 prefix, and a worker count (1 through 64, default 1).
 It does not carry a database path or a JWT key.
 `muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
-a max body of 8388608, a drain of 1000 ms, and 1 worker.
+a max body of 8388608, a drain of 1000 ms, 1 worker, and an HTTP/2
+concurrent stream limit of 100.
 `muro_http_config_env` reads `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 `MURO_HTTP_IDLE_MS`, `MURO_HTTP_MAX_CONNECTIONS`,
 `MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
-and `MURO_HTTP_WAIT`.
+`MURO_HTTP_H2_MAX_STREAMS`, and `MURO_HTTP_WAIT`.
 `muro_http_config_arg` consumes `--bind`, `--port`, `--idle-ms`,
 `--max-connections`, `--max-body`, `--drain-ms`, `--workers`,
-`--wait`, and `--help`. A
+`--h2-max-streams`, `--wait`, and `--help`. A
 bind host longer than 15 characters, or one `inet_pton` rejects,
 makes `muro_http_serve` return -2. A connection cap outside
 1..1024, a worker count outside 1..64, more than one worker on
-port 0, a negative max body or drain time, a wait name this OS
+port 0, a negative max body or drain time, an `h2_max_streams`
+outside 0..256 (0 is the default of 100), a wait name this OS
 cannot open, or a listen failure, returns -1. SIGINT and SIGTERM
 drain and return 0. Every successful listen prints
 `listening <host> <port>`, including port 0. More than one worker
@@ -401,7 +403,7 @@ body in `req->body`) and copies the response out before
 `close_after` does not close the HTTP/2 connection.
 
 The server's first flight is a non-ACK `SETTINGS` (header table
-4096, push disabled, 32 concurrent streams, initial window 65535,
+4096, push disabled, `h2_max_streams` concurrent streams (default 100, 1 through 256, set with `--h2-max-streams`), initial window 65535,
 max frame 16384). After a valid preface it adds a connection
 `WINDOW_UPDATE` of 1048576 octets. Client `SETTINGS` is acked.
 `SETTINGS_INITIAL_WINDOW_SIZE` adjusts every existing stream send
@@ -432,7 +434,7 @@ stream id accepted on `HEADERS`) and the book's code, then the host
 closes after those bytes are written. A stream error sends
 `RST_STREAM` and the connection stays up. A bad preface is
 `GOAWAY` `PROTOCOL_ERROR` after the initial `SETTINGS`. More than
-32 open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
+`h2_max_streams` open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
 block is trailers and must carry `END_STREAM`; without it the
 stream is `RST_STREAM` `PROTOCOL_ERROR` and later `DATA` is not
 the request body. `HEADERS` on a non-zero even stream id is

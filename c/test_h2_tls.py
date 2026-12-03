@@ -18,6 +18,7 @@ import tempfile
 import time
 
 HOST = "127.0.0.1"
+DEFAULT_STREAMS = 100
 PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
 # RFC 7541 Appendix A. Index 0 is unused.
@@ -304,6 +305,7 @@ class H2:
         self.goaway = None
         self.settings_ack = False
         self.saw_settings = False
+        self.server_settings = {}
         self.pings = []
 
     def stream(self, sid):
@@ -346,6 +348,9 @@ class H2:
                 self.settings_ack = True
             else:
                 self.saw_settings = True
+                for o in range(0, len(payload) - 5, 6):
+                    ident = int.from_bytes(payload[o : o + 2], "big")
+                    self.server_settings[ident] = int.from_bytes(payload[o + 2 : o + 6], "big")
             return
         if ty == 6:
             self.pings.append((flags, payload))
@@ -438,10 +443,12 @@ def clean_env():
 
 
 class Srv:
-    def __init__(self, binary, args):
+    def __init__(self, binary, args, env=None):
+        full = clean_env()
+        full.update(env or {})
         self.proc = subprocess.Popen(
             [binary, "--bind", HOST, "--port", "0", "--drain-ms", "300", "--idle-ms", "5000"] + args,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=full,
         )
         line = self.proc.stdout.readline().decode("ascii", "replace").strip()
         if not line.startswith("listening "):
@@ -733,12 +740,12 @@ def test_continuation_undefined_flags(port):
 def test_discard_hpack(port):
     """A refused block that indexes incrementally still updates HPACK.
 
-    Thirty-two open streams make stream 65 REFUSED_STREAM. Its block
-    inserts four dynamic entries. After those streams are reset, stream
-    67 addresses the entries by index.
+    A hundred open streams, the default limit, make stream 201
+    REFUSED_STREAM. Its block inserts four dynamic entries. After those
+    streams are reset, stream 203 addresses the entries by index.
     """
     parts = []
-    for i in range(32):
+    for i in range(DEFAULT_STREAMS):
         parts.append(headers(1 + 2 * i, req_block(2, b"/"), end_stream=False))
     inserted = (
         enc_lit(2, b"GET", True)
@@ -746,22 +753,22 @@ def test_discard_hpack(port):
         + enc_lit(1, b"127.0.0.1", True)
         + enc_lit(4, b"/", True)
     )
-    parts.append(headers(65, inserted, end_stream=True))
-    for i in range(32):
+    parts.append(headers(2 * DEFAULT_STREAMS + 1, inserted, end_stream=True))
+    for i in range(DEFAULT_STREAMS):
         parts.append(rst_frame(1 + 2 * i, 8))
     reused = enc_indexed(65) + enc_indexed(64) + enc_indexed(63) + enc_indexed(62)
-    parts.append(headers(67, reused, end_stream=True))
+    parts.append(headers(2 * DEFAULT_STREAMS + 3, reused, end_stream=True))
     conn = open_h2(port, b"".join(parts))
     try:
         def ready():
-            bad = conn.streams.get(65) or {}
-            good = conn.streams.get(67) or {}
+            bad = conn.streams.get(2 * DEFAULT_STREAMS + 1) or {}
+            good = conn.streams.get(2 * DEFAULT_STREAMS + 3) or {}
             return bad.get("rst") == 7 and good.get("end") and good.get("headers")
 
         if not conn.until(ready, 5):
-            st = conn.streams.get(65) or {}
-            raise Fail("rst65 %s goaway %s streams %d" % (st.get("rst"), conn.goaway, len(conn.streams)))
-        expect_response(conn, 67, 200, b"hello\n")
+            st = conn.streams.get(2 * DEFAULT_STREAMS + 1) or {}
+            raise Fail("rst %s goaway %s streams %d" % (st.get("rst"), conn.goaway, len(conn.streams)))
+        expect_response(conn, 2 * DEFAULT_STREAMS + 3, 200, b"hello\n")
         if conn.goaway:
             raise Fail("goaway %s" % (conn.goaway,))
     finally:
@@ -864,9 +871,14 @@ def test_body_over_max(tls_bin, cert, key):
             raise Fail(bad)
 
 
-def test_max_concurrent(port):
+def test_max_concurrent(port, limit=DEFAULT_STREAMS):
+    """limit streams in one burst are served; stream limit+1 is refused.
+
+    The server also advertises SETTINGS_MAX_CONCURRENT_STREAMS = limit.
+    """
+    total = limit + 1
     parts = []
-    for i in range(33):
+    for i in range(total):
         sid = 1 + 2 * i
         parts.append(headers(sid, req_block(2, b"/"), end_stream=True))
     conn = open_h2(port, b"".join(parts))
@@ -874,20 +886,68 @@ def test_max_concurrent(port):
         def ready():
             rst = [sid for sid, st in conn.streams.items() if st["rst"] is not None]
             done = [sid for sid, st in conn.streams.items() if st["end"] and st["headers"]]
-            return len(rst) + len(done) >= 33
+            return len(rst) + len(done) >= total
 
-        if not conn.until(ready, 5):
+        if not conn.until(ready, 10):
             raise Fail("streams %d goaway %s" % (len(conn.streams), conn.goaway))
+        advertised = conn.server_settings.get(3)
+        if advertised != limit:
+            raise Fail("advertised %s want %d" % (advertised, limit))
         refused = [sid for sid, st in conn.streams.items() if st["rst"] == 7]
         ok = [sid for sid, st in conn.streams.items() if status_of(st) == 200 and st["data"] == b"hello\n"]
-        if refused != [65]:
+        if refused != [2 * limit + 1]:
             raise Fail("refused %s ok %d goaway %s" % (refused, len(ok), conn.goaway))
-        if len(ok) != 32:
-            raise Fail("ok %d" % len(ok))
+        if len(ok) != limit:
+            raise Fail("ok %d want %d" % (len(ok), limit))
         if conn.goaway:
             raise Fail("goaway %s" % (conn.goaway,))
+        # The burst is answered, so every slot is free again.
+        sid = 2 * limit + 3
+        conn.send(headers(sid, req_block(2, b"/"), end_stream=True))
+        expect_response(conn, sid, 200, b"hello\n")
+        if conn.goaway:
+            raise Fail("goaway after reuse %s" % (conn.goaway,))
     finally:
         conn.s.close()
+
+
+def test_max_concurrent_flag(tls_bin, cert, key, limit, flag="--h2-max-streams", env=None):
+    args = ["--tls-cert", cert, "--tls-key", key]
+    if flag:
+        args += [flag, str(limit)]
+    srv = Srv(tls_bin, args, env)
+    try:
+        test_max_concurrent(srv.port, limit)
+    finally:
+        srv.stop()
+        bad = srv.fault()
+        if bad and sys.exc_info()[0] is None:
+            raise Fail(bad)
+
+
+def test_max_concurrent_bad_flag(tls_bin, cert, key, args):
+    """A value outside 1..256, or junk, is a usage error before listen."""
+    p = subprocess.run(
+        [tls_bin, "--bind", HOST, "--port", "0", "--tls-cert", cert, "--tls-key", key] + args,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=clean_env(), timeout=10,
+    )
+    if p.returncode == 0 or p.stdout.startswith(b"listening"):
+        raise Fail("%r accepted: exit %s" % (args, p.returncode))
+    if b"h2-max-streams" not in p.stderr and b"H2_MAX_STREAMS" not in p.stderr:
+        raise Fail("%r: no diagnostic: %r" % (args, p.stderr))
+
+
+def test_max_concurrent_bad_env(tls_bin, cert, key, value):
+    env = clean_env()
+    env["MURO_HTTP_H2_MAX_STREAMS"] = value
+    p = subprocess.run(
+        [tls_bin, "--bind", HOST, "--port", "0", "--tls-cert", cert, "--tls-key", key],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=10,
+    )
+    if p.returncode == 0 or p.stdout.startswith(b"listening"):
+        raise Fail("env %r accepted: exit %s" % (value, p.returncode))
+    if b"H2_MAX_STREAMS" not in p.stderr:
+        raise Fail("env %r: no diagnostic: %r" % (value, p.stderr))
 
 
 def http11_get(sock):
@@ -976,6 +1036,19 @@ def main():
         check("h2-headers-even-sid", lambda: test_headers_even_sid(port))
         check("h2-body-over-max", lambda: test_body_over_max(tls_bin, cert, key))
         check("h2-max-concurrent", lambda: test_max_concurrent(port))
+        for n in (1, 4, 32, 256):
+            check("h2-max-concurrent-flag-%d" % n,
+                  lambda n=n: test_max_concurrent_flag(tls_bin, cert, key, n))
+        check("h2-max-concurrent-env",
+              lambda: test_max_concurrent_flag(tls_bin, cert, key, 7, None, {"MURO_HTTP_H2_MAX_STREAMS": "7"}))
+        for bad in ("0", "257", "-1", "abc", "", "1.5"):
+            check("h2-max-concurrent-bad-flag-%r" % bad,
+                  lambda bad=bad: test_max_concurrent_bad_flag(tls_bin, cert, key, ["--h2-max-streams", bad]))
+        check("h2-max-concurrent-missing-value",
+              lambda: test_max_concurrent_bad_flag(tls_bin, cert, key, ["--h2-max-streams"]))
+        for bad in ("0", "257", "abc"):
+            check("h2-max-concurrent-bad-env-%s" % bad,
+                  lambda bad=bad: test_max_concurrent_bad_env(tls_bin, cert, key, bad))
         check("alpn-http/1.1", lambda: test_alpn_http11(port))
         check("alpn-none", lambda: test_alpn_none(port))
         if plain_bin:

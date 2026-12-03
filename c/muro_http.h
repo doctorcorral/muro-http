@@ -151,6 +151,11 @@ typedef struct MuroHttpConfig {
   int workers;  /* 1..64 processes. Default 1. max_conn is per worker. */
   const char *tls_cert; /* PEM chain. --tls-cert or MURO_HTTP_TLS_CERT. */
   const char *tls_key;  /* PEM key. --tls-key or MURO_HTTP_TLS_KEY. */
+  /* HTTP/2 SETTINGS_MAX_CONCURRENT_STREAMS, advertised and enforced
+     per connection. 1..256. 0 is 100, the config_init default.
+     --h2-max-streams or MURO_HTTP_H2_MAX_STREAMS. Only a -tls build
+     serves HTTP/2. serve returns -1 outside 0..256. */
+  int h2_max_streams;
   /* NULL is plain TCP. muro_http_tls_attach (c/host_tls.h) sets TLS.
      serve returns -1 when tls_cert or tls_key is set and this is
      NULL: the binary was built without TLS. */
@@ -168,8 +173,9 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
 
 /* 0 after SIGINT or SIGTERM, once in-flight requests have finished
    or drain_ms has passed. -1 if listen or setup fails, if max_conn
-   is outside 1..1024, if workers is outside 1..64, if workers is
-   above 1 and the port is 0, or if max_body or drain_ms is negative.
+   is outside 1..1024, if workers is outside 1..64, if h2_max_streams
+   is outside 0..256, if workers is above 1 and the port is 0, or if
+   max_body or drain_ms is negative.
    -2 if the bind host is empty or not an IPv4 address. Every
    successful listen prints "listening <host> <port>", including
    port 0. workers above 1 prints one line per listening socket.

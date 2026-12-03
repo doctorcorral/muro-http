@@ -91,8 +91,11 @@ file that does not load, or a key that does not match, exits 2
 before listening. TLS 1.2 is the minimum. ALPN prefers `h2` and
 also offers `http/1.1`. A connection that selects `h2` is served
 HTTP/2 by `c/host_h2.c`, which calls the emitted `h2`, `hpack`, and
-`h2sem` books. A client that offers only `http/1.1`, or no ALPN, is
-served HTTP/1.1. A client that offers ALPN and shares neither id
+`h2sem` books. `--h2-max-streams N` (or `MURO_HTTP_H2_MAX_STREAMS`)
+sets the `SETTINGS_MAX_CONCURRENT_STREAMS` the server advertises and
+enforces, 1 through 256; the default is 100, and a stream past the
+limit gets `REFUSED_STREAM`. A client that offers only `http/1.1`, or
+no ALPN, is served HTTP/1.1. A client that offers ALPN and shares neither id
 gets `no_application_protocol`. A plain HTTP request or other junk
 on the TLS port fails
 the handshake and is closed. Without the TLS flags a `-tls` binary

@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- The HTTP/2 concurrent stream limit is configurable and defaults to
+  100 (it was a fixed 32). `--h2-max-streams N` and
+  `MURO_HTTP_H2_MAX_STREAMS` take 1 through 256, and
+  `MuroHttpConfig.h2_max_streams` carries it (`muro_http_config_init`
+  sets 100; 0 also means 100; a value outside 0..256 makes
+  `muro_http_serve` return -1). Both `c/muro-hello-tls` and
+  `c/muro-hello-book-tls` advertise it in
+  `SETTINGS_MAX_CONCURRENT_STREAMS` and refuse the stream past it with
+  `RST_STREAM` `REFUSED_STREAM`, because both share `c/host_h2.c`. The
+  stream table is now a pointer table of twice the limit (at least 64
+  slots) filled on first use, so an idle HTTP/2 connection no longer
+  carries room for 64 streams. `host_h2_new` takes the limit as a
+  fourth argument. The books are unchanged.
+  `c/test_h2_host.c` checks the advertised value (default, 1, 4, 100,
+  256), the range, and the refused stream at the cap for 1, 4, 32, 100,
+  and 256, then that a later stream is served. `c/test_workers.c` and
+  `c/test_serve.c` check the flag, the environment variable, and the
+  refused values. `c/test_h2_tls.py` runs the default (101 streams, the
+  101st refused), `--h2-max-streams` 1, 4, 32, and 256,
+  `MURO_HTTP_H2_MAX_STREAMS`, and the bad flag and environment values.
+
 ## 0.2.0 — 2026-12-03
 
 - Release `0.2.0`. The library version is `0.2.0`.
