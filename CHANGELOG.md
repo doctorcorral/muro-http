@@ -19,6 +19,24 @@
   of `make c-check` and `make c-sanitize`) compares the emitted C with
   an independent C reference on hand vectors, boundary sweeps, and
   over a million seeded random cases. See `docs/h2sem.md`.
+- Add a checked HPACK book, `priv/muro/http2/hpack.muro` (RFC 7541): the
+  prefixed integer with a value limit of 2^32-1 and a cap of five
+  continuation octets, the 61-entry static table, the Huffman code with
+  the strict section 5.2 padding and EOS rules, the five header field
+  representations with index 0, out-of-range index, and size update
+  ordering and limit errors, string literal framing, and the dynamic
+  table accounting and ring helpers of sections 4.1 and 4.4. Emitted to
+  `c/generated/hpack.{c,h}`, `lib/muro_http/hpack.ex`, and
+  `test/hpack_test.exs`. The book proves the representation tag
+  partition, the size-update and field rules, and the entry overhead and
+  eviction lemmas, and `c/test_hpack.c` (`make c-hpack-check`, part of
+  `make c-check` and `make c-sanitize`) decodes every RFC 7541 Appendix C
+  header block, raw and Huffman, with a ring table and compares
+  integers and Huffman against an independent reference on exhaustive
+  and seeded random sweeps, with no allocation on the decode and encode
+  paths. HTTP/2 flow control, the C host, and ALPN `h2` wiring are not
+  part of this slice. The HTTP/1.1 books and the TLS transport are
+  unchanged.
 - Add the first slice of a checked HTTP/2 book, `priv/muro/http2/h2.muro`
   (RFC 9113): the connection preface, the frame header decode and
   encode with the reserved bit and the 24-bit and 31-bit limits, the

@@ -39,6 +39,11 @@ the emit of `priv/muro/http2/h2.muro`. It needs no host, socket, or
 OpenSSL, and it is part of `make c-check` and `make c-sanitize`. See
 [http2.md](http2.md).
 
+`make c-hpack-check` builds and runs `c/test_hpack` on
+`c/generated/hpack.c`, the emit of `priv/muro/http2/hpack.muro`. It
+needs no host, socket, or OpenSSL, and it is part of `make c-check` and
+`make c-sanitize`. See [hpack.md](hpack.md).
+
 `make c-h2sem-check` builds and runs `c/test_h2sem` on
 `c/generated/h2sem.c`, the emit of `priv/muro/http2/h2sem.muro`. It
 compares the flow-control windows and the field rules with an
