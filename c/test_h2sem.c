@@ -1,0 +1,650 @@
+/* Test the HTTP/2 flow-control and field-semantics object emitted from
+   priv/muro/http2/h2sem.muro (c/generated/h2sem.c).
+
+   The book's own equations are closed cases. This file checks the same
+   object against a second statement of RFC 9113 §5.2, §6.9, and §8
+   written here in plain C (ref_update, ref_sendable, ref_send,
+   ref_recv, ref_initial, ref_field, ref_end, ref_data, ref_finish), on
+   hand vectors for every rule, boundary sweeps, and a seeded random
+   sweep of more than a million cases. Nothing here calls the book's
+   own rule functions to make an expected value. Results are read only
+   through the book's getters (winClass, acctConn, hsFault, ...). The
+   paths a host calls must leave muro_http_allocs() at zero. */
+#include "h2sem.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned long checks;
+static int failures;
+
+#define CHECK(cond, ...)                                                  \
+  do {                                                                    \
+    checks++;                                                             \
+    if (!(cond)) {                                                        \
+      failures++;                                                         \
+      if (failures <= 40) {                                               \
+        fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);              \
+        fprintf(stderr, __VA_ARGS__);                                     \
+        fputc('\n', stderr);                                              \
+      }                                                                   \
+    }                                                                     \
+  } while (0)
+
+/* RFC 9113 §6.9.1 and §7. */
+#define MAXW 2147483647LL
+#define MINW (-2147483647LL - 1)
+#define E_NONE 0
+#define E_PROTO 1
+#define E_FLOW 3
+/* Class words of the book. */
+#define C_OK 0
+#define C_BLOCKED 1
+#define C_STREAM 2
+#define C_CONN 3
+/* Fault words of the book. */
+enum {
+  F_OK, F_NAME_EMPTY, F_NAME_CHAR, F_VALUE_CHAR, F_VALUE_SPACE, F_PSEUDO_LATE,
+  F_PSEUDO_TRAILER, F_PSEUDO_UNKNOWN, F_PSEUDO_ROLE, F_PSEUDO_DUP, F_CONN_HEADER,
+  F_TE, F_LENGTH_BAD, F_LENGTH_CONFLICT, F_PSEUDO_MISSING, F_STATUS_BAD,
+  F_PATH_BAD, F_CONNECT_BAD, F_LENGTH_OVER, F_LENGTH_SHORT
+};
+enum { REQ, RESP, TRAIL };
+
+/* ---- seeded generator ------------------------------------------------ */
+
+static uint64_t rng = 0x9e3779b97f4a7c15ULL;
+static uint64_t next64(void) {
+  rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+  return rng;
+}
+static uint64_t below(uint64_t n) { return n ? next64() % n : 0; }
+
+/* ---- reference: flow control ------------------------------------------ */
+
+typedef struct { int cls, code; int64_t val; } RWin;
+typedef struct { int cls, code; int64_t conn, stream; } RAcct;
+
+static RWin ref_update(uint64_t sid, int64_t w, uint64_t incr) {
+  RWin r = { C_OK, E_NONE, w };
+  int scope = sid == 0 ? C_CONN : C_STREAM;
+  int64_t inc = (int64_t)(incr & 0x7fffffffu);
+  if (inc == 0) { r.cls = scope; r.code = E_PROTO; return r; }
+  if (w + inc > MAXW) { r.cls = scope; r.code = E_FLOW; return r; }
+  r.val = w + inc;
+  return r;
+}
+
+static uint64_t ref_sendable(int64_t c, int64_t s, uint64_t mf) {
+  if (c <= 0 || s <= 0) return 0;
+  uint64_t m = (uint64_t)(c < s ? c : s);
+  return m < mf ? m : mf;
+}
+
+static RAcct ref_send(int64_t c, int64_t s, uint64_t mf, uint64_t len) {
+  RAcct r = { C_OK, E_NONE, c, s };
+  if (len == 0) return r;
+  if (len > ref_sendable(c, s, mf)) { r.cls = C_BLOCKED; return r; }
+  r.conn = c - (int64_t)len; r.stream = s - (int64_t)len;
+  return r;
+}
+
+static int ref_exceeds(int64_t w, uint64_t len) {
+  if (len == 0) return 0;
+  if (w < 0) return 1;
+  return len > (uint64_t)w;
+}
+
+static RAcct ref_recv(int64_t c, int64_t s, uint64_t len) {
+  RAcct r = { C_OK, E_NONE, c, s };
+  if (ref_exceeds(c, len)) { r.cls = C_CONN; r.code = E_FLOW; return r; }
+  if (ref_exceeds(s, len)) { r.cls = C_STREAM; r.code = E_FLOW; r.conn = c - (int64_t)len; return r; }
+  r.conn = c - (int64_t)len; r.stream = s - (int64_t)len;
+  return r;
+}
+
+static RWin ref_initial(uint64_t old, uint64_t nw, int64_t w) {
+  RWin r = { C_CONN, E_FLOW, w };
+  if (nw > (uint64_t)MAXW) return r;
+  int64_t moved = w + ((int64_t)nw - (int64_t)old);
+  if (moved > MAXW || moved < MINW) return r;
+  r.cls = C_OK; r.code = E_NONE; r.val = moved;
+  return r;
+}
+
+/* ---- the book, through its getters ------------------------------------- */
+
+static RWin book_update(uint64_t sid, int64_t w, uint64_t incr) {
+  h2sem_Win v = h2sem_windowUpdate(sid, w, incr);
+  RWin r = { (int)h2sem_winClass(v), (int)h2sem_winCode(v), h2sem_winValue(v) };
+  return r;
+}
+static RWin book_initial(uint64_t old, uint64_t nw, int64_t w) {
+  h2sem_Win v = h2sem_initialUpdate(old, nw, w);
+  RWin r = { (int)h2sem_winClass(v), (int)h2sem_winCode(v), h2sem_winValue(v) };
+  return r;
+}
+static RAcct book_acct(h2sem_Acct a) {
+  RAcct r = { (int)h2sem_acctClass(a), (int)h2sem_acctCode(a), h2sem_acctConn(a), h2sem_acctStream(a) };
+  return r;
+}
+static int win_eq(RWin a, RWin b) { return a.cls == b.cls && a.code == b.code && a.val == b.val; }
+static int acct_eq(RAcct a, RAcct b) {
+  return a.cls == b.cls && a.code == b.code && a.conn == b.conn && a.stream == b.stream;
+}
+
+static void check_update(uint64_t sid, int64_t w, uint64_t incr) {
+  RWin b = book_update(sid, w, incr), r = ref_update(sid, w, incr);
+  CHECK(win_eq(b, r), "windowUpdate(%llu, %lld, %llu): got %d/%d/%lld want %d/%d/%lld",
+        (unsigned long long)sid, (long long)w, (unsigned long long)incr, b.cls, b.code,
+        (long long)b.val, r.cls, r.code, (long long)r.val);
+}
+static void check_initial(uint64_t old, uint64_t nw, int64_t w) {
+  RWin b = book_initial(old, nw, w), r = ref_initial(old, nw, w);
+  CHECK(win_eq(b, r), "initialUpdate(%llu, %llu, %lld): got %d/%d/%lld want %d/%d/%lld",
+        (unsigned long long)old, (unsigned long long)nw, (long long)w, b.cls, b.code,
+        (long long)b.val, r.cls, r.code, (long long)r.val);
+}
+static void check_sendable(int64_t c, int64_t s, uint64_t mf) {
+  uint64_t b = h2sem_sendable(c, s, mf), r = ref_sendable(c, s, mf);
+  CHECK(b == r, "sendable(%lld, %lld, %llu) = %llu, want %llu", (long long)c, (long long)s,
+        (unsigned long long)mf, (unsigned long long)b, (unsigned long long)r);
+  /* The properties on their own: never above maxFrame, never above a
+     positive window, and 0 at a window that is not positive. */
+  CHECK(b <= mf, "sendable above maxFrame");
+  if (c > 0) CHECK(b <= (uint64_t)c, "sendable above the connection window");
+  if (s > 0) CHECK(b <= (uint64_t)s, "sendable above the stream window");
+  if (c <= 0 || s <= 0) CHECK(b == 0, "sendable not 0 at a blocked window");
+}
+static void check_send(int64_t c, int64_t s, uint64_t mf, uint64_t len) {
+  RAcct b = book_acct(h2sem_dataSend(c, s, mf, len)), r = ref_send(c, s, mf, len);
+  CHECK(acct_eq(b, r), "dataSend(%lld, %lld, %llu, %llu): got %d/%lld/%lld want %d/%lld/%lld",
+        (long long)c, (long long)s, (unsigned long long)mf, (unsigned long long)len, b.cls,
+        (long long)b.conn, (long long)b.stream, r.cls, (long long)r.conn, (long long)r.stream);
+}
+static void check_recv(int64_t c, int64_t s, uint64_t len) {
+  RAcct b = book_acct(h2sem_dataRecv(c, s, len)), r = ref_recv(c, s, len);
+  CHECK(acct_eq(b, r), "dataRecv(%lld, %lld, %llu): got %d/%d/%lld/%lld want %d/%d/%lld/%lld",
+        (long long)c, (long long)s, (unsigned long long)len, b.cls, b.code, (long long)b.conn,
+        (long long)b.stream, r.cls, r.code, (long long)r.conn, (long long)r.stream);
+}
+
+static void expect_update(uint64_t sid, int64_t w, uint64_t incr, int cls, int code, int64_t val,
+                          const char *what) {
+  RWin b = book_update(sid, w, incr);
+  CHECK(b.cls == cls && b.code == code && b.val == val, "%s: got %d/%d/%lld", what, b.cls, b.code,
+        (long long)b.val);
+}
+
+static void test_flow_hand(void) {
+  /* §6.9: increment 0 is PROTOCOL_ERROR, connection on 0, stream else. */
+  expect_update(0, 65535, 0, C_CONN, E_PROTO, 65535, "zero increment on stream 0");
+  expect_update(1, 65535, 0, C_STREAM, E_PROTO, 65535, "zero increment on stream 1");
+  expect_update(0, 10, 0x80000000u, C_CONN, E_PROTO, 10, "reserved bit only");
+  expect_update(9, -5, 0x80000000u, C_STREAM, E_PROTO, -5, "reserved bit only, negative window");
+  /* §6.9.1: past 2^31-1 is FLOW_CONTROL_ERROR. */
+  expect_update(0, MAXW, 1, C_CONN, E_FLOW, MAXW, "connection overflow");
+  expect_update(3, MAXW, 1, C_STREAM, E_FLOW, MAXW, "stream overflow");
+  expect_update(3, 1, 0x7fffffff, C_STREAM, E_FLOW, 1, "max increment on 1");
+  expect_update(3, 0, 0x7fffffff, C_OK, E_NONE, MAXW, "max increment on 0");
+  expect_update(0, MAXW - 1, 1, C_OK, E_NONE, MAXW, "up to the maximum");
+  expect_update(1, 5, 0x80000001u, C_OK, E_NONE, 6, "reserved bit ignored");
+  expect_update(1, -100, 50, C_OK, E_NONE, -50, "negative window rises");
+  expect_update(1, MINW, 0x7fffffff, C_OK, E_NONE, -1, "minimum window");
+  /* sendable. */
+  CHECK(h2sem_sendable(100, 70000, 16384) == 100, "sendable connection least");
+  CHECK(h2sem_sendable(70000, 200, 16384) == 200, "sendable stream least");
+  CHECK(h2sem_sendable(65535, 65535, 16384) == 16384, "sendable frame least");
+  CHECK(h2sem_sendable(0, 65535, 16384) == 0, "sendable connection 0");
+  CHECK(h2sem_sendable(65535, -1, 16384) == 0, "sendable stream negative");
+  /* DATA sent. */
+  RAcct a = book_acct(h2sem_dataSend(-3, -4, 16384, 0));
+  CHECK(a.cls == C_OK && a.conn == -3 && a.stream == -4, "empty DATA at negative windows");
+  a = book_acct(h2sem_dataSend(65535, 1000, 16384, 1001));
+  CHECK(a.cls == C_BLOCKED && a.conn == 65535 && a.stream == 1000, "send past the stream window");
+  a = book_acct(h2sem_dataSend(65535, 1000, 16384, 1000));
+  CHECK(a.cls == C_OK && a.conn == 64535 && a.stream == 0, "send the whole stream window");
+  /* DATA received. */
+  a = book_acct(h2sem_dataRecv(100, 1000, 101));
+  CHECK(a.cls == C_CONN && a.code == E_FLOW && a.conn == 100 && a.stream == 1000, "recv over connection");
+  a = book_acct(h2sem_dataRecv(1000, 100, 101));
+  CHECK(a.cls == C_STREAM && a.code == E_FLOW && a.conn == 899 && a.stream == 100, "recv over stream");
+  a = book_acct(h2sem_dataRecv(1000, -5, 1));
+  CHECK(a.cls == C_STREAM && a.code == E_FLOW, "recv on a negative stream window");
+  a = book_acct(h2sem_dataRecv(-1, -2, 0));
+  CHECK(a.cls == C_OK && a.conn == -1 && a.stream == -2, "empty DATA received at negative windows");
+  /* §6.9.2. */
+  RWin w = book_initial(65535, 0, 100);
+  CHECK(w.cls == C_OK && w.val == -65435, "initial window shrink goes negative");
+  w = book_initial(65535, 2147483648u, 0);
+  CHECK(w.cls == C_CONN && w.code == E_FLOW && w.val == 0, "initial window too big");
+  w = book_initial(65535, MAXW, 65536);
+  CHECK(w.cls == C_CONN && w.code == E_FLOW && w.val == 65536, "initial window pushes past max");
+  w = book_initial(65535, MAXW, 65535);
+  CHECK(w.cls == C_OK && w.val == MAXW, "initial window to max");
+  CHECK(h2sem_winValue(h2sem_initialUpdate(65535, 65535, 7)) == 7, "unchanged setting");
+  /* The result stays in [-2^31, 2^31-1]. initialUpdate(2, 0,
+     -2147483647) would become -2147483649 without the lower bound. */
+  w = book_initial(2, 0, -2147483647LL);
+  CHECK(w.cls == C_CONN && w.code == E_FLOW && w.val == -2147483647LL,
+        "initial window under min");
+  w = book_initial(1, 0, -2147483647LL);
+  CHECK(w.cls == C_OK && w.val == MINW, "initial window to min");
+  w = book_initial(0, 0, -2147483647LL);
+  CHECK(w.cls == C_OK && w.val == -2147483647LL, "initial window at -(2^31-1)");
+  w = book_initial(1, 0, -2147483646LL);
+  CHECK(w.cls == C_OK && w.val == -2147483647LL, "initial window to -(2^31-1)");
+  w = book_initial(1, 0, MINW);
+  CHECK(w.cls == C_CONN && w.code == E_FLOW && w.val == MINW, "initial window from min shrinks under");
+  /* Constants. */
+  CHECK(h2sem_maxWindow() == MAXW && h2sem_minWindow() == MINW && h2sem_defaultWindow() == 65535,
+        "window constants");
+}
+
+static const int64_t edgesW[] = { MINW, MINW + 1, -65535, -2, -1, 0, 1, 2, 16383, 16384, 16385,
+                                  65534, 65535, 65536, MAXW - 65535, MAXW - 2, MAXW - 1, MAXW };
+static const uint64_t edgesI[] = { 0, 1, 2, 16384, 65535, 65536, 0x7ffffffeu, 0x7fffffffu,
+                                   0x80000000u, 0x80000001u, 0xfffffffeu, 0xffffffffu };
+static const uint64_t edgesL[] = { 0, 1, 2, 16383, 16384, 16385, 65535, 65536, 0x7fffffffu,
+                                   0x80000000u, 0xffffffu, 0x1000000u };
+static const uint64_t edgesF[] = { 16384, 16385, 65535, 1048576, 16777215 };
+#define N(a) (sizeof(a) / sizeof((a)[0]))
+
+static void test_flow_edges(void) {
+  for (size_t i = 0; i < N(edgesW); i++)
+    for (size_t j = 0; j < N(edgesI); j++) {
+      check_update(0, edgesW[i], edgesI[j]);
+      check_update(1, edgesW[i], edgesI[j]);
+      check_update(0x7fffffff, edgesW[i], edgesI[j]);
+    }
+  for (size_t i = 0; i < N(edgesW); i++)
+    for (size_t j = 0; j < N(edgesW); j++) {
+      for (size_t k = 0; k < N(edgesF); k++) {
+        check_sendable(edgesW[i], edgesW[j], edgesF[k]);
+        for (size_t l = 0; l < N(edgesL); l++) check_send(edgesW[i], edgesW[j], edgesF[k], edgesL[l]);
+      }
+      for (size_t l = 0; l < N(edgesL); l++) check_recv(edgesW[i], edgesW[j], edgesL[l]);
+    }
+  for (size_t i = 0; i < N(edgesI); i++)
+    for (size_t j = 0; j < N(edgesI); j++)
+      for (size_t k = 0; k < N(edgesW); k++)
+        if (edgesI[i] <= (uint64_t)MAXW) check_initial(edgesI[i], edgesI[j], edgesW[k]);
+}
+
+static int64_t rand_window(void) {
+  switch (below(4)) {
+    case 0: return edgesW[below(N(edgesW))];
+    case 1: return (int64_t)below(70000) - 35000;
+    default: return MINW + (int64_t)below(1ULL << 32);
+  }
+}
+static uint64_t rand_len(void) {
+  switch (below(3)) {
+    case 0: return edgesL[below(N(edgesL))];
+    case 1: return below(70000);
+    default: return below(1ULL << 32);
+  }
+}
+
+static void test_flow_random(void) {
+  for (int i = 0; i < 300000; i++) {
+    uint64_t sid = below(4) == 0 ? 0 : below(1ULL << 31);
+    uint64_t incr = below(3) == 0 ? edgesI[below(N(edgesI))] : (uint64_t)(uint32_t)next64();
+    check_update(sid, rand_window(), incr);
+    int64_t c = rand_window();
+    int64_t s = rand_window();
+    uint64_t mf = below(2) ? edgesF[below(N(edgesF))] : 16384 + below(16777215 - 16384 + 1);
+    check_sendable(c, s, mf);
+    check_send(c, s, mf, rand_len());
+    check_recv(c, s, rand_len());
+    uint64_t old = below(1ULL << 31);
+    uint64_t nw = below(3) ? below(1ULL << 31) : (uint64_t)(uint32_t)next64();
+    int64_t w = rand_window();
+    check_initial(old, nw, w);
+  }
+}
+
+/* ---- reference: field semantics (§8) ----------------------------------- */
+
+typedef struct {
+  int fault;
+  int seen_method, seen_scheme, seen_authority, seen_path, seen_status, seen_regular;
+  int connect, options, http_scheme, path_slash, path_star, authority_nonempty;
+  int has_len;
+  uint64_t len;
+} Ref;
+
+static int eqs(const uint8_t *p, size_t n, const char *lit) {
+  return n == strlen(lit) && memcmp(p, lit, n) == 0;
+}
+static int tchar_lower(uint8_t c) {
+  if (c >= 'a' && c <= 'z') return 1;
+  if (c >= '0' && c <= '9') return 1;
+  return c != 0 && strchr("!#$%&'*+-.^_`|~", c) != NULL;
+}
+
+static void ref_field(Ref *r, int mode, const uint8_t *n, size_t nl, const uint8_t *v, size_t vl) {
+  if (r->fault) return;
+  if (nl == 0) { r->fault = F_NAME_EMPTY; return; }
+  for (size_t i = 0; i < vl; i++)
+    if (v[i] == 0 || v[i] == '\r' || v[i] == '\n') { r->fault = F_VALUE_CHAR; return; }
+  if (vl > 0 && (v[0] == ' ' || v[0] == '\t' || v[vl - 1] == ' ' || v[vl - 1] == '\t')) {
+    r->fault = F_VALUE_SPACE; return;
+  }
+  if (n[0] == ':') {
+    if (mode == TRAIL) { r->fault = F_PSEUDO_TRAILER; return; }
+    if (r->seen_regular) { r->fault = F_PSEUDO_LATE; return; }
+    int *seen;
+    int is_status = 0;
+    if (eqs(n, nl, ":method")) seen = &r->seen_method;
+    else if (eqs(n, nl, ":scheme")) seen = &r->seen_scheme;
+    else if (eqs(n, nl, ":authority")) seen = &r->seen_authority;
+    else if (eqs(n, nl, ":path")) seen = &r->seen_path;
+    else if (eqs(n, nl, ":status")) { seen = &r->seen_status; is_status = 1; }
+    else { r->fault = F_PSEUDO_UNKNOWN; return; }
+    if ((mode == REQ) == is_status) { r->fault = F_PSEUDO_ROLE; return; }
+    if (*seen) { r->fault = F_PSEUDO_DUP; return; }
+    if (is_status) {
+      if (vl != 3 || v[0] < '0' || v[0] > '9' || v[1] < '0' || v[1] > '9' || v[2] < '0' || v[2] > '9') {
+        r->fault = F_STATUS_BAD; return;
+      }
+    }
+    *seen = 1;
+    if (seen == &r->seen_method) { r->connect = eqs(v, vl, "CONNECT"); r->options = eqs(v, vl, "OPTIONS"); }
+    if (seen == &r->seen_scheme) r->http_scheme = eqs(v, vl, "http") || eqs(v, vl, "https");
+    if (seen == &r->seen_authority) r->authority_nonempty = vl > 0;
+    if (seen == &r->seen_path) { r->path_slash = vl > 0 && v[0] == '/'; r->path_star = eqs(v, vl, "*"); }
+    return;
+  }
+  for (size_t i = 0; i < nl; i++)
+    if (!tchar_lower(n[i])) { r->fault = F_NAME_CHAR; return; }
+  r->seen_regular = 1;
+  if (eqs(n, nl, "connection") || eqs(n, nl, "keep-alive") || eqs(n, nl, "proxy-connection") ||
+      eqs(n, nl, "transfer-encoding") || eqs(n, nl, "upgrade")) {
+    r->fault = F_CONN_HEADER; return;
+  }
+  if (eqs(n, nl, "te") && !eqs(v, vl, "trailers")) { r->fault = F_TE; return; }
+  if (eqs(n, nl, "content-length")) {
+    if (vl == 0) { r->fault = F_LENGTH_BAD; return; }
+    uint64_t x = 0;
+    for (size_t i = 0; i < vl; i++) {
+      if (v[i] < '0' || v[i] > '9') { r->fault = F_LENGTH_BAD; return; }
+      unsigned d = (unsigned)(v[i] - '0');
+      if (x > (UINT64_MAX - d) / 10) { r->fault = F_LENGTH_BAD; return; }
+      x = x * 10 + d;
+    }
+    if (r->has_len && r->len != x) { r->fault = F_LENGTH_CONFLICT; return; }
+    r->has_len = 1; r->len = x;
+  }
+}
+
+static void ref_end(Ref *r, int mode) {
+  if (r->fault) return;
+  if (mode == RESP) { if (!r->seen_status) r->fault = F_PSEUDO_MISSING; return; }
+  if (mode == TRAIL) return;
+  if (r->seen_method && r->connect) {
+    if (r->seen_scheme || r->seen_path || !r->seen_authority || !r->authority_nonempty)
+      r->fault = F_CONNECT_BAD;
+    return;
+  }
+  if (!r->seen_method || !r->seen_scheme || !r->seen_path) { r->fault = F_PSEUDO_MISSING; return; }
+  if (r->http_scheme && !r->path_slash && !(r->path_star && r->options)) r->fault = F_PATH_BAD;
+}
+
+typedef struct { int fault; uint64_t got; } RBody;
+static RBody ref_data(int has, uint64_t len, uint64_t got, uint64_t n) {
+  RBody b = { 0, got };
+  if (!has) { b.got = got + n < got ? UINT64_MAX : got + n; return b; }
+  if (got > len || n > len - got) { b.fault = F_LENGTH_OVER; return b; }
+  b.got = got + n;
+  return b;
+}
+static int ref_finish(int has, uint64_t len, uint64_t got) { return has && len != got ? F_LENGTH_SHORT : 0; }
+
+/* ---- field blocks ------------------------------------------------------ */
+
+typedef struct { const uint8_t *n; size_t nl; const uint8_t *v; size_t vl; } Fld;
+#define MAXF 12
+
+static h2sem_Mode mode_of(int m) {
+  return m == REQ ? h2sem_muro__tag_Mode_mRequest
+         : m == RESP ? h2sem_muro__tag_Mode_mResponse : h2sem_muro__tag_Mode_mTrailer;
+}
+
+/* Run a block through the book and the reference, field by field, and
+   compare the fault after every field and at the end, and the
+   content-length the block carries. Returns the book's final fault. */
+static int run_block(int mode, const Fld *f, size_t nf, const char *what) {
+  h2sem_Hs st = h2sem_hsInit();
+  Ref r;
+  memset(&r, 0, sizeof r);
+  for (size_t i = 0; i < nf; i++) {
+    st = h2sem_fieldStep(mode_of(mode), st, muro__slice_of(f[i].n, f[i].nl), muro__slice_of(f[i].v, f[i].vl));
+    ref_field(&r, mode, f[i].n, f[i].nl, f[i].v, f[i].vl);
+    CHECK((int)h2sem_hsFault(st) == r.fault, "%s: field %zu: fault %d, want %d", what, i,
+          (int)h2sem_hsFault(st), r.fault);
+  }
+  st = h2sem_blockEnd(mode_of(mode), st);
+  ref_end(&r, mode);
+  int got = (int)h2sem_hsFault(st);
+  CHECK(got == r.fault, "%s: end: fault %d, want %d", what, got, r.fault);
+  CHECK(h2sem_hsCode(st) == (uint64_t)(got ? E_PROTO : E_NONE), "%s: code", what);
+  if (r.fault == 0) {
+    CHECK((int)h2sem_hsHasLength(st) == r.has_len && (!r.has_len || h2sem_hsLength(st) == r.len),
+          "%s: content-length", what);
+  }
+  return got;
+}
+
+#define S(x) (const uint8_t *)(x), sizeof(x) - 1
+
+static void expect_block(int mode, const Fld *f, size_t nf, int fault, const char *what) {
+  int got = run_block(mode, f, nf, what);
+  CHECK(got == fault, "%s: fault %d, want %d", what, got, fault);
+}
+
+#define BLOCK(mode, fault, what, ...)                                    \
+  do {                                                                   \
+    const Fld b_[] = { __VA_ARGS__ };                                    \
+    expect_block(mode, b_, sizeof(b_) / sizeof(b_[0]), fault, what);     \
+  } while (0)
+#define F2(n, v) { S(n), S(v) }
+
+static void test_fields_hand(void) {
+  /* Well formed requests (§8.3.1, §8.5). */
+  BLOCK(REQ, F_OK, "GET", F2(":method", "GET"), F2(":scheme", "https"), F2(":authority", "a"), F2(":path", "/"));
+  BLOCK(REQ, F_OK, "OPTIONS *", F2(":method", "OPTIONS"), F2(":scheme", "http"), F2(":path", "*"));
+  BLOCK(REQ, F_OK, "CONNECT", F2(":method", "CONNECT"), F2(":authority", "h:443"));
+  BLOCK(REQ, F_OK, "other scheme, empty path", F2(":method", "GET"), F2(":scheme", "urn"), F2(":path", ""));
+  BLOCK(REQ, F_OK, "te trailers", F2(":method", "GET"), F2(":scheme", "https"), F2(":path", "/"), F2("te", "trailers"));
+  BLOCK(REQ, F_OK, "tchars", F2(":method", "GET"), F2(":scheme", "https"), F2(":path", "/"), F2("x-a!#$%&'*+-.^_`|~09", "v"));
+  BLOCK(REQ, F_OK, "content-length repeat", F2(":method", "PUT"), F2(":scheme", "https"), F2(":path", "/"),
+        F2("content-length", "42"), F2("content-length", "042"));
+  /* Missing and wrong pseudo-headers. */
+  BLOCK(REQ, F_PSEUDO_MISSING, "no method", F2(":scheme", "https"), F2(":path", "/"));
+  BLOCK(REQ, F_PSEUDO_MISSING, "no scheme", F2(":method", "GET"), F2(":path", "/"));
+  BLOCK(REQ, F_PSEUDO_MISSING, "no path", F2(":method", "GET"), F2(":scheme", "https"));
+  BLOCK(REQ, F_PSEUDO_ROLE, ":status in request", F2(":status", "200"));
+  BLOCK(REQ, F_PSEUDO_UNKNOWN, "unknown pseudo", F2(":protocol", "websocket"));
+  BLOCK(REQ, F_PSEUDO_DUP, "dup path", F2(":path", "/"), F2(":path", "/"));
+  BLOCK(REQ, F_PSEUDO_LATE, "late pseudo", F2(":method", "GET"), F2("accept", "*/*"), F2(":path", "/"));
+  BLOCK(REQ, F_PATH_BAD, "empty https path", F2(":method", "GET"), F2(":scheme", "https"), F2(":path", ""));
+  BLOCK(REQ, F_PATH_BAD, "relative path", F2(":method", "GET"), F2(":scheme", "http"), F2(":path", "a"));
+  BLOCK(REQ, F_PATH_BAD, "* for GET", F2(":method", "GET"), F2(":scheme", "http"), F2(":path", "*"));
+  BLOCK(REQ, F_CONNECT_BAD, "CONNECT with scheme", F2(":method", "CONNECT"), F2(":scheme", "https"), F2(":authority", "h"));
+  BLOCK(REQ, F_CONNECT_BAD, "CONNECT with path", F2(":method", "CONNECT"), F2(":authority", "h"), F2(":path", "/"));
+  BLOCK(REQ, F_CONNECT_BAD, "CONNECT without authority", F2(":method", "CONNECT"));
+  BLOCK(REQ, F_CONNECT_BAD, "CONNECT empty authority", F2(":method", "CONNECT"), F2(":authority", ""));
+  /* Names and values (§8.2.1). */
+  BLOCK(REQ, F_NAME_EMPTY, "empty name", F2("", "v"));
+  BLOCK(REQ, F_NAME_CHAR, "uppercase", F2("Host", "h"));
+  BLOCK(REQ, F_NAME_CHAR, "space", F2("a b", "h"));
+  BLOCK(REQ, F_VALUE_CHAR, "NUL", { S("x"), (const uint8_t *)"a\0b", 3 });
+  BLOCK(REQ, F_VALUE_CHAR, "CR", F2("x", "a\rb"));
+  BLOCK(REQ, F_VALUE_CHAR, "LF", F2("x", "a\nb"));
+  BLOCK(REQ, F_VALUE_SPACE, "leading SP", F2("x", " a"));
+  BLOCK(REQ, F_VALUE_SPACE, "trailing HTAB", F2("x", "a\t"));
+  /* §8.2.2. */
+  BLOCK(REQ, F_CONN_HEADER, "connection", F2("connection", "close"));
+  BLOCK(REQ, F_CONN_HEADER, "keep-alive", F2("keep-alive", "1"));
+  BLOCK(REQ, F_CONN_HEADER, "proxy-connection", F2("proxy-connection", "1"));
+  BLOCK(REQ, F_CONN_HEADER, "transfer-encoding", F2("transfer-encoding", "chunked"));
+  BLOCK(REQ, F_CONN_HEADER, "upgrade", F2("upgrade", "h2c"));
+  BLOCK(REQ, F_TE, "te gzip", F2("te", "gzip"));
+  /* content-length. */
+  BLOCK(REQ, F_LENGTH_BAD, "length alpha", F2("content-length", "x"));
+  BLOCK(REQ, F_LENGTH_BAD, "length empty", F2("content-length", ""));
+  BLOCK(REQ, F_LENGTH_BAD, "length overflow", F2("content-length", "18446744073709551616"));
+  BLOCK(REQ, F_LENGTH_CONFLICT, "length conflict", F2("content-length", "1"), F2("content-length", "2"));
+  /* Responses (§8.3.2) and trailers (§8.1). */
+  BLOCK(RESP, F_OK, "200", F2(":status", "200"), F2("content-length", "0"));
+  BLOCK(RESP, F_PSEUDO_MISSING, "no status", F2("server", "x"));
+  BLOCK(RESP, F_STATUS_BAD, "status 20", F2(":status", "20"));
+  BLOCK(RESP, F_STATUS_BAD, "status 2x0", F2(":status", "2x0"));
+  BLOCK(RESP, F_PSEUDO_ROLE, "path in response", F2(":status", "200"), F2(":path", "/"));
+  BLOCK(RESP, F_PSEUDO_DUP, "dup status", F2(":status", "200"), F2(":status", "204"));
+  BLOCK(TRAIL, F_OK, "trailers", F2("grpc-status", "0"));
+  BLOCK(TRAIL, F_PSEUDO_TRAILER, "pseudo in trailers", F2(":status", "200"));
+  BLOCK(TRAIL, F_PSEUDO_TRAILER, "unknown pseudo in trailers", F2(":x", "1"));
+
+  /* Every single octet as a one-octet name and as a value. */
+  for (int c = 0; c < 256; c++) {
+    uint8_t o = (uint8_t)c;
+    Fld f[5] = { F2(":method", "GET"), F2(":scheme", "https"), F2(":path", "/"), { &o, 1, S("v") }, { S("x"), &o, 1 } };
+    run_block(REQ, f, 4, "one-octet name");
+    Fld g[4] = { F2(":method", "GET"), F2(":scheme", "https"), F2(":path", "/"), { S("x"), &o, 1 } };
+    run_block(REQ, g, 4, "one-octet value");
+    (void)f[4];
+  }
+  /* content-length near 2^64. */
+  char buf[32];
+  for (int k = -3; k <= 3; k++) {
+    unsigned long long x = 18446744073709551615ULL + (unsigned long long)k;
+    snprintf(buf, sizeof buf, "%llu", x);
+    Fld f[1] = { { S("content-length"), (const uint8_t *)buf, strlen(buf) } };
+    run_block(TRAIL, f, 1, "length near 2^64");
+  }
+  Fld big[1] = { F2("content-length", "18446744073709551620") };
+  run_block(TRAIL, big, 1, "length past 2^64");
+}
+
+/* Random blocks from a vocabulary that reaches every rule. */
+static const char *const names[] = {
+  ":method", ":scheme", ":authority", ":path", ":status", ":protocol", ":", ":Method",
+  "content-length", "te", "connection", "keep-alive", "proxy-connection", "transfer-encoding",
+  "upgrade", "accept", "host", "x-a", "Host", "a b", "", "cookie", "connections", "x_y.z~!",
+};
+static const char *const values[] = {
+  "GET", "POST", "CONNECT", "OPTIONS", "connect", "http", "https", "urn", "", "/", "/a", "*", "a",
+  "example.org", "h:443", "200", "20", "2000", "20a", "999", "trailers", "gzip", "Trailers", "0",
+  "42", "042", "43", "18446744073709551615", "18446744073709551616", "-1", "4 2", " a", "a ",
+  "\ta", "a\t", "a b",
+};
+
+static size_t rand_text(uint8_t *out, size_t cap, const char *const *voc, size_t nvoc) {
+  if (below(6) == 0) {
+    size_t n = below(cap < 8 ? cap : 8);
+    for (size_t i = 0; i < n; i++) {
+      uint64_t pick = below(4);
+      out[i] = pick == 0 ? (uint8_t)below(256) : pick == 1 ? (uint8_t)('a' + below(26))
+               : pick == 2 ? (uint8_t)("\0\r\n \t:A-~"[below(10)]) : (uint8_t)('0' + below(10));
+    }
+    return n;
+  }
+  const char *w = voc[below(nvoc)];
+  size_t n = strlen(w);
+  memcpy(out, w, n);
+  return n;
+}
+
+static void test_fields_random(void) {
+  static uint8_t store[MAXF][2][32];
+  for (int i = 0; i < 400000; i++) {
+    int mode = (int)below(3);
+    size_t nf = below(MAXF + 1);
+    Fld f[MAXF];
+    for (size_t k = 0; k < nf; k++) {
+      size_t nl = rand_text(store[k][0], 32, names, N(names));
+      size_t vl = rand_text(store[k][1], 32, values, N(values));
+      f[k].n = store[k][0]; f[k].nl = nl; f[k].v = store[k][1]; f[k].vl = vl;
+    }
+    run_block(mode, f, nf, "random block");
+  }
+  /* Well formed requests with random regular fields after them. */
+  for (int i = 0; i < 300000; i++) {
+    Fld f[MAXF];
+    size_t nf = 0;
+    static const char *const meth[] = { "GET", "POST", "OPTIONS", "CONNECT", "HEAD" };
+    const char *m = meth[below(5)];
+    f[nf++] = (Fld){ (const uint8_t *)":method", 7, (const uint8_t *)m, strlen(m) };
+    if (below(4)) f[nf++] = (Fld){ S(":scheme"), S("https") };
+    if (below(4)) f[nf++] = (Fld){ S(":authority"), S("example.org") };
+    if (below(4)) f[nf++] = (Fld){ S(":path"), below(5) ? (const uint8_t *)"/x" : (const uint8_t *)"*", below(5) ? 2u : 1u };
+    while (nf < MAXF && below(3)) {
+      size_t k = nf;
+      size_t nl = rand_text(store[k][0], 32, names + 8, N(names) - 8);
+      size_t vl = rand_text(store[k][1], 32, values, N(values));
+      f[nf++] = (Fld){ store[k][0], nl, store[k][1], vl };
+    }
+    run_block(REQ, f, nf, "random request");
+  }
+}
+
+/* ---- content-length against DATA --------------------------------------- */
+
+static void check_data(int has, uint64_t len, uint64_t got, uint64_t n) {
+  h2sem_Body b = h2sem_dataStep((uint64_t)has, len, got, n);
+  RBody r = ref_data(has, len, got, n);
+  CHECK((int)h2sem_bodyFault(b) == r.fault && h2sem_bodyGot(b) == r.got,
+        "dataStep(%d, %llu, %llu, %llu): got %d/%llu want %d/%llu", has, (unsigned long long)len,
+        (unsigned long long)got, (unsigned long long)n, (int)h2sem_bodyFault(b),
+        (unsigned long long)h2sem_bodyGot(b), r.fault, (unsigned long long)r.got);
+}
+static void check_finish(int has, uint64_t len, uint64_t got) {
+  CHECK((int)h2sem_finishStream((uint64_t)has, len, got) == ref_finish(has, len, got),
+        "finishStream(%d, %llu, %llu)", has, (unsigned long long)len, (unsigned long long)got);
+}
+
+static void test_body(void) {
+  static const uint64_t e[] = { 0, 1, 2, 9, 10, 11, 16384, 65535, UINT64_MAX - 1, UINT64_MAX };
+  for (size_t a = 0; a < N(e); a++)
+    for (size_t b = 0; b < N(e); b++) {
+      for (size_t c = 0; c < N(e); c++) { check_data(0, e[a], e[b], e[c]); check_data(1, e[a], e[b], e[c]); }
+      check_finish(0, e[a], e[b]);
+      check_finish(1, e[a], e[b]);
+    }
+  /* A stream of DATA frames: the count reaches the length exactly, or
+     faults on the frame that passes it. */
+  for (int i = 0; i < 100000; i++) {
+    int has = (int)below(2);
+    uint64_t len = below(100000), got = 0;
+    int faulted = 0;
+    for (int k = 0; k < 8 && !faulted; k++) {
+      uint64_t n = below(30000);
+      check_data(has, len, got, n);
+      h2sem_Body b = h2sem_dataStep((uint64_t)has, len, got, n);
+      if (h2sem_bodyFault(b)) faulted = 1; else got = h2sem_bodyGot(b);
+    }
+    check_finish(has, len, got);
+    uint64_t l2 = below(2) ? len : next64();
+    uint64_t g2 = next64();
+    uint64_t n2 = next64();
+    check_data(has, l2, g2, n2);
+  }
+  CHECK(h2sem_bodyFault(h2sem_bodyStart()) == 0 && h2sem_bodyGot(h2sem_bodyStart()) == 0, "bodyStart");
+}
+
+int main(void) {
+  muro_http_reset();
+  test_flow_hand();
+  test_flow_edges();
+  test_flow_random();
+  test_fields_hand();
+  test_fields_random();
+  test_body();
+  unsigned long allocs = muro_http_allocs();
+  CHECK(allocs == 0, "the window, field, and DATA paths allocated %lu times", allocs);
+  printf("test_h2sem: %lu checks, %d failures, %lu allocations\n", checks, failures, allocs);
+  return failures ? 1 : 0;
+}
