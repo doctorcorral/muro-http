@@ -180,7 +180,34 @@ emit comparison, and `mix test` are in
 
 ## Performance
 
-Loopback HTTP/1.1, 23 November 2026. Intel Core i7-7820HQ,
+TLS 1.3 HTTP/2, 3 December 2026. Linux x86_64, Intel Core i7-7820HQ,
+4 cores / 8 hardware threads, governor `powersave`. OpenSSL 3.6.4.
+The tool is `h2load` (`nghttp2/1.71.0`) with `-c 64 -t 4 -D 10`.
+The body is `hello\n` (6 bytes). TLS 1.3 `TLS_AES_128_GCM_SHA256`
+and X25519 are pinned on every server. Each cell is a discarded
+3-second warmup and the median of three 10-second rotated
+interleaved trials. The server is pinned to 4 cores, and `h2load`
+to 4 cores. muro-http uses 4 workers (`reuseport`). Every cell had
+0 failed, errored, timeout, or non-2xx requests.
+
+Headline, TLS h2 `-m 100`. p50 and p99 are from the median run:
+
+| server | req/s | p50 | p99 | vs nginx |
+| --- | --- | --- | --- | --- |
+| muro-http `book-tls` | 709,590 | 8.42 ms | 20.71 ms | 2.85× |
+| muro-http `hello-tls` | 702,410 | 7.72 ms | 23.42 ms | 2.82× |
+| nginx 1.30.7 | 249,017 | 23.04 ms | 59.54 ms | 1.00× |
+| h2o 2.3.0-DEV | 262,650 | 24.08 ms | 32.11 ms | 1.05× |
+
+The checked book path (`c/muro-hello-book-tls`) is 2.85× nginx
+and 2.70× h2o at this multiplexed load, and within 1% of
+handwritten C (`c/muro-hello-tls`). The same sitting at `-m 32`
+is 641,856 req/s for `book-tls` (2.68× nginx). At TLS h2 `-m 1`
+and TLS HTTP/1.1 the four servers are in a much tighter band.
+The full four-mode matrix, ranges, methodology, and caveats are
+in [BENCH.md](BENCH.md).
+
+Loopback HTTP/1.1 (no TLS), 23 November 2026. Intel Core i7-7820HQ,
 4 cores / 8 hardware threads, governor `powersave`.
 The tool is `bench/loadgen`. The body is `hello\n` (6 bytes) with
 `Content-Type: text/plain`. No TLS. Each cell is a discarded
@@ -268,6 +295,7 @@ and the wait. The backend contract is
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |
 | [docs/check.md](docs/check.md) | Book checks and C drivers |
 | [docs/protocol-backend.md](docs/protocol-backend.md) | Step/backend contract |
+| [BENCH.md](BENCH.md) | TLS 1.3 HTTP/2 and HTTP/1.1 vs nginx 1.30.7 and h2o 2.3.0-DEV |
 
 ```
 priv/muro/http/     muro books

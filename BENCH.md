@@ -1,0 +1,120 @@
+# Benchmarks
+
+TLS 1.3 comparison of muro-http against nginx 1.30.7 and
+h2o 2.3.0-DEV, 3 December 2026. The headline is multiplexed
+HTTP/2: the checked book server (`c/muro-hello-book-tls`)
+reaches 709,590 req/s at `-m 100`, 2.85× nginx and 2.70× h2o.
+Handwritten C (`c/muro-hello-tls`) stays within 1–2% of the
+book path across the matrix.
+
+The older loopback HTTP/1.1 (no TLS) comparison, measured
+with `bench/loadgen` on 23 November 2026, stays in the
+README and in:
+
+- [bench/perf3-2026-11-23.md](bench/perf3-2026-11-23.md)
+- [bench/perf2-2026-11-23.md](bench/perf2-2026-11-23.md)
+- [bench/perf-2026-11-23.md](bench/perf-2026-11-23.md)
+- [bench/compare-2026-11-23.md](bench/compare-2026-11-23.md)
+- [bench/NOTES.md](bench/NOTES.md)
+
+## Method
+
+Linux x86_64, Intel Core i7-7820HQ, 4 cores / 8 hardware
+threads, governor `powersave`. OpenSSL 3.6.4. The tool is
+`h2load` (`nghttp2/1.71.0`) with `-c 64 -t 4 -D 10`. Each
+cell is a discarded 3-second warmup and the median of three
+10-second rotated interleaved trials. The server is pinned
+to 4 cores, and `h2load` to 4 cores. muro-http uses 4
+workers (`reuseport`). The body on every server is `hello\n`
+(6 bytes). TLS 1.3 `TLS_AES_128_GCM_SHA256` and X25519 are
+pinned across all four servers. Every run had 0 failed,
+errored, timeout, or non-2xx requests.
+
+p50 and p99 are from the median run. The "vs nginx" column
+is the median req/s of that server divided by nginx's median
+req/s in the same mode.
+
+## Servers
+
+- muro-http `c/muro-hello-book-tls` (checked books) and
+  `c/muro-hello-tls` (handwritten C), both with 4 workers
+  (`reuseport`) and an HTTP/2 concurrent stream limit of 100.
+- nginx 1.30.7, `return 200 "hello\n"`,
+  `http2_max_concurrent_streams 128`, `access_log off`.
+- h2o 2.3.0-DEV, a static 6-byte file (`file.file`) with
+  etag and compression off,
+  `http2-max-concurrent-requests-per-connection: 128`,
+  `access-log` off. This h2o build has no `mruby`, so the
+  response is served from a file rather than a handler.
+
+Default response headers differ slightly:
+
+- muro-http sends `content-type`, `content-length`, and `date`.
+- nginx adds `server`.
+- h2o sends `server`, `content-type`, `accept-ranges`, and
+  `content-length`.
+
+## Summary
+
+Median req/s:
+
+| mode | muro-http `book-tls` | muro-http `hello-tls` | nginx 1.30.7 | h2o 2.3.0-DEV | `book-tls` vs nginx |
+| --- | --- | --- | --- | --- | --- |
+| TLS h2 `-m 100` | 709,590 | 702,410 | 249,017 | 262,650 | 2.85× |
+| TLS h2 `-m 32` | 641,856 | 633,610 | 239,662 | 250,730 | 2.68× |
+| TLS h2 `-m 1` | 114,405 | 115,617 | 118,741 | 94,213 | 0.96× |
+| TLS HTTP/1.1 (`--h1`) | 128,921 | 132,468 | 127,722 | 95,672 | 1.01× |
+
+## TLS h2 `-m 100`
+
+| server | req/s | range | p50 | p99 | vs nginx |
+| --- | --- | --- | --- | --- | --- |
+| muro-http `book-tls` | 709,590 | 708,650–717,930 | 8.42 ms | 20.71 ms | 2.85× |
+| muro-http `hello-tls` | 702,410 | 676,510–704,090 | 7.72 ms | 23.42 ms | 2.82× |
+| nginx 1.30.7 | 249,017 | 235,392–257,563 | 23.04 ms | 59.54 ms | 1.00× |
+| h2o 2.3.0-DEV | 262,650 | 258,650–262,910 | 24.08 ms | 32.11 ms | 1.05× |
+
+## TLS h2 `-m 32`
+
+| server | req/s | range | p50 | p99 | vs nginx |
+| --- | --- | --- | --- | --- | --- |
+| muro-http `book-tls` | 641,856 | 626,838–649,162 | 2.77 ms | 7.19 ms | 2.68× |
+| muro-http `hello-tls` | 633,610 | 613,600–639,942 | 2.55 ms | 8.96 ms | 2.64× |
+| nginx 1.30.7 | 239,662 | 222,290–242,173 | 7.73 ms | 19.75 ms | 1.00× |
+| h2o 2.3.0-DEV | 250,730 | 249,702–254,410 | 9.19 ms | 12.92 ms | 1.05× |
+
+## TLS h2 `-m 1`
+
+| server | req/s | range | p50 | p99 | vs nginx |
+| --- | --- | --- | --- | --- | --- |
+| muro-http `book-tls` | 114,405 | 108,954–118,484 | 454 µs | 1.34 ms | 0.96× |
+| muro-http `hello-tls` | 115,617 | 109,873–119,006 | 416 µs | 1.25 ms | 0.97× |
+| nginx 1.30.7 | 118,741 | 116,456–119,384 | 325 µs | 1.00 ms | 1.00× |
+| h2o 2.3.0-DEV | 94,213 | 88,595–96,912 | 460 µs | 2.07 ms | 0.79× |
+
+nginx leads this single-stream case by a small margin
+(`book-tls` is 0.96×). h2o is 0.79× nginx.
+
+## TLS HTTP/1.1 (`--h1`)
+
+| server | req/s | range | p50 | p99 | vs nginx |
+| --- | --- | --- | --- | --- | --- |
+| muro-http `book-tls` | 128,921 | 128,506–133,681 | 400 µs | 1.83 ms | 1.01× |
+| muro-http `hello-tls` | 132,468 | 130,836–136,139 | 415 µs | 1.58 ms | 1.04× |
+| nginx 1.30.7 | 127,722 | 124,264–136,097 | 413 µs | 1.56 ms | 1.00× |
+| h2o 2.3.0-DEV | 95,672 | 90,762–95,735 | 545 µs | 2.42 ms | 0.75× |
+
+`book-tls` is 1.01× nginx. `hello-tls` is 1.04×. h2o is 0.75×.
+
+## Notes
+
+The checked book path and handwritten C stayed within 1–2% of
+each other across the whole matrix. The multiplexed HTTP/2
+modes (`-m 32` and `-m 100`) are where muro-http pulls ahead
+of nginx and h2o. Single-stream HTTP/2 and TLS HTTP/1.1 are
+a much tighter band, with nginx slightly ahead at `-m 1` and
+muro-http slightly ahead on TLS HTTP/1.1.
+
+h2o served a static file because that build has no `mruby`.
+The 6-byte body is the same on every server; the default
+response headers are not.
