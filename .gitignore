@@ -27,6 +27,7 @@ c/test_book_host
 c/test_h2
 c/test_hpack
 c/test_h2sem
+c/test_scan_cache
 c/muro-httpd
 c/muro-hello
 c/muro-hello-book

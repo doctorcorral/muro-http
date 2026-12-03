@@ -497,3 +497,17 @@ They name the classify status of those buffers, not a body of
 that size. A body past 16384 bytes is `c/test_http11` and
 `c/test_hello`. The hello echo waits until `muro_http_body_read`
 is entered before it sends the rest of the body.
+
+## HTTP/2 on the C host
+
+`c/host_h2.c` calls the emitted `h2`, `hpack`, and `h2sem` books.
+The books were not changed for that. HTTP/2 runs only after TLS
+ALPN selects `h2`. A cleartext connection preface is an HTTP/1.1
+request. There is no push, no response trailers (request trailers
+are checked and then discarded), and no `h2c` upgrade. The request
+body is buffered up to `max_body` before the handler runs. A
+handler `close_after` does not close the HTTP/2 connection. The
+server allows 32 concurrent streams and 64 stream slots; a header
+block stops at 64 KiB and 128 fields. `SETTINGS_MAX_HEADER_LIST_SIZE`
+from the peer is accepted and not enforced. Response header fields
+are encoded without Huffman.

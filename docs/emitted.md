@@ -17,8 +17,12 @@ that emits a keyed family. The C backend omits it, and `c/host.c`
 does not call the dispatcher.
 
 Hand-written core: `c/muro_http.h`, `c/step.h`, `c/step.c`,
-`c/host.c`, `c/host_poll.c`, `c/host_render.c`, `c/host_date.c`,
-`c/host_stream.c`, `c/proto.c`, `c/admit_glue.c`, `c/shim.c`.
+`c/host.c`, `c/host_h2.c`, `c/host_poll.c`, `c/host_render.c`,
+`c/host_date.c`, `c/host_stream.c`, `c/proto.c`, `c/admit_glue.c`,
+`c/shim.c`. `c/host_tls.c` is the OpenSSL transport, linked only
+into the `-tls` binaries. `c/host_h2.c` is the HTTP/2 connection
+engine. It calls the emitted `h2`, `hpack`, and `h2sem` books and
+does not link OpenSSL.
 `examples/adapter/mem.c` is the socket-free backend. `c/step.c`
 calls the books. It does not replace them.
 `priv/muro/http/step.muro` is a checked slice of that step, emitted

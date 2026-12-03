@@ -117,7 +117,15 @@ typedef int (*MuroHttpHandler)(const MuroHttpRequest *req, MuroHttpResponse *res
    readable socket; TLS can need peer bytes before it can go on.
    pending is 1 when bytes already arrived that the next read returns
    without the socket becoming readable. close sends what a clean
-   end needs, best effort, then frees conn. The host closes the fd. */
+   end needs, best effort, then frees conn. The host closes the fd.
+   handshake and alpn_h2 are the last two fields. List them (NULL
+   keeps HTTP/1.1). -Wmissing-field-initializers rejects a shorter
+   positional initializer. handshake is 1 when the
+   connection can carry application data, 0 when it must wait
+   (read_wants_write and write_wants_read say which), and -1 on
+   failure. NULL handshake means the bytes are already application
+   data. alpn_h2 is 1 only when the finished handshake selected
+   "h2". NULL is not HTTP/2. */
 typedef struct MuroHttpTransport MuroHttpTransport;
 struct MuroHttpTransport {
   void *(*open)(const MuroHttpTransport *t, int fd);
@@ -128,6 +136,8 @@ struct MuroHttpTransport {
   int (*write_wants_read)(void *conn);
   void (*close)(void *conn);
   void *ctx;
+  int (*handshake)(void *conn);
+  int (*alpn_h2)(void *conn);
 };
 
 typedef struct MuroHttpConfig {

@@ -1,0 +1,38 @@
+#ifndef MURO_HTTP_HOST_H2_H
+#define MURO_HTTP_HOST_H2_H
+
+/* HTTP/2 connection on one accepted socket. Framing, HPACK, stream
+   states, flow-control windows, and header semantics come from the
+   emitted h2, hpack, and h2sem books. This file is I/O, buffers, and
+   the stream table. It does not link OpenSSL. */
+
+#include "muro_http.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct HostH2 HostH2;
+
+/* Queues the server preface SETTINGS. 0 on allocation failure. */
+HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body);
+void host_h2_free(HostH2 *c);
+
+/* Append plaintext bytes (already decrypted). 0: keep the connection.
+   -1: a connection error is queued; write what is pending, then close. */
+int host_h2_input(HostH2 *c, const uint8_t *p, size_t n);
+
+/* Peer TCP close, or the idle deadline. Queues GOAWAY NO_ERROR when
+   no connection error is already queued. */
+void host_h2_peer_closed(HostH2 *c);
+void host_h2_idle(HostH2 *c);
+
+const uint8_t *host_h2_pending(const HostH2 *c, size_t *n);
+void host_h2_consume(HostH2 *c, size_t n);
+
+/* 1 when the connection can take more bytes. 0 after GOAWAY, or while
+   a megabyte of response bytes is still unwritten. */
+int host_h2_want_read(const HostH2 *c);
+/* 1 once the peer should see no further frames after the pending bytes. */
+int host_h2_closing(const HostH2 *c);
+
+#endif

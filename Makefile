@@ -7,11 +7,33 @@ CHALLENGE_INC = -I examples/challenge
 
 .PHONY: all c-check c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check
 
-# HTTPS is opt-in: only the -tls targets compile c/host_tls.c and link
-# OpenSSL. c-check and the plain binaries do not need it. Override
-# both on a host without pkg-config, e.g. OPENSSL_LIBS="-lssl -lcrypto".
-OPENSSL_CFLAGS ?= $(shell pkg-config --cflags openssl 2>/dev/null)
-OPENSSL_LIBS ?= $(shell pkg-config --libs openssl 2>/dev/null || echo -lssl -lcrypto)
+# HTTPS is opt-in for the link: only the -tls targets compile
+# c/host_tls.c and link OpenSSL. Plain binaries do not. c-check builds
+# the -tls servers so the HTTP/2 ALPN tests run. pkg-config is the
+# usual discovery. A Homebrew prefix fills in when pkg-config has
+# nothing, which is the macOS layout. Override either variable when
+# both are wrong, e.g. OPENSSL_LIBS="-lssl -lcrypto".
+ifndef OPENSSL_CFLAGS
+  OPENSSL_CFLAGS := $(shell pkg-config --cflags openssl 2>/dev/null)
+endif
+ifndef OPENSSL_LIBS
+  OPENSSL_LIBS := $(shell pkg-config --libs openssl 2>/dev/null)
+endif
+ifeq ($(OPENSSL_CFLAGS)$(OPENSSL_LIBS),)
+  BREW_OPENSSL := $(shell brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null)
+endif
+ifeq ($(OPENSSL_CFLAGS),)
+  ifneq ($(BREW_OPENSSL),)
+    OPENSSL_CFLAGS := -I$(BREW_OPENSSL)/include
+  endif
+endif
+ifeq ($(OPENSSL_LIBS),)
+  ifneq ($(BREW_OPENSSL),)
+    OPENSSL_LIBS := -L$(BREW_OPENSSL)/lib -lssl -lcrypto
+  else
+    OPENSSL_LIBS := -lssl -lcrypto
+  endif
+endif
 
 bench/loadgen: bench/loadgen.c
 	$(CC) -Wall -Wextra -Werror -std=c11 -O2 -o $@ bench/loadgen.c -pthread
@@ -114,7 +136,9 @@ c/stream.o: examples/stream/stream.c
 	$(CC) $(CFLAGS) -c -o $@ examples/stream/stream.c
 
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
-HOST = c/host.o c/step.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(CORE)
+# HTTP/2 books plus the connection engine. No OpenSSL in these objects.
+H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
+HOST = c/host.o c/step.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(H2OBJS) $(CORE)
 
 c/test_classify: c/test_classify.o c/request.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_classify.o c/request.o c/shim.o
@@ -199,7 +223,7 @@ c/muro-hello: c/hello.o $(HOST)
 
 # Opt-in host. The generated slice plus the buffer adapter replace
 # c/step.o. The default muro-hello target does not link either.
-BOOK_HOST = c/host.o c/step_book_host.o c/step_slice.o c/step_slice_memo.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(CORE)
+BOOK_HOST = c/host.o c/step_book_host.o c/step_slice.o c/step_slice_memo.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(H2OBJS) $(CORE)
 
 c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_stream.h c/generated/step_slice.h
 	$(CC) $(CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
@@ -272,7 +296,7 @@ c-conformance: c/muro-hello
 c-conformance-book: c/muro-hello-book
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-book
 
-c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
+c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host
 	./c/test_classify
 	./c/test_h2
 	./c/test_hpack
@@ -301,6 +325,8 @@ c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_classify c/tes
 	fi
 	./c/test_step_slice
 	./c/test_book_host
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-book-tls c/muro-hello-book
 
 c-sanitize:
 	$(MAKE) clean
