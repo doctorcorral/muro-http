@@ -1,93 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-03
 
-- Add `make c-h2spec` and `c/h2spec.sh`. They run h2spec 2.6.0
-  over TLS against `c/muro-hello-tls` and `c/muro-hello-book-tls`,
-  the default suite and then `--strict`, with a throwaway
-  certificate and an ephemeral port, and fail unless every case
-  passes. Both servers pass all 146 default cases and all 147
-  strict cases, including under ASan and UBSan. The target needs
-  h2spec on `PATH` (or `H2SPEC`) and the openssl CLI, and is not
-  part of `make c-check`.
-- Serve HTTP/2 on the C host when TLS ALPN selects `h2`.
-  `c/host_tls.c` advertises `h2` and then `http/1.1`. The handshake
-  finishes with `SSL_accept` before application data is read.
-  `http/1.1`, no ALPN, and plaintext stay on the HTTP/1.1 path.
-  `c/host_h2.c` calls the emitted `h2`, `hpack`, and `h2sem` books
-  for the preface, frame checks, stream states, HPACK (including
-  the dynamic table), flow-control windows, and RFC 9113 section 8
-  header checks. The same `MuroHttpHandler` builds the response.
-  The connection covers SETTINGS and its ack, PING and its ack,
-  WINDOW_UPDATE in both directions, HEADERS plus CONTINUATION,
-  DATA limited by the peer frame size and by both send windows,
-  RST_STREAM, GOAWAY with the last accepted stream id, and 32
-  concurrent streams. A connection error is GOAWAY and then close.
-  A stream error is RST_STREAM and the connection stays up. Plain
-  binaries still do not link OpenSSL. `make c-check` builds the
-  `-tls` servers and runs `c/test_h2_tls.py` (24 cases on each of
-  `c/muro-hello-tls` and `c/muro-hello-book-tls`).
-- Correct HTTP/2 connection accounting on the C host. A discarded
-  field block still updates the HPACK dynamic table. `CONTINUATION`
-  honors only `END_HEADERS`. Trailers require `END_STREAM`.
-  `HEADERS` on an even stream id is a connection error; `PRIORITY`
-  on an even idle stream is ignored. A closed stream id stays
-  closed after its slot is dropped. An allocation failure while
-  copying a decoded field, building the HTTP/1.1 request image,
-  updating the dynamic table, buffering the body, copying the
-  handler response, or queueing the response sends `GOAWAY`
-  `INTERNAL_ERROR` and the connection stops reading. A body past
-  `max_body` is `413` and the connection stays up.
-- Add `priv/muro/http2/h2sem.muro`, a checked book for HTTP/2
-  flow control and field semantics (RFC 9113 sections 5.2, 6.9, and
-  8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
-  overflow, scoped to the connection or the stream), the DATA octets
-  that may be sent, DATA received against both windows, and changes
-  of `SETTINGS_INITIAL_WINDOW_SIZE` (results stay in [-2^31, 2^31-1], including a lower-bound guard); and a field-block validator for
-  requests, responses, and trailers (name and value octets,
-  pseudo-header order, role, duplicates and required fields,
-  `CONNECT`, `:status`, connection-specific fields, `te`, and
-  `content-length` counted against DATA). Emitted to
-  `c/generated/h2sem.{c,h}`, `lib/muro_http/h2sem.ex`, and
-  `test/h2sem_test.exs`. The host functions do not allocate. The book
-  proves the window and field rules for all arguments and holds 199
-  closed equations, and `c/test_h2sem.c` (`make c-h2sem-check`, part
-  of `make c-check` and `make c-sanitize`) compares the emitted C with
-  an independent C reference on hand vectors, boundary sweeps, and
-  over a million seeded random cases. See `docs/h2sem.md`.
-- Add a checked HPACK book, `priv/muro/http2/hpack.muro` (RFC 7541): the
-  prefixed integer with a value limit of 2^32-1 and a cap of five
-  continuation octets, the 61-entry static table, the Huffman code with
-  the strict section 5.2 padding and EOS rules, the five header field
-  representations with index 0, out-of-range index, and size update
-  ordering and limit errors, string literal framing, and the dynamic
-  table accounting and ring helpers of sections 4.1 and 4.4. Emitted to
-  `c/generated/hpack.{c,h}`, `lib/muro_http/hpack.ex`, and
-  `test/hpack_test.exs`. The book proves the representation tag
-  partition, the size-update and field rules, and the entry overhead and
-  eviction lemmas, and `c/test_hpack.c` (`make c-hpack-check`, part of
-  `make c-check` and `make c-sanitize`) decodes every RFC 7541 Appendix C
-  header block, raw and Huffman, with a ring table and compares
-  integers and Huffman against an independent reference on exhaustive
-  and seeded random sweeps, with no allocation on the decode and encode
-  paths. HTTP/2 flow control, the C host, and ALPN `h2` wiring are not
-  part of this slice. The HTTP/1.1 books and the TLS transport are
-  unchanged.
-- Add the first slice of a checked HTTP/2 book, `priv/muro/http2/h2.muro`
-  (RFC 9113): the connection preface, the frame header decode and
-  encode with the reserved bit and the 24-bit and 31-bit limits, the
-  frame size limit, the structural rules of every frame type in
-  section 6 (padding, priority self-dependency, `SETTINGS` parameter
-  bounds, `PUSH_PROMISE`, zero `WINDOW_UPDATE`), the `CONTINUATION`
-  field-block rule, the error codes, and the section 5.1 stream state
-  machine. Emitted to `c/generated/h2.{c,h}`, `lib/muro_http/h2.ex`,
-  and `test/h2_test.exs`. The book proves properties of the stream
-  table for every state and event, and `c/test_h2.c` (`make
-  c-h2-check`, part of `make c-check` and `make c-sanitize`) compares
-  the emitted C with an independent statement of the rules on hand
-  vectors and a seeded random sweep. HPACK, flow-control windows, and
-  the C host and ALPN `h2` wiring are not part of this slice. The
-  HTTP/1.1 books and the TLS transport are unchanged.
+- Release `0.2.0`. The library version is `0.2.0`.
 
 - Opt-in HTTPS on the C host with OpenSSL. `c/host_tls.c` is a
   non-blocking `SSL` transport inside the existing epoll, kqueue,
@@ -112,6 +27,94 @@
   `c/test_tls.py` adds 35 HTTPS and ALPN cases per server and runs
   `c/test_conformance.py` over HTTPS (`--tls CERT KEY`, 71/71) and
   plain HTTP (71/71) on both `-tls` builds.
+
+- Add the first slice of a checked HTTP/2 book, `priv/muro/http2/h2.muro`
+  (RFC 9113): the connection preface, the frame header decode and
+  encode with the reserved bit and the 24-bit and 31-bit limits, the
+  frame size limit, the structural rules of every frame type in
+  section 6 (padding, priority self-dependency, `SETTINGS` parameter
+  bounds, `PUSH_PROMISE`, zero `WINDOW_UPDATE`), the `CONTINUATION`
+  field-block rule, the error codes, and the section 5.1 stream state
+  machine. Emitted to `c/generated/h2.{c,h}`, `lib/muro_http/h2.ex`,
+  and `test/h2_test.exs`. The book proves properties of the stream
+  table for every state and event, and `c/test_h2.c` (`make
+  c-h2-check`, part of `make c-check` and `make c-sanitize`) compares
+  the emitted C with an independent statement of the rules on hand
+  vectors and a seeded random sweep.
+
+- Add a checked HPACK book, `priv/muro/http2/hpack.muro` (RFC 7541): the
+  prefixed integer with a value limit of 2^32-1 and a cap of five
+  continuation octets, the 61-entry static table, the Huffman code with
+  the strict section 5.2 padding and EOS rules, the five header field
+  representations with index 0, out-of-range index, and size update
+  ordering and limit errors, string literal framing, and the dynamic
+  table accounting and ring helpers of sections 4.1 and 4.4. Emitted to
+  `c/generated/hpack.{c,h}`, `lib/muro_http/hpack.ex`, and
+  `test/hpack_test.exs`. The book proves the representation tag
+  partition, the size-update and field rules, and the entry overhead and
+  eviction lemmas, and `c/test_hpack.c` (`make c-hpack-check`, part of
+  `make c-check` and `make c-sanitize`) decodes every RFC 7541 Appendix C
+  header block, raw and Huffman, with a ring table and compares
+  integers and Huffman against an independent reference on exhaustive
+  and seeded random sweeps, with no allocation on the decode and encode
+  paths.
+
+- Add `priv/muro/http2/h2sem.muro`, a checked book for HTTP/2
+  flow control and field semantics (RFC 9113 sections 5.2, 6.9, and
+  8): signed 31-bit windows for `WINDOW_UPDATE` (zero increment and
+  overflow, scoped to the connection or the stream), the DATA octets
+  that may be sent, DATA received against both windows, and changes
+  of `SETTINGS_INITIAL_WINDOW_SIZE` (results stay in [-2^31, 2^31-1], including a lower-bound guard); and a field-block validator for
+  requests, responses, and trailers (name and value octets,
+  pseudo-header order, role, duplicates and required fields,
+  `CONNECT`, `:status`, connection-specific fields, `te`, and
+  `content-length` counted against DATA). Emitted to
+  `c/generated/h2sem.{c,h}`, `lib/muro_http/h2sem.ex`, and
+  `test/h2sem_test.exs`. The host functions do not allocate. The book
+  proves the window and field rules for all arguments and holds 199
+  closed equations, and `c/test_h2sem.c` (`make c-h2sem-check`, part
+  of `make c-check` and `make c-sanitize`) compares the emitted C with
+  an independent C reference on hand vectors, boundary sweeps, and
+  over a million seeded random cases. See `docs/h2sem.md`.
+
+- Serve HTTP/2 on the C host when TLS ALPN selects `h2`.
+  `c/host_tls.c` advertises `h2` and then `http/1.1`. The handshake
+  finishes with `SSL_accept` before application data is read.
+  `http/1.1`, no ALPN, and plaintext stay on the HTTP/1.1 path.
+  `c/host_h2.c` calls the emitted `h2`, `hpack`, and `h2sem` books
+  for the preface, frame checks, stream states, HPACK (including
+  the dynamic table), flow-control windows, and RFC 9113 section 8
+  header checks. The same `MuroHttpHandler` builds the response.
+  The connection covers SETTINGS and its ack, PING and its ack,
+  WINDOW_UPDATE in both directions, HEADERS plus CONTINUATION,
+  DATA limited by the peer frame size and by both send windows,
+  RST_STREAM, GOAWAY with the last accepted stream id, and 32
+  concurrent streams. A connection error is GOAWAY and then close.
+  A stream error is RST_STREAM and the connection stays up. Plain
+  binaries still do not link OpenSSL. `make c-check` builds the
+  `-tls` servers and runs `c/test_h2_tls.py` (24 cases on each of
+  `c/muro-hello-tls` and `c/muro-hello-book-tls`).
+
+- Correct HTTP/2 connection accounting on the C host. A discarded
+  field block still updates the HPACK dynamic table. `CONTINUATION`
+  honors only `END_HEADERS`. Trailers require `END_STREAM`.
+  `HEADERS` on an even stream id is a connection error; `PRIORITY`
+  on an even idle stream is ignored. A closed stream id stays
+  closed after its slot is dropped. An allocation failure while
+  copying a decoded field, building the HTTP/1.1 request image,
+  updating the dynamic table, buffering the body, copying the
+  handler response, or queueing the response sends `GOAWAY`
+  `INTERNAL_ERROR` and the connection stops reading. A body past
+  `max_body` is `413` and the connection stays up.
+
+- Add `make c-h2spec` and `c/h2spec.sh`. They run h2spec 2.6.0
+  over TLS against `c/muro-hello-tls` and `c/muro-hello-book-tls`,
+  the default suite and then `--strict`, with a throwaway
+  certificate and an ephemeral port, and fail unless every case
+  passes. Both servers pass all 146 default cases and all 147
+  strict cases, including under ASan and UBSan. The target needs
+  h2spec on `PATH` (or `H2SPEC`) and the openssl CLI, and is not
+  part of `make c-check`.
 
 ## 0.1.0 — 2026-12-01
 

@@ -4,12 +4,12 @@ defmodule MuroHttp.MixProject do
   def project do
     [
       app: :muro_http,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       description:
-        "A Muro HTTP/1.1 library. The books and the C host dispatch to a handler. The challenge server is an example.",
+        "A Muro HTTP/1.1 and HTTP/2 library. The books and the C host dispatch to a handler. Opt-in HTTPS uses OpenSSL. The challenge server is an example.",
       package: package()
     ]
   end
