@@ -1165,33 +1165,34 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
 static int send_one(HostH2 *c, H2Stream *s) {
   if (!s->used || !s->resp_ready || s->rst_sent || c->goaway) return 0;
   if (!s->resp_hdr_sent || s->resp_block_off < s->resp_block_len) {
-    size_t left = s->resp_block_len - s->resp_block_off;
-    size_t n = left;
-    int first = !s->resp_hdr_sent;
-    int last, es;
-    uint64_t flags = 0;
-    uint64_t ty;
-    if (n > c->peer_max_frame) n = (size_t)c->peer_max_frame;
-    last = s->resp_block_off + n == s->resp_block_len;
-    es = last && s->resp_no_body;
-    if (last) flags |= h2_flagEndHeaders();
-    if (es) flags |= h2_flagEndStream();
-    ty = first ? (uint64_t)h2_muro__tag_FrameType_ftHeaders
-               : (uint64_t)h2_muro__tag_FrameType_ftContinuation;
-    if (first || es) {
-      h2_Event ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
-      if (apply_event(s, ev) != 0) {
-        s->resp_ready = 0;
-        return 0;
-      }
-    }
-    if (put_frame(c, n, ty, flags, s->id, s->resp_block + s->resp_block_off) < 0) {
-      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    /* The whole field block goes out at once: HEADERS, then any
+       CONTINUATION frames, with no other frame between them (RFC 9113
+       4.3). END_STREAM is set on HEADERS only; CONTINUATION defines
+       END_HEADERS alone (6.10). */
+    int es = s->resp_no_body;
+    h2_Event ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
+    if (apply_event(s, ev) != 0) {
+      s->resp_ready = 0;
       return 0;
     }
-    s->resp_block_off += n;
-    s->resp_hdr_sent = 1;
-    if (last && s->resp_no_body) s->resp_ready = 0;
+    do {
+      size_t n = s->resp_block_len - s->resp_block_off;
+      int first = !s->resp_hdr_sent;
+      uint64_t flags = 0;
+      uint64_t ty;
+      if (n > c->peer_max_frame) n = (size_t)c->peer_max_frame;
+      if (s->resp_block_off + n == s->resp_block_len) flags |= h2_flagEndHeaders();
+      if (first && es) flags |= h2_flagEndStream();
+      ty = first ? (uint64_t)h2_muro__tag_FrameType_ftHeaders
+                 : (uint64_t)h2_muro__tag_FrameType_ftContinuation;
+      if (put_frame(c, n, ty, flags, s->id, s->resp_block + s->resp_block_off) < 0) {
+        goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+        return 0;
+      }
+      s->resp_block_off += n;
+      s->resp_hdr_sent = 1;
+    } while (s->resp_block_off < s->resp_block_len);
+    if (es) s->resp_ready = 0;
     return 1;
   }
   if (s->resp_body && s->resp_body_off < s->resp_body_len) {
