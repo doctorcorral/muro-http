@@ -153,3 +153,94 @@ those rows and h2o compare different sittings. A same-sitting
 rerun of muro-http, nginx, and h2o would be the cleaner
 comparison. nginx's config had `access_log off` and is
 unaffected.
+
+## HTTP/2 throughput work (4 December 2026)
+
+Six builds of the default (checked-book) server, each one commit
+further along this change, measured in one sitting. The tables above
+are the 3 December runs of the code before this change and are left
+as recorded.
+
+- `base`: `main` before this change.
+- `+zero`: the per-stream and per-response field arrays are no longer
+  zeroed.
+- `+memo`: decoded field strings go into one buffer, and repeated
+  request and response header blocks are memoized.
+- `+index`: streams are found by id through an index, and per-slot
+  buffers are kept.
+- `+date`: the `date` response header is indexed in the HPACK table.
+- `+tls`: TLS records are read ahead, and the HTTP/2 read loop stops
+  when nothing is buffered.
+
+Method: the same machine, `h2load` flags (`-c 64 -t 4 -D 10`), cipher,
+group, certificate, and core pinning as in Method above, `-m 100`,
+`-m 1`, and `--h1`. The six builds were interleaved (rotated order) in
+one run, and each cell is the median of five 10-second trials. A trial
+is discarded and rerun if processes outside the benchmark used more than
+0.1 core during it (kernel threads are not counted, since they carry
+the loopback traffic itself). Every trial had 0 failed, errored,
+timeout, or non-2xx requests.
+
+Median req/s (range of the five trials in brackets):
+
+| build | `-m 100` | `-m 1` | `--h1` |
+| --- | --- | --- | --- |
+| `base` | 770,310 (712,530–791,560) | 120,200 (115,198–122,631) | 140,990 (135,136–150,777) |
+| `+zero` | 795,100 (748,380–866,570) | 119,157 (113,386–125,005) | 144,611 (138,362–152,004) |
+| `+memo` | 1,262,260 (1,212,750–1,342,930) | 129,385 (124,294–133,366) | 143,704 (139,448–152,350) |
+| `+index` | 1,473,630 (1,458,440–1,636,380) | 129,242 (123,486–130,511) | 136,164 (134,936–146,655) |
+| `+date` | 1,604,660 (1,430,300–1,690,580) | 134,734 (127,908–140,294) | 139,802 (130,303–149,309) |
+| `+tls` | 1,594,030 (1,402,720–1,720,800) | 124,905 (120,702–134,415) | 144,404 (142,690–160,214) |
+
+`+tls` is 2.07× `base` at `-m 100`. The `-m 1` and `--h1` cells move by
+less than the trial-to-trial range (about ±8%), so those columns do not
+separate adjacent builds. A second interleaved run of only `+date` and
+`+tls` at `-m 1` gave 139,117 and 136,541 req/s (ranges 136,225–140,518
+and 135,576–138,750), so the two are equal within noise there. The
+tail latency at `-m 100` fell from 20.07 ms (`base`) to 4.36 ms (`+tls`)
+at p99 and from 7.67 ms to 1.99 ms at p50.
+
+User-space CPU per request (`perf stat` on the four server processes,
+`cycles:u`, over 5 seconds of a 14-second run; one measurement per
+cell):
+
+| build | `-m 100` cycles | `-m 100` instructions | `-m 1` cycles | `-m 1` instructions |
+| --- | --- | --- | --- | --- |
+| `base` | 17,519 | 24,643 | 64,435 | 32,490 |
+| `+zero` | 15,246 | 23,193 | 62,275 | 32,015 |
+| `+memo` | 8,657 | 10,287 | 47,869 | 23,371 |
+| `+index` | 5,417 | 5,970 | 49,816 | 24,751 |
+| `+date` | 5,415 | 6,061 | 51,112 | 24,963 |
+| `+tls` | 5,047 | 5,684 | 53,462 | 29,019 |
+
+At `-m 1` the cost is dominated by the kernel and OpenSSL, and IPC is
+about 0.5, so user-space cycles there mostly measure how long the core
+waits on the socket. `+tls` cut the server's `read(2)` calls from 3.0 to
+1.0 per request at `-m 1` (`write(2)` stays at 1.0).
+
+Other servers, from a separate sitting the same day with the same
+harness and settings, `book-tls` row replaced by the numbers above for
+comparison (median req/s):
+
+| mode | `+tls` | viltrum | h2o 2.3.0-DEV | nginx 1.30.7 |
+| --- | --- | --- | --- | --- |
+| TLS h2 `-m 100` | 1,594,030 | 2,078,110 | 994,700 | 274,229 |
+| TLS h2 `-m 1` | 124,905 | 142,909 | 129,083 | 131,491 |
+| TLS HTTP/1.1 (`--h1`) | 144,404 | 165,235 | 129,878 | 143,817 |
+
+The viltrum and nginx cells come from a different sitting than the
+`+tls` cells (the h2o cells are the 4 December solo re-measurement
+above), so these ratios carry that caveat. At `-m 100` the checked
+server is now 0.77× viltrum and 1.60× h2o. viltrum uses about 2,000
+user-space cycles per request at `-m 100`, against about 5,000 here.
+What is left in the profile at `-m 100` is spread over the request
+dispatch, per-stream bookkeeping, and buffer growth, and is mostly
+cache misses (IPC about 1.1) rather than one hot function.
+
+What the checked code still does per request: the HPACK decode and the
+`h2sem` field and block checks run on every block that is not a repeat
+of the previous one on the same table state. A repeat reuses the earlier
+verdict only when the decoder table generation is unchanged (a table
+insert, an eviction, or a `SETTINGS_HEADER_TABLE_SIZE` change bumps it),
+and a block that fails is never stored. The tests in `c/test_h2_host.c`
+check each of those cases.
