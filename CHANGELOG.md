@@ -17,6 +17,8 @@
   `make c-ws-sanitize` runs them under ASan and UBSan;
   `make c-ws-autobahn` runs the Autobahn fuzzingclient (docker or
   `WSTEST`).
+- C tests `c/test_store` and `c/test_e2e` place their temporary
+  files in `TMPDIR` when it is set, and in `/tmp` otherwise.
 - WebSocket books (RFC 6455): `priv/muro/ws/utf8.muro` (strict
   RFC 3629 UTF-8, one octet at a time, across fragments),
   `priv/muro/ws/frame.muro` (frame header, masking, control frames,

@@ -40,7 +40,20 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-"$SERVER" --bind 127.0.0.1 --port 0 >"$OUT/server.out" 2>"$OUT/server.err" &
+# On Docker Desktop, --network host is the Linux VM, not this
+# machine, so the client cannot use 127.0.0.1. Listen on every
+# interface and point wstest at host.docker.internal. A local
+# wstest, and docker with a real host network, keep 127.0.0.1.
+BIND=127.0.0.1
+URL_HOST=127.0.0.1
+DOCKER_NET=(--network host)
+if [[ -z "$WSTEST" && "$(uname -s)" == Darwin ]]; then
+  BIND=0.0.0.0
+  URL_HOST=host.docker.internal
+  DOCKER_NET=()
+fi
+
+"$SERVER" --bind "$BIND" --port 0 >"$OUT/server.out" 2>"$OUT/server.err" &
 pid=$!
 port=""
 for _ in $(seq 1 200); do
@@ -58,7 +71,7 @@ fi
 cat >"$OUT/fuzzingclient.json" <<JSON
 {
   "outdir": "./reports",
-  "servers": [{ "agent": "muro-http", "url": "ws://127.0.0.1:${port}" }],
+  "servers": [{ "agent": "muro-http", "url": "ws://${URL_HOST}:${port}" }],
   "cases": ${CASES},
   "exclude-cases": ${EXCLUDE},
   "exclude-agent-cases": {}
@@ -69,7 +82,7 @@ echo "autobahn: muro-ws-echo on port $port; running fuzzingclient..."
 if [[ -n "$WSTEST" ]]; then
   (cd "$OUT" && "$WSTEST" -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1)
 else
-  docker run --rm --network host \
+  docker run --rm "${DOCKER_NET[@]}" \
     -v "$OUT:/work" -w /work \
     "$IMAGE" wstest -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1
 fi
