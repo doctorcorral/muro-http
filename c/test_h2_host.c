@@ -4,6 +4,7 @@
    leave nothing allocated after free. */
 
 #include "host_h2.h"
+#include "host_date.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -380,6 +381,313 @@ static void test_streams_cap(int max) {
   host_h2_free(c);
 }
 
+/* Header block memos. A repeated block is only taken from the memo
+   on the same HPACK table, and a response block only for the same
+   status, content-length, date, and header lines. */
+
+static int memo_status = 200;
+static const char *memo_body = "hello\n";
+
+/* Answers with the request path as the body, or memo_body when the
+   path is "/". */
+static int memo_handle(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
+  resp->status = memo_status;
+  resp->headers = "content-type: text/plain\r\n";
+  resp->headers_len = strlen(resp->headers);
+  if (req->path.n == 1) {
+    resp->body = (const uint8_t *)memo_body;
+    resp->body_len = strlen(memo_body);
+  } else {
+    resp->body = req->path.p;
+    resp->body_len = req->path.n;
+  }
+  return 0;
+}
+
+/* Payload of the first frame of type ty on sid, or NULL. */
+static const uint8_t *frame_on(const uint8_t *p, size_t n, uint8_t ty, uint32_t sid, size_t *len_out) {
+  size_t i = 0;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint32_t id;
+    if (i + 9 + len > n) return NULL;
+    id = ((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+         (uint32_t)p[i + 8];
+    if (p[i + 3] == ty && (id & 0x7fffffffu) == sid) {
+      *len_out = len;
+      return p + i + 9;
+    }
+    i += 9 + len;
+  }
+  return NULL;
+}
+
+static int body_is(const uint8_t *p, size_t n, uint32_t sid, const char *want) {
+  size_t len = 0;
+  const uint8_t *d = frame_on(p, n, 0, sid, &len);
+  return d && len == strlen(want) && memcmp(d, want, len) == 0;
+}
+
+/* Send one END_STREAM HEADERS block on sid and leave its output in
+   out and out_n. The previous output is consumed first. */
+static int send_block(HostH2 *c, uint32_t sid, const uint8_t *blk, size_t bn, const uint8_t **out,
+                      size_t *out_n) {
+  static uint8_t b[4096];
+  size_t n = 0;
+  int rc;
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  n = put_frame(b, sizeof b, 1, 0x05, sid, blk, bn);
+  rc = host_h2_input(c, b, n);
+  *out = host_h2_pending(c, out_n);
+  return rc;
+}
+
+static HostH2 *memo_conn(void) {
+  uint8_t b[256];
+  size_t n;
+  HostH2 *c = host_h2_new(memo_handle, NULL, 1024, 0);
+  if (!c) return NULL;
+  n = preface_settings(b, sizeof b);
+  if (host_h2_input(c, b, n) < 0) {
+    host_h2_free(c);
+    return NULL;
+  }
+  return c;
+}
+
+/* GET https authority, then :path with incremental indexing. */
+#define REQ_HEAD 0x82, 0x87, 0x01, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1'
+static const uint8_t INS_A[] = {REQ_HEAD, 0x44, 0x02, '/', 'a'};
+static const uint8_t INS_B[] = {REQ_HEAD, 0x44, 0x02, '/', 'b'};
+/* :path is dynamic index 62, the newest entry, or 63. */
+static const uint8_t DYN_PATH[] = {REQ_HEAD, 0xbe};
+static const uint8_t DYN_PATH2[] = {REQ_HEAD, 0xbf};
+/* Size update to 0 (empties the table), back to 4096, then GET /. */
+static const uint8_t EMPTY_TABLE[] = {0x20, 0x3f, 0xe1, 0x1f, REQ_HEAD, 0x84};
+/* An uppercase field name, a stream error (RFC 9113 8.2.1). */
+static const uint8_t UPPER[] = {REQ_HEAD, 0x84, 0x00, 0x01, 'X', 0x01, 'y'};
+
+static void test_request_memo_insert(void) {
+  const uint8_t *p;
+  size_t n;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, INS_A, sizeof INS_A, &p, &n) == 0 && body_is(p, n, 1, "/a"), "insert /a");
+  CHECK(send_block(c, 3, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 3, "/a"),
+        "index 62 is /a");
+  CHECK(send_block(c, 5, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 5, "/a"),
+        "repeat on the same table is /a");
+  /* The same octets after an insert name a different entry. */
+  CHECK(send_block(c, 7, INS_B, sizeof INS_B, &p, &n) == 0 && body_is(p, n, 7, "/b"), "insert /b");
+  CHECK(send_block(c, 9, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 9, "/b"),
+        "after an insert index 62 is /b, not the memo's /a");
+  host_h2_free(c);
+  /* A block that inserts is decoded, and inserts, every time. */
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, INS_A, sizeof INS_A, &p, &n) == 0, "insert /a");
+  CHECK(send_block(c, 3, INS_A, sizeof INS_A, &p, &n) == 0, "insert /a again");
+  CHECK(send_block(c, 5, DYN_PATH2, sizeof DYN_PATH2, &p, &n) == 0 && body_is(p, n, 5, "/a"),
+        "the repeated insert did not reach the table");
+  host_h2_free(c);
+}
+
+static void test_request_memo_evict(void) {
+  const uint8_t *p;
+  size_t n;
+  uint32_t code = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, INS_A, sizeof INS_A, &p, &n) == 0, "insert /a");
+  CHECK(send_block(c, 3, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 3, "/a"),
+        "index 62 is /a");
+  /* A size update evicts every entry. Index 62 no longer exists, so
+     the repeated block is a COMPRESSION_ERROR, not the memo's /a. */
+  CHECK(send_block(c, 5, EMPTY_TABLE, sizeof EMPTY_TABLE, &p, &n) == 0 && body_is(p, n, 5, "hello\n"),
+        "size update block served");
+  CHECK(send_block(c, 7, DYN_PATH, sizeof DYN_PATH, &p, &n) < 0, "evicted index accepted");
+  CHECK(p && goaway_code(p, n, &code) && code == 9, "evicted index goaway %u", (unsigned)code);
+  CHECK(!body_is(p, n, 7, "/a"), "evicted index served from the memo");
+  host_h2_free(c);
+}
+
+static void test_request_memo_invalid(void) {
+  const uint8_t *p;
+  size_t n;
+  uint32_t code = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, UPPER, sizeof UPPER, &p, &n) == 0 && rst_code(p, n, 1) == 1,
+        "uppercase name rst %ld", p ? rst_code(p, n, 1) : -2);
+  CHECK(send_block(c, 3, UPPER, sizeof UPPER, &p, &n) == 0 && rst_code(p, n, 3) == 1 &&
+            !headers_on(p, n, 3),
+        "repeated uppercase name rst %ld", p ? rst_code(p, n, 3) : -2);
+  /* A valid block between two invalid ones does not make the second
+     one valid. */
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0 && headers_on(p, n, 5), "valid GET");
+  CHECK(send_block(c, 7, UPPER, sizeof UPPER, &p, &n) == 0 && rst_code(p, n, 7) == 1,
+        "uppercase name after a valid block rst %ld", p ? rst_code(p, n, 7) : -2);
+  host_h2_free(c);
+  /* Index 62 on a fresh table is a decode error every time. */
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, DYN_PATH, sizeof DYN_PATH, &p, &n) < 0 && p && goaway_code(p, n, &code) &&
+            code == 9,
+        "index 62 on an empty table goaway %u", (unsigned)code);
+  host_h2_free(c);
+}
+
+static const uint8_t *resp_block(const uint8_t *p, size_t n, uint32_t sid, size_t *bn) {
+  return frame_on(p, n, 1, sid, bn);
+}
+
+static void test_response_memo(void) {
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  uint8_t first[256];
+  size_t first_n;
+  char d0[30], d1[30];
+  static const uint8_t len8[] = {0x0f, 0x0d, 0x01, '8'};
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  /* Start right after a second boundary so the next responses share
+     a date. */
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && contains(h, hn, "text/plain") && contains(h, hn, d1), "first response has literals");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "second");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && !contains(h, hn, "text/plain") && !contains(h, hn, d1) && hn < sizeof first,
+        "second response indexes content-type and date");
+  if (!h || hn >= sizeof first) {
+    host_h2_free(c);
+    return;
+  }
+  memcpy(first, h, hn);
+  first_n = hn;
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "third");
+  h = resp_block(p, n, 5, &hn);
+  host_date_fill(d0);
+  CHECK(h && (memcmp(d0, d1, 29) != 0 || (hn == first_n && memcmp(h, first, hn) == 0)),
+        "same inputs, different block");
+  /* Status. */
+  memo_status = 404;
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "404");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && hn && h[0] == 0x8d, "404 block starts 0x%02x", h && hn ? h[0] : 0);
+  memo_status = 200;
+  CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "200 again");
+  h = resp_block(p, n, 9, &hn);
+  CHECK(h && hn && h[0] == 0x88, "200 block starts 0x%02x", h && hn ? h[0] : 0);
+  /* Date: with everything else equal, the next second's date must be
+     sent, not the memo's index to the previous one. */
+  CHECK(send_block(c, 21, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "same response again");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 23, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "next second");
+  h = resp_block(p, n, 23, &hn);
+  CHECK(h && contains(h, hn, d1), "new date not sent");
+  /* Content-length: the same response once more, then a longer body. */
+  CHECK(send_block(c, 25, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "same response again");
+  memo_body = "hello!!\n";
+  CHECK(send_block(c, 27, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "length 8");
+  h = resp_block(p, n, 27, &hn);
+  CHECK(h && hn >= sizeof len8, "length 8 block");
+  if (h) {
+    size_t i;
+    int saw = 0;
+    for (i = 0; i + sizeof len8 <= hn; i++)
+      if (memcmp(h + i, len8, sizeof len8) == 0) saw = 1;
+    CHECK(saw, "content-length 8 not encoded");
+  }
+  CHECK(body_is(p, n, 27, "hello!!\n"), "length 8 body");
+  memo_body = "hello\n";
+  host_h2_free(c);
+}
+
+/* SETTINGS_HEADER_TABLE_SIZE 0 empties the encoder table. The next
+   response cannot use the memo's indexes into it. */
+static void test_response_memo_table_size(void) {
+  static const uint8_t zero[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+  uint8_t b[64];
+  const uint8_t *p, *h;
+  size_t n, hn = 0, len;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "second");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && !contains(h, hn, "text/plain"), "second indexes content-type");
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 4, 0, 0, zero, sizeof zero);
+  CHECK(host_h2_input(c, b, len) == 0, "settings");
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after settings");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && contains(h, hn, "text/plain"), "content-type indexed into an empty table");
+  {
+    size_t i;
+    int dyn = 0;
+    /* A one-octet indexed field 0xbe..0xff names a dynamic entry. */
+    for (i = 0; h && i < hn; i++)
+      if (h[i] >= 0xbe) dyn = 1;
+    CHECK(!dyn, "dynamic index after the table was emptied");
+  }
+  host_h2_free(c);
+}
+
+/* One stream stays open while thousands of later ids pass through the
+   id index, including ids whose home position collides with it. */
+static void test_stream_index(void) {
+  static uint8_t b[65536];
+  static const uint8_t post_hdr[] = {0x83, 0x87, 0x01, 0x09, '1', '2', '7', '.', '0', '.',
+                                     '0', '.', '1', 0x84};
+  const uint8_t *p;
+  size_t n = 0, len;
+  uint32_t sid, i;
+  int served = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_body = "hello\n";
+  len = put_frame(b, sizeof b, 1, 0x04, 1, post_hdr, sizeof post_hdr);
+  CHECK(host_h2_input(c, b, len) == 0, "open stream 1");
+  for (sid = 3; sid < 3 + 2 * 9000; sid += 2 * 50) {
+    (void)host_h2_pending(c, &n);
+    host_h2_consume(c, n);
+    len = 0;
+    for (i = 0; i < 50; i++)
+      len += put_frame(b + len, sizeof b - len, 1, 0x05, sid + 2 * i, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, len) == 0, "batch at %u", (unsigned)sid);
+    p = host_h2_pending(c, &n);
+    for (i = 0; p && i < 50; i++) served += headers_on(p, n, sid + 2 * i);
+  }
+  CHECK(served == 9000, "served %d of 9000", served);
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 0, 0x01, 1, (const uint8_t *)"x", 1);
+  CHECK(host_h2_input(c, b, len) == 0, "end stream 1");
+  p = host_h2_pending(c, &n);
+  CHECK(p && headers_on(p, n, 1) && rst_code(p, n, 1) < 0, "stream 1 not found after 9000 ids");
+  host_h2_free(c);
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
@@ -397,6 +705,12 @@ int main(void) {
   test_streams_cap(32);
   test_streams_cap(100);
   test_streams_cap(256);
+  test_request_memo_insert();
+  test_request_memo_evict();
+  test_request_memo_invalid();
+  test_response_memo();
+  test_response_memo_table_size();
+  test_stream_index();
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);
     return 1;
