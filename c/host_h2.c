@@ -58,7 +58,6 @@ typedef struct H2Stream {
   uint64_t has_len, length, got;
   uint8_t *hdr;
   size_t hdr_len, hdr_cap;
-  H2Field fields[H2_FIELDS];
   int nfields;
   uint8_t *req_body;
   size_t req_len, req_cap;
@@ -71,7 +70,13 @@ typedef struct H2Stream {
   size_t resp_block_len, resp_block_off;
   uint8_t *resp_body;
   size_t resp_body_len, resp_body_off;
+  /* Last, and never zeroed: only fields[0..nfields) is read. */
+  H2Field fields[H2_FIELDS];
 } H2Stream;
+
+/* The part of H2Stream a new or released stream resets. fields is past
+   it: clearing 128 entries per stream cost more than the request. */
+#define H2_STREAM_HEAD offsetof(H2Stream, fields)
 
 struct HostH2 {
   MuroHttpHandler handler;
@@ -333,7 +338,7 @@ static void stream_release(H2Stream *s) {
     free(s->fields[i].name);
     free(s->fields[i].value);
   }
-  memset(s, 0, sizeof *s);
+  memset(s, 0, H2_STREAM_HEAD);
 }
 
 static int out_add(HostH2 *c, const void *p, size_t n) {
@@ -453,7 +458,7 @@ static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
     }
   }
   if (!s) return NULL;
-  memset(s, 0, sizeof *s);
+  memset(s, 0, H2_STREAM_HEAD);
   s->used = 1;
   s->id = id;
   s->st = h2_muro__tag_StreamState_ssIdle;
@@ -680,7 +685,6 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
   h2sem_Mode mode =
       trailer ? h2sem_muro__tag_Mode_mTrailer : h2sem_muro__tag_Mode_mRequest;
   muro__slice sl = S(blk, n);
-  memset(tmp, 0, sizeof tmp);
   while (off < n) {
     hpack_Fld f = hpack_parseField(sl, off, c->dec.count, c->dec.limit, seen);
     uint64_t st = hpack_fldSt(f);
@@ -783,7 +787,7 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
     return 0;
   }
   fields_free(s->fields, s->nfields);
-  memcpy(s->fields, tmp, sizeof tmp);
+  memcpy(s->fields, tmp, (size_t)nt * sizeof tmp[0]);
   s->nfields = nt;
   s->has_len = h2sem_hsHasLength(hs);
   s->length = h2sem_hsLength(hs);
@@ -1102,11 +1106,11 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     len_n = snprintf(len_txt, sizeof len_txt, "%zu", clen);
     if (len_n < 0 || (size_t)len_n >= sizeof len_txt) send_len = 0;
   }
-  memset(fs, 0, sizeof fs);
   fs[nf].np = (const uint8_t *)":status";
   fs[nf].nl = 7;
   fs[nf].vp = (const uint8_t *)status_txt;
   fs[nf].vl = 3;
+  fs[nf].add = 0;
   nf++;
   while (extra && i < extra_len && !failed) {
     size_t eol = i, colon = 0, ns, ne, vs, ve, nl;
@@ -1132,6 +1136,7 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
           fs[nf].name[k] = ch;
         }
         if (!skip_extra(fs[nf].name, nl) && !has_crlf((const uint8_t *)extra + vs, ve - vs)) {
+          fs[nf].np = NULL;
           fs[nf].nl = nl;
           fs[nf].vp = (const uint8_t *)extra + vs;
           fs[nf].vl = ve - vs;
@@ -1148,6 +1153,7 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     fs[nf].nl = 14;
     fs[nf].vp = (const uint8_t *)len_txt;
     fs[nf].vl = (size_t)len_n;
+    fs[nf].add = 0;
     nf++;
   }
   if (nf < 48) {
@@ -1155,6 +1161,7 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     fs[nf].nl = 4;
     fs[nf].vp = (const uint8_t *)date;
     fs[nf].vl = 29;
+    fs[nf].add = 0;
     nf++;
   } else {
     failed = 1;
