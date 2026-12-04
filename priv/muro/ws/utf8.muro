@@ -1,0 +1,665 @@
+-- Strict UTF-8 (RFC 3629) for WebSocket text (RFC 6455 §5.6, §8.1).
+--
+-- This book decides, one octet at a time, whether the octets of a
+-- text message (or a close reason) are well-formed UTF-8. It is a
+-- deterministic automaton over nine states and thirteen octet
+-- classes: the classes are the rows of RFC 3629 §4 (Table 3-7 of
+-- Unicode 15), so overlong forms (C0, C1, E0 80..9F, F0 80..8F),
+-- surrogates (ED A0..BF), code points past U+10FFFF (F4 90..BF,
+-- F5..FF), and stray continuation octets are refused at the first
+-- octet that makes the input invalid. RFC 6455 §8.1 lets an endpoint
+-- fail the connection as soon as a text message is known to be
+-- invalid. The host carries the state across fragments and across
+-- partly received frames, so a bad octet fails fast wherever it
+-- falls. A message is complete text only when the state is uAccept
+-- after its last octet.
+--
+-- utf8Step is what the host calls per octet. It does not allocate.
+-- utf8Feed folds a slice (the ExUnit wrappers and the closed equations
+-- use it). The evidence at the end includes properties over every
+-- state and class, checked by `mix muro.check` (reject-absorbs,
+-- pending-needs-continuation, continuation-progress, and others), and
+-- closed equations on byte strings, including fragment splits.
+
+-- Types.
+
+-- uAccept: between code points. uTail1..uTail3: that many
+-- continuation octets (80..BF) still owed. uE0, uED, uF0, uF4: the
+-- lead octet restricts the next octet (A0..BF, 80..9F, 90..BF, 80..8F)
+-- and then owes one or two more. uReject absorbs.
+data Utf8 : Type where
+  uAccept : Utf8
+  uTail1 : Utf8
+  uTail2 : Utf8
+  uTail3 : Utf8
+  uE0 : Utf8
+  uED : Utf8
+  uF0 : Utf8
+  uF4 : Utf8
+  uReject : Utf8
+
+-- Octet classes, in octet order.
+data Cls : Type where
+  cAscii : Cls
+  cCont8 : Cls
+  cCont9 : Cls
+  cContA : Cls
+  cC0 : Cls
+  cLead2 : Cls
+  cE0 : Cls
+  cLead3 : Cls
+  cED : Cls
+  cF0 : Cls
+  cLead4 : Cls
+  cF4 : Cls
+  cBad : Cls
+
+-- What a run of octets is, read as text from uAccept. textMore: valid
+-- so far, but a code point is still open (a fragment may end there).
+data Text : Type where
+  textOk : Text
+  textMore : Text
+  textBad : Text
+
+-- Words.
+
+def u8not : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def u8or : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def u8same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+-- Classes.
+
+-- The class of one octet (RFC 3629 §4).
+def byteClass : run Π (+ b : U8) → Cls :=
+  λ (+ b : U8) →
+    match (lti b (toU8 128)) motive (λ _ → Cls)
+      | wtrue => cAscii
+      | wfalse => (match (lti b (toU8 144)) motive (λ _ → Cls)
+      | wtrue => cCont8
+      | wfalse => (match (lti b (toU8 160)) motive (λ _ → Cls)
+      | wtrue => cCont9
+      | wfalse => (match (lti b (toU8 192)) motive (λ _ → Cls)
+      | wtrue => cContA
+      | wfalse => (match (lti b (toU8 194)) motive (λ _ → Cls)
+      | wtrue => cC0
+      | wfalse => (match (lti b (toU8 224)) motive (λ _ → Cls)
+      | wtrue => cLead2
+      | wfalse => (match (eqi b (toU8 224)) motive (λ _ → Cls)
+      | wtrue => cE0
+      | wfalse => (match (eqi b (toU8 237)) motive (λ _ → Cls)
+      | wtrue => cED
+      | wfalse => (match (lti b (toU8 240)) motive (λ _ → Cls)
+      | wtrue => cLead3
+      | wfalse => (match (eqi b (toU8 240)) motive (λ _ → Cls)
+      | wtrue => cF0
+      | wfalse => (match (lti b (toU8 244)) motive (λ _ → Cls)
+      | wtrue => cLead4
+      | wfalse => (match (eqi b (toU8 244)) motive (λ _ → Cls)
+      | wtrue => cF4
+      | wfalse => cBad)))))))))))
+
+def isCont : run Π (+ c : Cls) → WBool :=
+  λ (+ c : Cls) →
+    match c motive (λ _ → WBool)
+      | cAscii => wfalse
+      | cCont8 => wtrue
+      | cCont9 => wtrue
+      | cContA => wtrue
+      | cC0 => wfalse
+      | cLead2 => wfalse
+      | cE0 => wfalse
+      | cLead3 => wfalse
+      | cED => wfalse
+      | cF0 => wfalse
+      | cLead4 => wfalse
+      | cF4 => wfalse
+      | cBad => wfalse
+
+def isAccept : run Π (+ s : Utf8) → WBool :=
+  λ (+ s : Utf8) →
+    match s motive (λ _ → WBool)
+      | uAccept => wtrue
+      | uTail1 => wfalse
+      | uTail2 => wfalse
+      | uTail3 => wfalse
+      | uE0 => wfalse
+      | uED => wfalse
+      | uF0 => wfalse
+      | uF4 => wfalse
+      | uReject => wfalse
+
+def isReject : run Π (+ s : Utf8) → WBool :=
+  λ (+ s : Utf8) →
+    match s motive (λ _ → WBool)
+      | uAccept => wfalse
+      | uTail1 => wfalse
+      | uTail2 => wfalse
+      | uTail3 => wfalse
+      | uE0 => wfalse
+      | uED => wfalse
+      | uF0 => wfalse
+      | uF4 => wfalse
+      | uReject => wtrue
+
+-- Continuation octets still owed before the code point is complete.
+-- uReject owes none: it never completes.
+def owed : run Π (+ s : Utf8) → U64 :=
+  λ (+ s : Utf8) →
+    match s motive (λ _ → U64)
+      | uAccept => toU64 0
+      | uTail1 => toU64 1
+      | uTail2 => toU64 2
+      | uTail3 => toU64 3
+      | uE0 => toU64 2
+      | uED => toU64 2
+      | uF0 => toU64 3
+      | uF4 => toU64 3
+      | uReject => toU64 0
+
+-- The automaton.
+
+def fromAccept : run Π (+ c : Cls) → Utf8 :=
+  λ (+ c : Cls) →
+    match c motive (λ _ → Utf8)
+      | cAscii => uAccept
+      | cCont8 => uReject
+      | cCont9 => uReject
+      | cContA => uReject
+      | cC0 => uReject
+      | cLead2 => uTail1
+      | cE0 => uE0
+      | cLead3 => uTail2
+      | cED => uED
+      | cF0 => uF0
+      | cLead4 => uTail3
+      | cF4 => uF4
+      | cBad => uReject
+
+-- Any continuation octet moves to `then`; anything else rejects.
+def anyCont : run Π (+ c : Cls) → Π (+ then : Utf8) → Utf8 :=
+  λ (+ c : Cls) → λ (+ then : Utf8) →
+    match (isCont c) motive (λ _ → Utf8)
+      | wtrue => then
+      | wfalse => uReject
+
+def utf8Next : run Π (+ s : Utf8) → Π (+ c : Cls) → Utf8 :=
+  λ (+ s : Utf8) → λ (+ c : Cls) →
+    match s motive (λ _ → Utf8)
+      | uAccept => fromAccept c
+      | uTail1 => anyCont c uAccept
+      | uTail2 => anyCont c uTail1
+      | uTail3 => anyCont c uTail2
+      | uE0 =>
+          (match c motive (λ _ → Utf8)
+            | cAscii => uReject
+            | cCont8 => uReject
+            | cCont9 => uReject
+            | cContA => uTail1
+            | cC0 => uReject
+            | cLead2 => uReject
+            | cE0 => uReject
+            | cLead3 => uReject
+            | cED => uReject
+            | cF0 => uReject
+            | cLead4 => uReject
+            | cF4 => uReject
+            | cBad => uReject)
+      | uED =>
+          (match c motive (λ _ → Utf8)
+            | cAscii => uReject
+            | cCont8 => uTail1
+            | cCont9 => uTail1
+            | cContA => uReject
+            | cC0 => uReject
+            | cLead2 => uReject
+            | cE0 => uReject
+            | cLead3 => uReject
+            | cED => uReject
+            | cF0 => uReject
+            | cLead4 => uReject
+            | cF4 => uReject
+            | cBad => uReject)
+      | uF0 =>
+          (match c motive (λ _ → Utf8)
+            | cAscii => uReject
+            | cCont8 => uReject
+            | cCont9 => uTail2
+            | cContA => uTail2
+            | cC0 => uReject
+            | cLead2 => uReject
+            | cE0 => uReject
+            | cLead3 => uReject
+            | cED => uReject
+            | cF0 => uReject
+            | cLead4 => uReject
+            | cF4 => uReject
+            | cBad => uReject)
+      | uF4 =>
+          (match c motive (λ _ → Utf8)
+            | cAscii => uReject
+            | cCont8 => uTail2
+            | cCont9 => uReject
+            | cContA => uReject
+            | cC0 => uReject
+            | cLead2 => uReject
+            | cE0 => uReject
+            | cLead3 => uReject
+            | cED => uReject
+            | cF0 => uReject
+            | cLead4 => uReject
+            | cF4 => uReject
+            | cBad => uReject)
+      | uReject => uReject
+
+-- One octet. This is the host's entry point.
+def utf8Step : run Π (+ s : Utf8) → Π (+ b : U8) → Utf8 :=
+  λ (+ s : Utf8) → λ (+ b : U8) → utf8Next s (byteClass b)
+
+-- Every octet of p, from s.
+def utf8Feed : run Π (+ s : Utf8) → Π (+ p : Slice) → Utf8 :=
+  λ (+ s : Utf8) → λ (+ p : Slice) →
+    sliceFold Utf8 s
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : Utf8) → utf8Step acc b)
+      p
+
+def textOf : run Π (+ s : Utf8) → Text :=
+  λ (+ s : Utf8) →
+    match s motive (λ _ → Text)
+      | uAccept => textOk
+      | uTail1 => textMore
+      | uTail2 => textMore
+      | uTail3 => textMore
+      | uE0 => textMore
+      | uED => textMore
+      | uF0 => textMore
+      | uF4 => textMore
+      | uReject => textBad
+
+-- The octets of one whole message.
+def utf8Check : run Π (+ p : Slice) → Text :=
+  λ (+ p : Slice) → textOf (utf8Feed uAccept p)
+
+-- Two fragments, the state carried across the boundary.
+def utf8Split : run Π (+ a : Slice) → Π (+ b : Slice) → Text :=
+  λ (+ a : Slice) → λ (+ b : Slice) → textOf (utf8Feed (utf8Feed uAccept a) b)
+
+-- Evidence. Properties over every state and class.
+
+-- Reject is final: no later octet repairs the input.
+def reject-absorbs : evidence Π (c : Cls) → {utf8Next uReject c ≡ uReject : Utf8} :=
+  λ (c : Cls) → refl
+
+-- ASCII keeps a boundary a boundary. The host may skip octets below
+-- 0x80 while the state is uAccept on the strength of this.
+def ascii-keeps-accept : evidence {utf8Next uAccept cAscii ≡ uAccept : Utf8} := refl
+
+-- C0, C1, and F5..FF never appear in UTF-8, in any state.
+def c0-c1-never : evidence Π (s : Utf8) → {utf8Next s cC0 ≡ uReject : Utf8} :=
+  λ (s : Utf8) →
+    match s motive (λ (k : Utf8) → {utf8Next k cC0 ≡ uReject : Utf8})
+      | uAccept => refl
+      | uTail1 => refl
+      | uTail2 => refl
+      | uTail3 => refl
+      | uE0 => refl
+      | uED => refl
+      | uF0 => refl
+      | uF4 => refl
+      | uReject => refl
+
+def f5-ff-never : evidence Π (s : Utf8) → {utf8Next s cBad ≡ uReject : Utf8} :=
+  λ (s : Utf8) →
+    match s motive (λ (k : Utf8) → {utf8Next k cBad ≡ uReject : Utf8})
+      | uAccept => refl
+      | uTail1 => refl
+      | uTail2 => refl
+      | uTail3 => refl
+      | uE0 => refl
+      | uED => refl
+      | uF0 => refl
+      | uF4 => refl
+      | uReject => refl
+
+-- A continuation octet cannot start a code point.
+def no-stray-continuation : evidence Π (c : Cls) → {u8or (u8not (isCont c)) (isReject (utf8Next uAccept c)) ≡ wtrue : WBool} :=
+  λ (c : Cls) →
+    match c motive (λ (k : Cls) → {u8or (u8not (isCont k)) (isReject (utf8Next uAccept k)) ≡ wtrue : WBool})
+      | cAscii => refl
+      | cCont8 => refl
+      | cCont9 => refl
+      | cContA => refl
+      | cC0 => refl
+      | cLead2 => refl
+      | cE0 => refl
+      | cLead3 => refl
+      | cED => refl
+      | cF0 => refl
+      | cLead4 => refl
+      | cF4 => refl
+      | cBad => refl
+
+-- Fail fast: inside a code point, anything but a continuation octet
+-- rejects at that octet.
+def pending-needs-continuation : evidence Π (s : Utf8) → Π (c : Cls) → {u8or (isAccept s) (u8or (isCont c) (isReject (utf8Next s c))) ≡ wtrue : WBool} :=
+  λ (s : Utf8) → λ (c : Cls) →
+    match s motive (λ (k0 : Utf8) → {u8or (isAccept k0) (u8or (isCont c) (isReject (utf8Next k0 c))) ≡ wtrue : WBool})
+      | uAccept => (match c motive (λ (k1 : Cls) → {u8or (isAccept uAccept) (u8or (isCont k1) (isReject (utf8Next uAccept k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uTail1 => (match c motive (λ (k1 : Cls) → {u8or (isAccept uTail1) (u8or (isCont k1) (isReject (utf8Next uTail1 k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uTail2 => (match c motive (λ (k1 : Cls) → {u8or (isAccept uTail2) (u8or (isCont k1) (isReject (utf8Next uTail2 k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uTail3 => (match c motive (λ (k1 : Cls) → {u8or (isAccept uTail3) (u8or (isCont k1) (isReject (utf8Next uTail3 k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uE0 => (match c motive (λ (k1 : Cls) → {u8or (isAccept uE0) (u8or (isCont k1) (isReject (utf8Next uE0 k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uED => (match c motive (λ (k1 : Cls) → {u8or (isAccept uED) (u8or (isCont k1) (isReject (utf8Next uED k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uF0 => (match c motive (λ (k1 : Cls) → {u8or (isAccept uF0) (u8or (isCont k1) (isReject (utf8Next uF0 k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uF4 => (match c motive (λ (k1 : Cls) → {u8or (isAccept uF4) (u8or (isCont k1) (isReject (utf8Next uF4 k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uReject => (match c motive (λ (k1 : Cls) → {u8or (isAccept uReject) (u8or (isCont k1) (isReject (utf8Next uReject k1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+
+def continuation-progress : evidence Π (s : Utf8) → Π (c : Cls) → {u8or (isReject (utf8Next s c)) (u8or (isAccept s) (u8same (addi (owed (utf8Next s c)) (toU64 1)) (owed s))) ≡ wtrue : WBool} :=
+  λ (s : Utf8) → λ (c : Cls) →
+    match s motive (λ (k0 : Utf8) → {u8or (isReject (utf8Next k0 c)) (u8or (isAccept k0) (u8same (addi (owed (utf8Next k0 c)) (toU64 1)) (owed k0))) ≡ wtrue : WBool})
+      | uAccept => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uAccept k1)) (u8or (isAccept uAccept) (u8same (addi (owed (utf8Next uAccept k1)) (toU64 1)) (owed uAccept))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uTail1 => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uTail1 k1)) (u8or (isAccept uTail1) (u8same (addi (owed (utf8Next uTail1 k1)) (toU64 1)) (owed uTail1))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uTail2 => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uTail2 k1)) (u8or (isAccept uTail2) (u8same (addi (owed (utf8Next uTail2 k1)) (toU64 1)) (owed uTail2))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uTail3 => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uTail3 k1)) (u8or (isAccept uTail3) (u8same (addi (owed (utf8Next uTail3 k1)) (toU64 1)) (owed uTail3))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uE0 => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uE0 k1)) (u8or (isAccept uE0) (u8same (addi (owed (utf8Next uE0 k1)) (toU64 1)) (owed uE0))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uED => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uED k1)) (u8or (isAccept uED) (u8same (addi (owed (utf8Next uED k1)) (toU64 1)) (owed uED))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uF0 => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uF0 k1)) (u8or (isAccept uF0) (u8same (addi (owed (utf8Next uF0 k1)) (toU64 1)) (owed uF0))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uF4 => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uF4 k1)) (u8or (isAccept uF4) (u8same (addi (owed (utf8Next uF4 k1)) (toU64 1)) (owed uF4))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+      | uReject => (match c motive (λ (k1 : Cls) → {u8or (isReject (utf8Next uReject k1)) (u8or (isAccept uReject) (u8same (addi (owed (utf8Next uReject k1)) (toU64 1)) (owed uReject))) ≡ wtrue : WBool})
+          | cAscii => refl
+          | cCont8 => refl
+          | cCont9 => refl
+          | cContA => refl
+          | cC0 => refl
+          | cLead2 => refl
+          | cE0 => refl
+          | cLead3 => refl
+          | cED => refl
+          | cF0 => refl
+          | cLead4 => refl
+          | cF4 => refl
+          | cBad => refl)
+
+-- Overlong, surrogate, and out-of-range sequences fail at the second
+-- octet (RFC 3629 §3, §4).
+def no-overlong-e0 : evidence {utf8Next uE0 cCont9 ≡ uReject : Utf8} := refl
+def no-overlong-e0-low : evidence {utf8Next uE0 cCont8 ≡ uReject : Utf8} := refl
+def no-overlong-f0 : evidence {utf8Next uF0 cCont8 ≡ uReject : Utf8} := refl
+def no-surrogates : evidence {utf8Next uED cContA ≡ uReject : Utf8} := refl
+def no-past-10ffff : evidence {utf8Next uF4 cCont9 ≡ uReject : Utf8} := refl
+def no-past-10ffff-high : evidence {utf8Next uF4 cContA ≡ uReject : Utf8} := refl
+
+-- Evidence. Closed equations on octets.
+
+def empty-ok : evidence {utf8Check b"" ≡ textOk : Text} := refl
+def ascii-ok : evidence {utf8Check b"Hello-\x7f" ≡ textOk : Text} := refl
+def greek-ok : evidence {utf8Check b"\xce\xba\xe1\xbd\xb9\xcf\x83\xce\xbc\xce\xb5" ≡ textOk : Text} := refl
+def two-octet-low : evidence {utf8Check b"\xc2\x80" ≡ textOk : Text} := refl
+def two-octet-high : evidence {utf8Check b"\xdf\xbf" ≡ textOk : Text} := refl
+def three-octet-low : evidence {utf8Check b"\xe0\xa0\x80" ≡ textOk : Text} := refl
+def last-before-surrogates : evidence {utf8Check b"\xed\x9f\xbf" ≡ textOk : Text} := refl
+def first-after-surrogates : evidence {utf8Check b"\xee\x80\x80" ≡ textOk : Text} := refl
+def bmp-max : evidence {utf8Check b"\xef\xbf\xbf" ≡ textOk : Text} := refl
+def four-octet-low : evidence {utf8Check b"\xf0\x90\x80\x80" ≡ textOk : Text} := refl
+def emoji-ok : evidence {utf8Check b"\xf0\x9f\x98\x80" ≡ textOk : Text} := refl
+def scalar-max : evidence {utf8Check b"\xf4\x8f\xbf\xbf" ≡ textOk : Text} := refl
+
+def overlong-slash-2 : evidence {utf8Check b"\xc0\xaf" ≡ textBad : Text} := refl
+def overlong-slash-3 : evidence {utf8Check b"\xe0\x80\xaf" ≡ textBad : Text} := refl
+def overlong-slash-4 : evidence {utf8Check b"\xf0\x80\x80\xaf" ≡ textBad : Text} := refl
+def overlong-c1 : evidence {utf8Check b"\xc1\xbf" ≡ textBad : Text} := refl
+def surrogate-high : evidence {utf8Check b"\xed\xa0\x80" ≡ textBad : Text} := refl
+def surrogate-low : evidence {utf8Check b"\xed\xbf\xbf" ≡ textBad : Text} := refl
+def past-scalar-max : evidence {utf8Check b"\xf4\x90\x80\x80" ≡ textBad : Text} := refl
+def lead-f5 : evidence {utf8Check b"\xf5\x80\x80\x80" ≡ textBad : Text} := refl
+def lead-ff : evidence {utf8Check b"\xff" ≡ textBad : Text} := refl
+def lone-continuation : evidence {utf8Check b"a\x80b" ≡ textBad : Text} := refl
+def short-sequence : evidence {utf8Check b"\xc3a" ≡ textBad : Text} := refl
+def ascii-after-reject : evidence {utf8Check b"\xffabc" ≡ textBad : Text} := refl
+
+-- A message may end only on a boundary. A fragment may end inside a
+-- code point: that is textMore, not textBad.
+def open-two : evidence {utf8Check b"\xc3" ≡ textMore : Text} := refl
+def open-three : evidence {utf8Check b"\xe2\x82" ≡ textMore : Text} := refl
+def open-four : evidence {utf8Check b"\xf0\x9f\x98" ≡ textMore : Text} := refl
+
+-- Fragment boundaries: the state crosses them. The euro sign E2 82 AC
+-- split after each octet, and a bad octet that arrives only in the
+-- second fragment.
+def split-euro-1 : evidence {utf8Split b"\xe2" b"\x82\xac" ≡ textOk : Text} := refl
+def split-euro-2 : evidence {utf8Split b"\xe2\x82" b"\xac" ≡ textOk : Text} := refl
+def split-open : evidence {utf8Split b"a\xf0" b"\x9f\x98" ≡ textMore : Text} := refl
+def split-surrogate : evidence {utf8Split b"\xed" b"\xa0\x80" ≡ textBad : Text} := refl
+def split-bad-first : evidence {utf8Split b"\xce\xba\xe1\xbd\xb9\xcf\x83\xce\xbc\xce\xb5\xf4\x90\x80\x80" b"edited" ≡ textBad : Text} := refl
+def split-ascii-breaks : evidence {utf8Split b"\xe2\x82" b"x" ≡ textBad : Text} := refl

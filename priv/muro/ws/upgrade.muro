@@ -1,0 +1,358 @@
+-- The WebSocket opening handshake, server side (RFC 6455 §4.2.1).
+--
+-- This book decides whether an HTTP/1.1 request the host has already
+-- framed and parsed (step.muro does that) is a valid WebSocket
+-- upgrade: the method is GET, the version is HTTP/1.1, Upgrade lists
+-- the token websocket and Connection the token Upgrade (both ASCII
+-- case-insensitive, in comma-separated lists, RFC 9110 §5.6.1), Host
+-- is present, there is exactly one Sec-WebSocket-Version and it is 13,
+-- and there is exactly one Sec-WebSocket-Key and it is the base64 of
+-- 16 octets (24 characters, the last two "=", and the 22nd one of
+-- A, Q, g, w so the unused bits are 0). Optional whitespace (SP and
+-- HTAB) around a value or a list element is ignored. It does not
+-- compute Sec-WebSocket-Accept (SHA-1 and base64 stay in the host),
+-- pick a subprotocol, or read a socket.
+--
+-- The host passes the field values as slices. A field that appears
+-- on several lines is passed as those values joined with ",", which
+-- RFC 9110 §5.3 makes the same list. Missing is the empty slice. For
+-- Sec-WebSocket-Version and Sec-WebSocket-Key it also passes how many
+-- lines there were. upgradeCheck names the first rule that fails, in
+-- the order above, and upgradeStatus the response status: 101, 426
+-- for a version this end does not speak (§4.4), and 400 otherwise.
+--
+-- upgradeOf takes the counts as Nats and upgradeOne fixes them at 1,
+-- so the closed equations run as ExUnit tests too. The evidence at
+-- the end includes properties that hold for every value of the fields
+-- a rule does not read (a POST is refused whatever its fields, and
+-- the like), and closed equations on field values.
+
+-- Types.
+
+data Upgrade : Type where
+  upOk : Upgrade
+  upMethod : Upgrade
+  upVersion : Upgrade
+  upUpgrade : Upgrade
+  upConnection : Upgrade
+  upHost : Upgrade
+  upWsVersion : Upgrade
+  upKey : Upgrade
+
+-- The scan of a token list for one token. mode 0: before an element
+-- (whitespace allowed), 1: pos octets of the token matched, 2: the
+-- whole token matched and only whitespace since, 3: this element is
+-- not the token, skip to the next comma. found is 1 once an element
+-- was the token.
+unboxed data Tk : Type where
+  tk : Π (+ found : U64) → Π (+ mode : U64) → Π (+ pos : U64) → Tk
+
+-- The scan of Sec-WebSocket-Key. phase 0: leading whitespace, 1: n
+-- characters of the key read, 2: trailing whitespace, 3: refused.
+unboxed data Ks : Type where
+  ks : Π (+ phase : U64) → Π (+ n : U64) → Ks
+
+-- Words.
+
+def upNot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def upOr : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def upAnd : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def upSame : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def upIn : run Π (+ b : U8) → Π (+ lo : U8) → Π (+ hi : U8) → WBool :=
+  λ (+ b : U8) → λ (+ lo : U8) → λ (+ hi : U8) → upAnd (lei lo b) (lei b hi)
+
+def upAt : run Π (+ s : Slice) → Π (+ i : U64) → U8 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U8)
+      | wsome b => b
+      | wnone => toU8 0
+
+-- Octets.
+
+-- Optional whitespace (RFC 9110 §5.6.3): SP or HTAB.
+def isOws : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) → upOr (eqi b (toU8 32)) (eqi b (toU8 9))
+
+def lower : run Π (+ b : U8) → U8 :=
+  λ (+ b : U8) →
+    match (upIn b (toU8 65) (toU8 90)) motive (λ _ → U8)
+      | wtrue => addi b (toU8 32)
+      | wfalse => b
+
+-- The base64 alphabet of RFC 4648 §4.
+def isB64 : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    upOr (upIn b (toU8 65) (toU8 90))
+      (upOr (upIn b (toU8 97) (toU8 122))
+        (upOr (upIn b (toU8 48) (toU8 57))
+          (upOr (eqi b (toU8 43)) (eqi b (toU8 47)))))
+
+-- The last data character of 16 octets carries 2 bits and 4 zero bits.
+def isB64Last : run Π (+ b : U8) → WBool :=
+  λ (+ b : U8) →
+    upOr (eqi b (toU8 65)) (upOr (eqi b (toU8 81)) (upOr (eqi b (toU8 103)) (eqi b (toU8 119))))
+
+-- Tokens.
+
+-- Does this element end as the token (mode 1 at its full length, or
+-- mode 2)?
+def tkDone : run Π (+ mode : U64) → Π (+ pos : U64) → Π (+ w : Slice) → WBool :=
+  λ (+ mode : U64) → λ (+ pos : U64) → λ (+ w : Slice) →
+    upOr (upAnd (upSame mode (toU64 1)) (upSame pos (sliceLen w))) (upSame mode (toU64 2))
+
+def tkFound : run Π (+ found : U64) → Π (+ mode : U64) → Π (+ pos : U64) → Π (+ w : Slice) → U64 :=
+  λ (+ found : U64) → λ (+ mode : U64) → λ (+ pos : U64) → λ (+ w : Slice) →
+    match (tkDone mode pos w) motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => found
+
+-- Whitespace: allowed before an element, ends a match, allowed after.
+def tkSpace : run Π (+ found : U64) → Π (+ mode : U64) → Π (+ pos : U64) → Π (+ w : Slice) → Tk :=
+  λ (+ found : U64) → λ (+ mode : U64) → λ (+ pos : U64) → λ (+ w : Slice) →
+    match (upSame mode (toU64 1)) motive (λ _ → Tk)
+      | wtrue =>
+          (match (upSame pos (sliceLen w)) motive (λ _ → Tk)
+            | wtrue => tk found (toU64 2) pos
+            | wfalse => tk found (toU64 3) pos)
+      | wfalse => tk found mode pos
+
+-- Any other octet: the next octet of the token, or a mismatch.
+def tkChar : run Π (+ found : U64) → Π (+ mode : U64) → Π (+ pos : U64) → Π (+ w : Slice) → Π (+ b : U8) → Tk :=
+  λ (+ found : U64) → λ (+ mode : U64) → λ (+ pos : U64) → λ (+ w : Slice) → λ (+ b : U8) →
+    match (upAnd (lti mode (toU64 2)) (upAnd (lti pos (sliceLen w)) (eqi (lower b) (lower (upAt w pos))))) motive (λ _ → Tk)
+      | wtrue => tk found (toU64 1) (addi pos (toU64 1))
+      | wfalse => tk found (toU64 3) pos
+
+-- list: commas separate elements. Otherwise a comma is a mismatch.
+def tkStep : run Π (+ w : Slice) → Π (+ list : WBool) → Π (+ acc : Tk) → Π (+ b : U8) → Tk :=
+  λ (+ w : Slice) → λ (+ list : WBool) → λ (+ acc : Tk) → λ (+ b : U8) →
+    match acc motive (λ _ → Tk)
+      | tk found mode pos =>
+          (match (eqi b (toU8 44)) motive (λ _ → Tk)
+            | wtrue =>
+                (match list motive (λ _ → Tk)
+                  | wtrue => tk (tkFound found mode pos w) (toU64 0) (toU64 0)
+                  | wfalse => tk found (toU64 3) pos)
+            | wfalse =>
+                (match (isOws b) motive (λ _ → Tk)
+                  | wtrue => tkSpace found mode pos w
+                  | wfalse => tkChar found mode pos w b))
+
+def tkEnd : run Π (+ w : Slice) → Π (+ acc : Tk) → WBool :=
+  λ (+ w : Slice) → λ (+ acc : Tk) →
+    match acc motive (λ _ → WBool)
+      | tk found mode pos => upOr (upSame found (toU64 1)) (tkDone mode pos w)
+
+def tkScan : run Π (+ v : Slice) → Π (+ w : Slice) → Π (+ list : WBool) → WBool :=
+  λ (+ v : Slice) → λ (+ w : Slice) → λ (+ list : WBool) →
+    tkEnd w (sliceFold Tk (tk (toU64 0) (toU64 0) (toU64 0))
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : Tk) → tkStep w list acc b)
+      v)
+
+-- Is the token w (non-empty, lower case) an element of the list v?
+def hasToken : run Π (+ v : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ v : Slice) → λ (+ w : Slice) → tkScan v w wtrue
+
+-- Is v exactly w, case-insensitively, give or take whitespace?
+def valueIs : run Π (+ v : Slice) → Π (+ w : Slice) → WBool :=
+  λ (+ v : Slice) → λ (+ w : Slice) → tkScan v w wfalse
+
+-- Does this request ask for a WebSocket (Upgrade lists websocket)?
+def isUpgrade : run Π (+ upgrade : Slice) → WBool :=
+  λ (+ upgrade : Slice) → hasToken upgrade b"websocket"
+
+-- Host: anything but whitespace.
+def hostOk : run Π (+ v : Slice) → WBool :=
+  λ (+ v : Slice) →
+    sliceFold WBool wfalse
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : WBool) → upOr acc (upNot (isOws b)))
+      v
+
+-- Sec-WebSocket-Key.
+
+def keyCharOk : run Π (+ n : U64) → Π (+ b : U8) → WBool :=
+  λ (+ n : U64) → λ (+ b : U8) →
+    match (lti n (toU64 21)) motive (λ _ → WBool)
+      | wtrue => isB64 b
+      | wfalse =>
+          (match (upSame n (toU64 21)) motive (λ _ → WBool)
+            | wtrue => isB64Last b
+            | wfalse => upAnd (lti n (toU64 24)) (eqi b (toU8 61)))
+
+def ksStep : run Π (+ acc : Ks) → Π (+ b : U8) → Ks :=
+  λ (+ acc : Ks) → λ (+ b : U8) →
+    match acc motive (λ _ → Ks)
+      | ks phase n =>
+          (match (upSame phase (toU64 3)) motive (λ _ → Ks)
+            | wtrue => ks phase n
+            | wfalse =>
+                (match (isOws b) motive (λ _ → Ks)
+                  | wtrue =>
+                      (match (upSame phase (toU64 1)) motive (λ _ → Ks)
+                        | wtrue =>
+                            (match (upSame n (toU64 24)) motive (λ _ → Ks)
+                              | wtrue => ks (toU64 2) n
+                              | wfalse => ks (toU64 3) n)
+                        | wfalse => ks phase n)
+                  | wfalse =>
+                      (match (upAnd (lti phase (toU64 2)) (keyCharOk n b)) motive (λ _ → Ks)
+                        | wtrue => ks (toU64 1) (addi n (toU64 1))
+                        | wfalse => ks (toU64 3) n)))
+
+def ksEnd : run Π (+ acc : Ks) → WBool :=
+  λ (+ acc : Ks) →
+    match acc motive (λ _ → WBool)
+      | ks phase n => upOr (upAnd (upSame phase (toU64 1)) (upSame n (toU64 24))) (upSame phase (toU64 2))
+
+def keyOk : run Π (+ v : Slice) → WBool :=
+  λ (+ v : Slice) →
+    ksEnd (sliceFold Ks (ks (toU64 0) (toU64 0))
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : Ks) → ksStep acc b)
+      v)
+
+-- The handshake.
+
+def keyRule : run Π (+ key : Slice) → Π (+ nKey : U64) → Upgrade :=
+  λ (+ key : Slice) → λ (+ nKey : U64) →
+    match (upAnd (upSame nKey (toU64 1)) (keyOk key)) motive (λ _ → Upgrade)
+      | wtrue => upOk
+      | wfalse => upKey
+
+def versionRule : run Π (+ wsVersion : Slice) → Π (+ nVersion : U64) → Π (+ key : Slice) → Π (+ nKey : U64) → Upgrade :=
+  λ (+ wsVersion : Slice) → λ (+ nVersion : U64) → λ (+ key : Slice) → λ (+ nKey : U64) →
+    match (upAnd (upSame nVersion (toU64 1)) (valueIs wsVersion b"13")) motive (λ _ → Upgrade)
+      | wtrue => keyRule key nKey
+      | wfalse => upWsVersion
+
+def fieldRules : run Π (+ upgrade : Slice) → Π (+ connection : Slice) → Π (+ host : Slice) → Π (+ wsVersion : Slice) → Π (+ nVersion : U64) → Π (+ key : Slice) → Π (+ nKey : U64) → Upgrade :=
+  λ (+ upgrade : Slice) → λ (+ connection : Slice) → λ (+ host : Slice) → λ (+ wsVersion : Slice) → λ (+ nVersion : U64) → λ (+ key : Slice) → λ (+ nKey : U64) →
+    match (isUpgrade upgrade) motive (λ _ → Upgrade)
+      | wtrue =>
+          (match (hasToken connection b"upgrade") motive (λ _ → Upgrade)
+            | wtrue =>
+                (match (hostOk host) motive (λ _ → Upgrade)
+                  | wtrue => versionRule wsVersion nVersion key nKey
+                  | wfalse => upHost)
+            | wfalse => upConnection)
+      | wfalse => upUpgrade
+
+-- The first rule of §4.2.1 the request breaks, or upOk. The method and
+-- the version are compared exactly (RFC 9110 §9.1: methods are case
+-- sensitive).
+def upgradeCheck : run Π (+ method : Slice) → Π (+ version : Slice) → Π (+ upgrade : Slice) → Π (+ connection : Slice) → Π (+ host : Slice) → Π (+ wsVersion : Slice) → Π (+ nVersion : U64) → Π (+ key : Slice) → Π (+ nKey : U64) → Upgrade :=
+  λ (+ method : Slice) → λ (+ version : Slice) → λ (+ upgrade : Slice) → λ (+ connection : Slice) → λ (+ host : Slice) → λ (+ wsVersion : Slice) → λ (+ nVersion : U64) → λ (+ key : Slice) → λ (+ nKey : U64) →
+    match (sliceEq method b"GET") motive (λ _ → Upgrade)
+      | wtrue =>
+          (match (sliceEq version b"HTTP/1.1") motive (λ _ → Upgrade)
+            | wtrue => fieldRules upgrade connection host wsVersion nVersion key nKey
+            | wfalse => upVersion)
+      | wfalse => upMethod
+
+-- The response status for a verdict.
+def upgradeStatus : run Π (+ u : Upgrade) → U64 :=
+  λ (+ u : Upgrade) →
+    match u motive (λ _ → U64)
+      | upOk => toU64 101
+      | upMethod => toU64 400
+      | upVersion => toU64 400
+      | upUpgrade => toU64 400
+      | upConnection => toU64 400
+      | upHost => toU64 400
+      | upWsVersion => toU64 426
+      | upKey => toU64 400
+
+-- The same answer with the counts as Nats, for the ExUnit suite.
+def upgradeOf : run Π (+ method : Slice) → Π (+ version : Slice) → Π (+ upgrade : Slice) → Π (+ connection : Slice) → Π (+ host : Slice) → Π (+ wsVersion : Slice) → Π (+ nVersion : Nat) → Π (+ key : Slice) → Π (+ nKey : Nat) → Upgrade :=
+  λ (+ method : Slice) → λ (+ version : Slice) → λ (+ upgrade : Slice) → λ (+ connection : Slice) → λ (+ host : Slice) → λ (+ wsVersion : Slice) → λ (+ nVersion : Nat) → λ (+ key : Slice) → λ (+ nKey : Nat) →
+    upgradeCheck method version upgrade connection host wsVersion (toU64 nVersion) key (toU64 nKey)
+
+-- One Sec-WebSocket-Version line and one Sec-WebSocket-Key line.
+def upgradeOne : run Π (+ method : Slice) → Π (+ version : Slice) → Π (+ upgrade : Slice) → Π (+ connection : Slice) → Π (+ host : Slice) → Π (+ wsVersion : Slice) → Π (+ key : Slice) → Upgrade :=
+  λ (+ method : Slice) → λ (+ version : Slice) → λ (+ upgrade : Slice) → λ (+ connection : Slice) → λ (+ host : Slice) → λ (+ wsVersion : Slice) → λ (+ key : Slice) →
+    upgradeCheck method version upgrade connection host wsVersion (toU64 1) key (toU64 1)
+
+-- Evidence. Each rule decides whatever the fields it does not read.
+
+def post-refused : evidence Π (v : Slice) → Π (u : Slice) → Π (c : Slice) → Π (h : Slice) → Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"POST" v u c h wv nv k nk ≡ upMethod : Upgrade} :=
+  λ (v : Slice) → λ (u : Slice) → λ (c : Slice) → λ (h : Slice) → λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def lower-get-refused : evidence Π (v : Slice) → Π (u : Slice) → Π (c : Slice) → Π (h : Slice) → Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"get" v u c h wv nv k nk ≡ upMethod : Upgrade} :=
+  λ (v : Slice) → λ (u : Slice) → λ (c : Slice) → λ (h : Slice) → λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def http10-refused : evidence Π (u : Slice) → Π (c : Slice) → Π (h : Slice) → Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.0" u c h wv nv k nk ≡ upVersion : Upgrade} :=
+  λ (u : Slice) → λ (c : Slice) → λ (h : Slice) → λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def no-upgrade-refused : evidence Π (c : Slice) → Π (h : Slice) → Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.1" b"" c h wv nv k nk ≡ upUpgrade : Upgrade} :=
+  λ (c : Slice) → λ (h : Slice) → λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def h2c-is-not-websocket : evidence Π (c : Slice) → Π (h : Slice) → Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.1" b"h2c" c h wv nv k nk ≡ upUpgrade : Upgrade} :=
+  λ (c : Slice) → λ (h : Slice) → λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def keep-alive-is-not-upgrade : evidence Π (h : Slice) → Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.1" b"websocket" b"keep-alive" h wv nv k nk ≡ upConnection : Upgrade} :=
+  λ (h : Slice) → λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def no-host-refused : evidence Π (wv : Slice) → Π (nv : U64) → Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b" " wv nv k nk ≡ upHost : Upgrade} :=
+  λ (wv : Slice) → λ (nv : U64) → λ (k : Slice) → λ (nk : U64) → refl
+
+def version-8-refused : evidence Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"8" (toU64 1) k nk ≡ upWsVersion : Upgrade} :=
+  λ (k : Slice) → λ (nk : U64) → refl
+
+def two-versions-refused : evidence Π (k : Slice) → Π (nk : U64) → {upgradeCheck b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" (toU64 2) k nk ≡ upWsVersion : Upgrade} :=
+  λ (k : Slice) → λ (nk : U64) → refl
+
+def two-keys-refused : evidence {upgradeCheck b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" (toU64 1) b"dGhlIHNhbXBsZSBub25jZQ==" (toU64 2) ≡ upKey : Upgrade} := refl
+
+def version-426 : evidence {upgradeStatus upWsVersion ≡ toU64 426 : U64} := refl
+def ok-101 : evidence {upgradeStatus upOk ≡ toU64 101 : U64} := refl
+
+-- Evidence. Closed equations.
+
+-- RFC 6455 §1.3 and §4.1: the sample handshake.
+def rfc-sample : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"server.example.com" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upOk : Upgrade} := refl
+def upgrade-case : evidence {upgradeOne b"GET" b"HTTP/1.1" b"WebSocket" b"upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upOk : Upgrade} := refl
+def upgrade-list : evidence {upgradeOne b"GET" b"HTTP/1.1" b"h2c, websocket" b"keep-alive,Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upOk : Upgrade} := refl
+def upgrade-ows : evidence {upgradeOne b"GET" b"HTTP/1.1" b" websocket\t" b"Upgrade , close" b"h" b" 13 " b" dGhlIHNhbXBsZSBub25jZQ== " ≡ upOk : Upgrade} := refl
+def upgrade-websockets : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websockets" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upUpgrade : Upgrade} := refl
+def upgrade-prefix : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websock" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upUpgrade : Upgrade} := refl
+def upgrade-inner-space : evidence {upgradeOne b"GET" b"HTTP/1.1" b"web socket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upUpgrade : Upgrade} := refl
+def connection-upgrades : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"upgrades" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upConnection : Upgrade} := refl
+def version-list : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13, 8" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upWsVersion : Upgrade} := refl
+def version-missing : evidence {upgradeOf b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"" 0 b"dGhlIHNhbXBsZSBub25jZQ==" 1 ≡ upWsVersion : Upgrade} := refl
+def version-130 : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"130" b"dGhlIHNhbXBsZSBub25jZQ==" ≡ upWsVersion : Upgrade} := refl
+def key-missing : evidence {upgradeOf b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" 1 b"" 0 ≡ upKey : Upgrade} := refl
+def key-short : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ=" ≡ upKey : Upgrade} := refl
+def key-long : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZQ===" ≡ upKey : Upgrade} := refl
+-- 17 octets encode to 24 characters with one "=".
+def key-17-octets : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZXM=" ≡ upKey : Upgrade} := refl
+def key-bad-char : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25j*Q==" ≡ upKey : Upgrade} := refl
+def key-padding-bits : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBsZSBub25jZR==" ≡ upKey : Upgrade} := refl
+def key-inner-space : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"dGhlIHNhbXBs ZSBub25jZQ==" ≡ upKey : Upgrade} := refl
+def key-zeros : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"AAAAAAAAAAAAAAAAAAAAAA==" ≡ upOk : Upgrade} := refl
+def key-max : evidence {upgradeOne b"GET" b"HTTP/1.1" b"websocket" b"Upgrade" b"h" b"13" b"/////////////////////w==" ≡ upOk : Upgrade} := refl
+
+def token-alone : evidence {hasToken b"websocket" b"websocket" ≡ wtrue : WBool} := refl
+def token-last : evidence {hasToken b"a, b,websocket" b"websocket" ≡ wtrue : WBool} := refl
+def token-first : evidence {hasToken b"WEBSOCKET , a" b"websocket" ≡ wtrue : WBool} := refl
+def token-empty-elements : evidence {hasToken b",, upgrade ,," b"upgrade" ≡ wtrue : WBool} := refl
+def token-absent : evidence {hasToken b"a, b" b"websocket" ≡ wfalse : WBool} := refl
+def token-empty : evidence {hasToken b"" b"upgrade" ≡ wfalse : WBool} := refl
+def value-not-list : evidence {valueIs b"13,13" b"13" ≡ wfalse : WBool} := refl
+def host-empty : evidence {hostOk b"" ≡ wfalse : WBool} := refl
+def host-port : evidence {hostOk b"example.com:8080" ≡ wtrue : WBool} := refl

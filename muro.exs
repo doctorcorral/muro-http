@@ -38,6 +38,15 @@
     {"priv/muro/challenge/decide.muro", "c/generated/decide.c", [kind: :c]},
     {"priv/muro/challenge/decide.muro", MuroHttp.Decide, "lib/muro_http/decide.ex"},
     {"priv/muro/challenge/decide.muro", MuroHttp.DecideTest, "test/decide_test.exs",
-     [kind: :exunit, impl: MuroHttp.Decide]}
+     [kind: :exunit, impl: MuroHttp.Decide]},
+    {"priv/muro/ws/utf8.muro", MuroHttp.WsUtf8, "lib/muro_http/ws_utf8.ex"},
+    {"priv/muro/ws/utf8.muro", MuroHttp.WsUtf8Test, "test/ws_utf8_test.exs",
+     [kind: :exunit, impl: MuroHttp.WsUtf8, imports: false]},
+    {"priv/muro/ws/frame.muro", MuroHttp.WsFrame, "lib/muro_http/ws_frame.ex"},
+    {"priv/muro/ws/frame.muro", MuroHttp.WsFrameTest, "test/ws_frame_test.exs",
+     [kind: :exunit, impl: MuroHttp.WsFrame, imports: false]},
+    {"priv/muro/ws/upgrade.muro", MuroHttp.WsUpgrade, "lib/muro_http/ws_upgrade.ex"},
+    {"priv/muro/ws/upgrade.muro", MuroHttp.WsUpgradeTest, "test/ws_upgrade_test.exs",
+     [kind: :exunit, impl: MuroHttp.WsUpgrade, imports: false]}
   ]
 ]

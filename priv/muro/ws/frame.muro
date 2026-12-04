@@ -1,0 +1,1143 @@
+-- WebSocket framing (RFC 6455 §5, §7.4).
+--
+-- This book decides, for octets the host already holds: the frame
+-- header of §5.2 (FIN, RSV1-3, the opcode, MASK, and the 7-, 16-, or
+-- 64-bit payload length), the masking rule of §5.1 and §5.3 (a client
+-- masks every frame, a server masks none), the control-frame rules of
+-- §5.5 (FIN set, payload at most 125 octets), the fragmentation rules
+-- of §5.4 (no continuation without a started message, no new data
+-- frame inside a fragmented one, control frames allowed in between),
+-- and the Close payload and status code of §5.5.1 and §7.4. It does
+-- not read a socket, unmask a payload, decode UTF-8 (utf8.muro does),
+-- or keep a clock. No extension is negotiated, so every RSV bit must
+-- be 0.
+--
+-- parseHead takes the octets at the start of a frame and returns a
+-- Head: kind 0 ok, 1 more (the header has not all arrived), 2 fail
+-- the connection with close status code (1002 protocol error, 1009
+-- too big). An accepted Head carries FIN, the opcode, the payload
+-- length, the header length (2 to 14, the masking key included), and
+-- the MASK bit. The 16- and 64-bit lengths must be minimal (§5.2), and
+-- the most significant bit of the 64-bit length must be 0. The host
+-- passes its role and its largest accepted payload.
+--
+-- fragNext and fragFault are the message state: no message open, or a
+-- text or binary message open. A refused frame keeps the state. The
+-- evidence at the end includes properties over every header field,
+-- every state, opcode, and FIN bit, checked by `mix muro.check`
+-- (rsv-refused, server-needs-mask, control-needs-fin, no-interleave,
+-- control-keeps-message, and others), and closed equations on frame
+-- headers and Close payloads.
+--
+-- parseHead, fragNext, fragFault, fragTextual, closeKind, closeReply,
+-- and validCode are what the host calls. Only parseHead reads a slice.
+-- The Nat wrappers (headKindAt, headLen, headSize) exist so the closed
+-- equations run as ExUnit tests too.
+
+-- Types.
+
+-- Opcodes of §5.2. opReserved is 3-7 and B-F.
+data Op : Type where
+  opCont : Op
+  opText : Op
+  opBinary : Op
+  opClose : Op
+  opPing : Op
+  opPong : Op
+  opReserved : Op
+
+-- Which end this is. A server requires masked frames; a client
+-- refuses them (§5.1).
+data Role : Type where
+  roleServer : Role
+  roleClient : Role
+
+-- The 7-bit payload length field: 0-125 is the length, 126 a 16-bit
+-- length follows, 127 a 64-bit length follows.
+data Form : Type where
+  form7 : Form
+  form16 : Form
+  form64 : Form
+
+-- Why the first two octets are refused.
+data Fault : Type where
+  hfNone : Fault
+  hfRsv : Fault
+  hfOpcode : Fault
+  hfMask : Fault
+  hfControlFin : Fault
+  hfControlLen : Fault
+
+-- What the receiver does with a header.
+data Kind : Type where
+  kOk : Kind
+  kMore : Kind
+  kProtocol : Kind
+  kTooBig : Kind
+
+-- The message state of §5.4.
+data Frag : Type where
+  fragIdle : Frag
+  fragText : Frag
+  fragBinary : Frag
+
+data FragFault : Type where
+  ffNone : FragFault
+  ffUnstarted : FragFault
+  ffInterleaved : FragFault
+  ffReserved : FragFault
+
+-- A received Close payload (§5.5.1, §7.4). closeEmpty: no status code
+-- (the peer's status is 1005). closeShort: one octet. closeCode: a
+-- status code that may not be sent on the wire. closeReason: the
+-- reason is not UTF-8.
+data Close : Type where
+  closeEmpty : Close
+  closeOk : Close
+  closeShort : Close
+  closeCode : Close
+  closeReason : Close
+
+-- A parsed frame header. kind 0 ok, 1 more, 2 fail with code. fin
+-- and masked are 0 or 1. op is the 4-bit opcode. hlen counts the
+-- masking key.
+unboxed data Head : Type where
+  frame : Π (+ kind : U64) → Π (+ code : U64) → Π (+ fin : U64) → Π (+ op : U64) → Π (+ len : U64) → Π (+ hlen : U64) → Π (+ masked : U64) → Head
+
+-- Words.
+
+def isNil : run Π (+ n : U64) → WBool :=
+  λ (+ n : U64) → eqi n (toU64 0)
+
+def same : run Π (+ a : U64) → Π (+ b : U64) → WBool :=
+  λ (+ a : U64) → λ (+ b : U64) → eqi a b
+
+def wnot : run Π (+ a : WBool) → WBool :=
+  λ (+ a : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wfalse
+      | wfalse => wtrue
+
+def wor : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => wtrue
+      | wfalse => b
+
+def wand : run Π (+ a : WBool) → Π (+ b : WBool) → WBool :=
+  λ (+ a : WBool) → λ (+ b : WBool) →
+    match a motive (λ _ → WBool)
+      | wtrue => b
+      | wfalse => wfalse
+
+def has : run Π (+ w : U64) → Π (+ bit : U64) → WBool :=
+  λ (+ w : U64) → λ (+ bit : U64) → wnot (isNil (andi w bit))
+
+def bit : run Π (+ b : WBool) → U64 :=
+  λ (+ b : WBool) →
+    match b motive (λ _ → U64)
+      | wtrue => toU64 1
+      | wfalse => toU64 0
+
+-- Between lo and hi, both included.
+def within : run Π (+ c : U64) → Π (+ lo : U64) → Π (+ hi : U64) → WBool :=
+  λ (+ c : U64) → λ (+ lo : U64) → λ (+ hi : U64) →
+    wand (lei lo c) (lei c hi)
+
+-- Constants.
+
+def codeNormal : run U64 := toU64 1000
+def codeProtocol : run U64 := toU64 1002
+def codeInvalid : run U64 := toU64 1007
+def codeTooBig : run U64 := toU64 1009
+def maxControl : run U64 := toU64 125
+def defaultMaxLen : run U64 := toU64 16777216
+
+-- Octets. Shifts are multiplication by a power of two, as in h2.muro:
+-- a shift amount is a Nat, which the C backend builds on every call.
+
+def oct : run Π (+ s : Slice) → Π (+ i : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    match (sliceGet s i) motive (λ _ → U64)
+      | wsome b => asU64 b
+      | wnone => toU64 0
+
+def be16 : run Π (+ s : Slice) → Π (+ i : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    ori (muli (oct s i) (toU64 256)) (oct s (addi i (toU64 1)))
+
+def be32 : run Π (+ s : Slice) → Π (+ i : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    ori (muli (be16 s i) (toU64 65536)) (be16 s (addi i (toU64 2)))
+
+def be64 : run Π (+ s : Slice) → Π (+ i : U64) → U64 :=
+  λ (+ s : Slice) → λ (+ i : U64) →
+    ori (muli (be32 s i) (toU64 4294967296)) (be32 s (addi i (toU64 4)))
+
+-- Header fields (§5.2).
+
+def opOf : run Π (+ w : U64) → Op :=
+  λ (+ w : U64) →
+    match (same w (toU64 0)) motive (λ _ → Op)
+      | wtrue => opCont
+      | wfalse => (match (same w (toU64 1)) motive (λ _ → Op)
+      | wtrue => opText
+      | wfalse => (match (same w (toU64 2)) motive (λ _ → Op)
+      | wtrue => opBinary
+      | wfalse => (match (same w (toU64 8)) motive (λ _ → Op)
+      | wtrue => opClose
+      | wfalse => (match (same w (toU64 9)) motive (λ _ → Op)
+      | wtrue => opPing
+      | wfalse => (match (same w (toU64 10)) motive (λ _ → Op)
+      | wtrue => opPong
+      | wfalse => opReserved)))))
+
+-- The wire opcode of an Op. opReserved maps to 3, the first reserved
+-- code.
+def opWord : run Π (+ op : Op) → U64 :=
+  λ (+ op : Op) →
+    match op motive (λ _ → U64)
+      | opCont => toU64 0
+      | opText => toU64 1
+      | opBinary => toU64 2
+      | opClose => toU64 8
+      | opPing => toU64 9
+      | opPong => toU64 10
+      | opReserved => toU64 3
+
+def formOf : run Π (+ l7 : U64) → Form :=
+  λ (+ l7 : U64) →
+    match (lti l7 (toU64 126)) motive (λ _ → Form)
+      | wtrue => form7
+      | wfalse =>
+          (match (same l7 (toU64 126)) motive (λ _ → Form)
+            | wtrue => form16
+            | wfalse => form64)
+
+def isControl : run Π (+ op : Op) → WBool :=
+  λ (+ op : Op) →
+    match op motive (λ _ → WBool)
+      | opCont => wfalse
+      | opText => wfalse
+      | opBinary => wfalse
+      | opClose => wtrue
+      | opPing => wtrue
+      | opPong => wtrue
+      | opReserved => wfalse
+
+-- Text, binary, or continuation: the frames that carry a message.
+def isData : run Π (+ op : Op) → WBool :=
+  λ (+ op : Op) →
+    match op motive (λ _ → WBool)
+      | opCont => wtrue
+      | opText => wtrue
+      | opBinary => wtrue
+      | opClose => wfalse
+      | opPing => wfalse
+      | opPong => wfalse
+      | opReserved => wfalse
+
+-- Text or binary: the frames that start a message.
+def isStart : run Π (+ op : Op) → WBool :=
+  λ (+ op : Op) →
+    match op motive (λ _ → WBool)
+      | opCont => wfalse
+      | opText => wtrue
+      | opBinary => wtrue
+      | opClose => wfalse
+      | opPing => wfalse
+      | opPong => wfalse
+      | opReserved => wfalse
+
+def isReservedOp : run Π (+ op : Op) → WBool :=
+  λ (+ op : Op) →
+    match op motive (λ _ → WBool)
+      | opCont => wfalse
+      | opText => wfalse
+      | opBinary => wfalse
+      | opClose => wfalse
+      | opPing => wfalse
+      | opPong => wfalse
+      | opReserved => wtrue
+
+def isForm7 : run Π (+ f : Form) → WBool :=
+  λ (+ f : Form) →
+    match f motive (λ _ → WBool)
+      | form7 => wtrue
+      | form16 => wfalse
+      | form64 => wfalse
+
+-- §5.1: frames from a client are masked, frames from a server are not.
+-- The role is this end, so a server reads masked frames.
+def maskOk : run Π (+ role : Role) → Π (+ masked : WBool) → WBool :=
+  λ (+ role : Role) → λ (+ masked : WBool) →
+    match role motive (λ _ → WBool)
+      | roleServer => masked
+      | roleClient => wnot masked
+
+-- §5.5: a control frame is not fragmented and carries at most 125
+-- octets. A 16- or 64-bit length is at least 126 once it is minimal,
+-- so form7 is that bound.
+def ctlFault : run Π (+ op : Op) → Π (+ fin : WBool) → Π (+ form : Form) → Fault :=
+  λ (+ op : Op) → λ (+ fin : WBool) → λ (+ form : Form) →
+    match (isControl op) motive (λ _ → Fault)
+      | wtrue =>
+          (match fin motive (λ _ → Fault)
+            | wtrue =>
+                (match (isForm7 form) motive (λ _ → Fault)
+                  | wtrue => hfNone
+                  | wfalse => hfControlLen)
+            | wfalse => hfControlFin)
+      | wfalse => hfNone
+
+-- The rules on the first two octets, in the order they are checked.
+-- rsv0 is wtrue when RSV1-3 are all 0.
+def headFault : run Π (+ fin : WBool) → Π (+ rsv0 : WBool) → Π (+ op : Op) → Π (+ masked : WBool) → Π (+ role : Role) → Π (+ form : Form) → Fault :=
+  λ (+ fin : WBool) → λ (+ rsv0 : WBool) → λ (+ op : Op) → λ (+ masked : WBool) → λ (+ role : Role) → λ (+ form : Form) →
+    match rsv0 motive (λ _ → Fault)
+      | wtrue =>
+          (match (isReservedOp op) motive (λ _ → Fault)
+            | wtrue => hfOpcode
+            | wfalse =>
+                (match (maskOk role masked) motive (λ _ → Fault)
+                  | wtrue => ctlFault op fin form
+                  | wfalse => hfMask))
+      | wfalse => hfRsv
+
+def isNoFault : run Π (+ f : Fault) → WBool :=
+  λ (+ f : Fault) →
+    match f motive (λ _ → WBool)
+      | hfNone => wtrue
+      | hfRsv => wfalse
+      | hfOpcode => wfalse
+      | hfMask => wfalse
+      | hfControlFin => wfalse
+      | hfControlLen => wfalse
+
+def isMaskFault : run Π (+ f : Fault) → WBool :=
+  λ (+ f : Fault) →
+    match f motive (λ _ → WBool)
+      | hfNone => wfalse
+      | hfRsv => wfalse
+      | hfOpcode => wfalse
+      | hfMask => wtrue
+      | hfControlFin => wfalse
+      | hfControlLen => wfalse
+
+def isFinFault : run Π (+ f : Fault) → WBool :=
+  λ (+ f : Fault) →
+    match f motive (λ _ → WBool)
+      | hfNone => wfalse
+      | hfRsv => wfalse
+      | hfOpcode => wfalse
+      | hfMask => wfalse
+      | hfControlFin => wtrue
+      | hfControlLen => wfalse
+
+def isLenFault : run Π (+ f : Fault) → WBool :=
+  λ (+ f : Fault) →
+    match f motive (λ _ → WBool)
+      | hfNone => wfalse
+      | hfRsv => wfalse
+      | hfOpcode => wfalse
+      | hfMask => wfalse
+      | hfControlFin => wfalse
+      | hfControlLen => wtrue
+
+-- Frame header (§5.2).
+
+def hMore : run Head :=
+  frame (toU64 1) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def hFail : run Π (+ code : U64) → Head :=
+  λ (+ code : U64) →
+    frame (toU64 2) code (toU64 0) (toU64 0) (toU64 0) (toU64 0) (toU64 0)
+
+def finOf : run Π (+ b0 : U64) → WBool :=
+  λ (+ b0 : U64) → has b0 (toU64 128)
+
+def rsvZero : run Π (+ b0 : U64) → WBool :=
+  λ (+ b0 : U64) → isNil (andi b0 (toU64 112))
+
+def maskedOf : run Π (+ b1 : U64) → WBool :=
+  λ (+ b1 : U64) → has b1 (toU64 128)
+
+def keyLen : run Π (+ b1 : U64) → U64 :=
+  λ (+ b1 : U64) →
+    match (maskedOf b1) motive (λ _ → U64)
+      | wtrue => toU64 4
+      | wfalse => toU64 0
+
+-- The payload length is known and minimal. base is 2, 4, or 10.
+def sized : run Π (+ s : Slice) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ len : U64) → Π (+ base : U64) → Π (+ maxLen : U64) → Head :=
+  λ (+ s : Slice) → λ (+ b0 : U64) → λ (+ b1 : U64) → λ (+ len : U64) → λ (+ base : U64) → λ (+ maxLen : U64) →
+    match (lti maxLen len) motive (λ _ → Head)
+      | wtrue => hFail codeTooBig
+      | wfalse =>
+          (match (lti (sliceLen s) (addi base (keyLen b1))) motive (λ _ → Head)
+            | wtrue => hMore
+            | wfalse => frame (toU64 0) (toU64 0) (bit (finOf b0)) (andi b0 (toU64 15)) len (addi base (keyLen b1)) (bit (maskedOf b1)))
+
+def len16 : run Π (+ s : Slice) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ maxLen : U64) → Head :=
+  λ (+ s : Slice) → λ (+ b0 : U64) → λ (+ b1 : U64) → λ (+ maxLen : U64) →
+    match (lti (sliceLen s) (toU64 4)) motive (λ _ → Head)
+      | wtrue => hMore
+      | wfalse =>
+          (match (lti (be16 s (toU64 2)) (toU64 126)) motive (λ _ → Head)
+            | wtrue => hFail codeProtocol
+            | wfalse => sized s b0 b1 (be16 s (toU64 2)) (toU64 4) maxLen)
+
+def len64 : run Π (+ s : Slice) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ maxLen : U64) → Head :=
+  λ (+ s : Slice) → λ (+ b0 : U64) → λ (+ b1 : U64) → λ (+ maxLen : U64) →
+    match (lti (sliceLen s) (toU64 10)) motive (λ _ → Head)
+      | wtrue => hMore
+      | wfalse =>
+          (match (lei (toU64 128) (oct s (toU64 2))) motive (λ _ → Head)
+            | wtrue => hFail codeProtocol
+            | wfalse =>
+                (match (lti (be64 s (toU64 2)) (toU64 65536)) motive (λ _ → Head)
+                  | wtrue => hFail codeProtocol
+                  | wfalse => sized s b0 b1 (be64 s (toU64 2)) (toU64 10) maxLen))
+
+def lenStage : run Π (+ s : Slice) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ form : Form) → Π (+ maxLen : U64) → Head :=
+  λ (+ s : Slice) → λ (+ b0 : U64) → λ (+ b1 : U64) → λ (+ form : Form) → λ (+ maxLen : U64) →
+    match form motive (λ _ → Head)
+      | form7 => sized s b0 b1 (andi b1 (toU64 127)) (toU64 2) maxLen
+      | form16 => len16 s b0 b1 maxLen
+      | form64 => len64 s b0 b1 maxLen
+
+def headAt : run Π (+ s : Slice) → Π (+ b0 : U64) → Π (+ b1 : U64) → Π (+ role : Role) → Π (+ maxLen : U64) → Head :=
+  λ (+ s : Slice) → λ (+ b0 : U64) → λ (+ b1 : U64) → λ (+ role : Role) → λ (+ maxLen : U64) →
+    match (isNoFault (headFault (finOf b0) (rsvZero b0) (opOf (andi b0 (toU64 15))) (maskedOf b1) role (formOf (andi b1 (toU64 127))))) motive (λ _ → Head)
+      | wtrue => lenStage s b0 b1 (formOf (andi b1 (toU64 127))) maxLen
+      | wfalse => hFail codeProtocol
+
+-- One frame header at the start of s. role is this end. maxLen is the
+-- largest payload this end accepts (1009 above it). Octets past the
+-- header are not read.
+def parseHead : run Π (+ s : Slice) → Π (+ role : Role) → Π (+ maxLen : U64) → Head :=
+  λ (+ s : Slice) → λ (+ role : Role) → λ (+ maxLen : U64) →
+    match (lti (sliceLen s) (toU64 2)) motive (λ _ → Head)
+      | wtrue => hMore
+      | wfalse => headAt s (oct s (toU64 0)) (oct s (toU64 1)) role maxLen
+
+def kindOf : run Π (+ h : Head) → Kind :=
+  λ (+ h : Head) →
+    match h motive (λ _ → Kind)
+      | frame kind code fin op len hlen masked =>
+          (match (same kind (toU64 0)) motive (λ _ → Kind)
+            | wtrue => kOk
+            | wfalse =>
+                (match (same kind (toU64 1)) motive (λ _ → Kind)
+                  | wtrue => kMore
+                  | wfalse =>
+                      (match (same code codeTooBig) motive (λ _ → Kind)
+                        | wtrue => kTooBig
+                        | wfalse => kProtocol)))
+
+def headOpOf : run Π (+ h : Head) → Op :=
+  λ (+ h : Head) →
+    match h motive (λ _ → Op)
+      | frame kind code fin op len hlen masked => opOf op
+
+def headLenOf : run Π (+ h : Head) → U64 :=
+  λ (+ h : Head) →
+    match h motive (λ _ → U64)
+      | frame kind code fin op len hlen masked => len
+
+def headSizeOf : run Π (+ h : Head) → U64 :=
+  λ (+ h : Head) →
+    match h motive (λ _ → U64)
+      | frame kind code fin op len hlen masked => hlen
+
+-- The same answers as data, for the ExUnit suite. headKind uses
+-- defaultMaxLen (16 MiB); headKindAt takes the limit as a Nat.
+def headKind : run Π (+ s : Slice) → Π (+ role : Role) → Kind :=
+  λ (+ s : Slice) → λ (+ role : Role) → kindOf (parseHead s role defaultMaxLen)
+
+def headKindAt : run Π (+ s : Slice) → Π (+ role : Role) → Π (+ mx : Nat) → Kind :=
+  λ (+ s : Slice) → λ (+ role : Role) → λ (+ mx : Nat) → kindOf (parseHead s role (toU64 mx))
+
+def headOp : run Π (+ s : Slice) → Π (+ role : Role) → Op :=
+  λ (+ s : Slice) → λ (+ role : Role) → headOpOf (parseHead s role defaultMaxLen)
+
+def headLen : run Π (+ s : Slice) → Π (+ role : Role) → Nat :=
+  λ (+ s : Slice) → λ (+ role : Role) → toNat (headLenOf (parseHead s role defaultMaxLen))
+
+def headSize : run Π (+ s : Slice) → Π (+ role : Role) → Nat :=
+  λ (+ s : Slice) → λ (+ role : Role) → toNat (headSizeOf (parseHead s role defaultMaxLen))
+
+-- Fragmentation (§5.4).
+
+-- Why a frame does not fit the message state. Control frames always
+-- fit: they may arrive between the fragments of a message.
+def fragFault : run Π (+ s : Frag) → Π (+ op : Op) → Π (+ fin : WBool) → FragFault :=
+  λ (+ s : Frag) → λ (+ op : Op) → λ (+ fin : WBool) →
+    match op motive (λ _ → FragFault)
+      | opCont =>
+          (match s motive (λ _ → FragFault)
+            | fragIdle => ffUnstarted
+            | fragText => ffNone
+            | fragBinary => ffNone)
+      | opText =>
+          (match s motive (λ _ → FragFault)
+            | fragIdle => ffNone
+            | fragText => ffInterleaved
+            | fragBinary => ffInterleaved)
+      | opBinary =>
+          (match s motive (λ _ → FragFault)
+            | fragIdle => ffNone
+            | fragText => ffInterleaved
+            | fragBinary => ffInterleaved)
+      | opClose => ffNone
+      | opPing => ffNone
+      | opPong => ffNone
+      | opReserved => ffReserved
+
+-- The state after an accepted frame.
+def fragMove : run Π (+ s : Frag) → Π (+ op : Op) → Π (+ fin : WBool) → Frag :=
+  λ (+ s : Frag) → λ (+ op : Op) → λ (+ fin : WBool) →
+    match op motive (λ _ → Frag)
+      | opCont =>
+          (match fin motive (λ _ → Frag)
+            | wtrue => fragIdle
+            | wfalse => s)
+      | opText =>
+          (match fin motive (λ _ → Frag)
+            | wtrue => fragIdle
+            | wfalse => fragText)
+      | opBinary =>
+          (match fin motive (λ _ → Frag)
+            | wtrue => fragIdle
+            | wfalse => fragBinary)
+      | opClose => s
+      | opPing => s
+      | opPong => s
+      | opReserved => s
+
+def fragKeep : run Π (+ f : FragFault) → Π (+ s : Frag) → Π (+ t : Frag) → Frag :=
+  λ (+ f : FragFault) → λ (+ s : Frag) → λ (+ t : Frag) →
+    match f motive (λ _ → Frag)
+      | ffNone => t
+      | ffUnstarted => s
+      | ffInterleaved => s
+      | ffReserved => s
+
+-- The state after a frame. A refused frame keeps s.
+def fragNext : run Π (+ s : Frag) → Π (+ op : Op) → Π (+ fin : WBool) → Frag :=
+  λ (+ s : Frag) → λ (+ op : Op) → λ (+ fin : WBool) →
+    fragKeep (fragFault s op fin) s (fragMove s op fin)
+
+-- Is this frame's payload text (§5.6)? A text frame, or a continuation
+-- of a text message.
+def fragTextual : run Π (+ s : Frag) → Π (+ op : Op) → WBool :=
+  λ (+ s : Frag) → λ (+ op : Op) →
+    match op motive (λ _ → WBool)
+      | opCont =>
+          (match s motive (λ _ → WBool)
+            | fragIdle => wfalse
+            | fragText => wtrue
+            | fragBinary => wfalse)
+      | opText => wtrue
+      | opBinary => wfalse
+      | opClose => wfalse
+      | opPing => wfalse
+      | opPong => wfalse
+      | opReserved => wfalse
+
+def isIdle : run Π (+ s : Frag) → WBool :=
+  λ (+ s : Frag) →
+    match s motive (λ _ → WBool)
+      | fragIdle => wtrue
+      | fragText => wfalse
+      | fragBinary => wfalse
+
+def fragRank : run Π (+ s : Frag) → U64 :=
+  λ (+ s : Frag) →
+    match s motive (λ _ → U64)
+      | fragIdle => toU64 0
+      | fragText => toU64 1
+      | fragBinary => toU64 2
+
+def isFragOk : run Π (+ f : FragFault) → WBool :=
+  λ (+ f : FragFault) →
+    match f motive (λ _ → WBool)
+      | ffNone => wtrue
+      | ffUnstarted => wfalse
+      | ffInterleaved => wfalse
+      | ffReserved => wfalse
+
+def isInterleaved : run Π (+ f : FragFault) → WBool :=
+  λ (+ f : FragFault) →
+    match f motive (λ _ → WBool)
+      | ffNone => wfalse
+      | ffUnstarted => wfalse
+      | ffInterleaved => wtrue
+      | ffReserved => wfalse
+
+-- Close (§5.5.1, §7.4).
+
+-- Status codes that may appear in a Close frame (§7.4.1, §7.4.2):
+-- 1000-1003, 1007-1011, and 3000-4999. 1004-1006 and 1015 are never
+-- sent, and 0-999, 1012-2999 (save those), and 5000 and up are not
+-- registered or not allowed.
+def validCode : run Π (+ c : U64) → WBool :=
+  λ (+ c : U64) →
+    wor (within c (toU64 1000) (toU64 1003))
+      (wor (within c (toU64 1007) (toU64 1011))
+        (within c (toU64 3000) (toU64 4999)))
+
+-- len is the payload length, code the first two octets as a word (any
+-- value when len is under 2), reasonOk whether octets 2.. are UTF-8.
+def closeKind : run Π (+ len : U64) → Π (+ code : U64) → Π (+ reasonOk : WBool) → Close :=
+  λ (+ len : U64) → λ (+ code : U64) → λ (+ reasonOk : WBool) →
+    match (isNil len) motive (λ _ → Close)
+      | wtrue => closeEmpty
+      | wfalse =>
+          (match (same len (toU64 1)) motive (λ _ → Close)
+            | wtrue => closeShort
+            | wfalse =>
+                (match (validCode code) motive (λ _ → Close)
+                  | wtrue =>
+                      (match reasonOk motive (λ _ → Close)
+                        | wtrue => closeOk
+                        | wfalse => closeReason)
+                  | wfalse => closeCode))
+
+-- The status code of the Close this end answers with. 0: a Close with
+-- no payload. An accepted code is echoed (§5.5.1).
+def closeReply : run Π (+ k : Close) → Π (+ code : U64) → U64 :=
+  λ (+ k : Close) → λ (+ code : U64) →
+    match k motive (λ _ → U64)
+      | closeEmpty => toU64 0
+      | closeOk => code
+      | closeShort => codeProtocol
+      | closeCode => codeProtocol
+      | closeReason => codeInvalid
+
+-- A Close payload as octets, for the ExUnit suite.
+def closeOf : run Π (+ p : Slice) → Π (+ reasonOk : WBool) → Close :=
+  λ (+ p : Slice) → λ (+ reasonOk : WBool) → closeKind (sliceLen p) (be16 p (toU64 0)) reasonOk
+
+def codeOk : run Π (+ c : Nat) → WBool :=
+  λ (+ c : Nat) → validCode (toU64 c)
+
+-- Evidence. Properties over every header field.
+
+-- No extension is negotiated, so any RSV bit fails (§5.2).
+def rsv-refused : evidence Π (fin : WBool) → Π (op : Op) → Π (masked : WBool) → Π (role : Role) → Π (form : Form) → {headFault fin wfalse op masked role form ≡ hfRsv : Fault} :=
+  λ (fin : WBool) → λ (op : Op) → λ (masked : WBool) → λ (role : Role) → λ (form : Form) → refl
+
+-- Opcodes 3-7 and B-F fail (§5.2).
+def reserved-opcode-refused : evidence Π (fin : WBool) → Π (masked : WBool) → Π (role : Role) → Π (form : Form) → {headFault fin wtrue opReserved masked role form ≡ hfOpcode : Fault} :=
+  λ (fin : WBool) → λ (masked : WBool) → λ (role : Role) → λ (form : Form) → refl
+
+-- A data frame of any length and either FIN passes the control rules.
+def data-any-length : evidence Π (fin : WBool) → Π (form : Form) → {headFault fin wtrue opText wtrue roleServer form ≡ hfNone : Fault} :=
+  λ (fin : WBool) → λ (form : Form) → refl
+
+def binary-any-length : evidence Π (fin : WBool) → Π (form : Form) → {headFault fin wtrue opBinary wtrue roleServer form ≡ hfNone : Fault} :=
+  λ (fin : WBool) → λ (form : Form) → refl
+
+def continuation-any-length : evidence Π (fin : WBool) → Π (form : Form) → {headFault fin wtrue opCont wtrue roleServer form ≡ hfNone : Fault} :=
+  λ (fin : WBool) → λ (form : Form) → refl
+
+-- A server fails every unmasked frame that gets past RSV and opcode (§5.1).
+def server-needs-mask : evidence Π (fin : WBool) → Π (op : Op) → Π (form : Form) → {wor (isReservedOp op) (isMaskFault (headFault fin wtrue op wfalse roleServer form)) ≡ wtrue : WBool} :=
+  λ (fin : WBool) → λ (op : Op) → λ (form : Form) →
+    match op motive (λ (k0 : Op) → {wor (isReservedOp k0) (isMaskFault (headFault fin wtrue k0 wfalse roleServer form)) ≡ wtrue : WBool})
+      | opCont => refl
+      | opText => refl
+      | opBinary => refl
+      | opClose => refl
+      | opPing => refl
+      | opPong => refl
+      | opReserved => refl
+
+-- A client fails every masked frame from the server (§5.1).
+def client-refuses-mask : evidence Π (fin : WBool) → Π (op : Op) → Π (form : Form) → {wor (isReservedOp op) (isMaskFault (headFault fin wtrue op wtrue roleClient form)) ≡ wtrue : WBool} :=
+  λ (fin : WBool) → λ (op : Op) → λ (form : Form) →
+    match op motive (λ (k0 : Op) → {wor (isReservedOp k0) (isMaskFault (headFault fin wtrue k0 wtrue roleClient form)) ≡ wtrue : WBool})
+      | opCont => refl
+      | opText => refl
+      | opBinary => refl
+      | opClose => refl
+      | opPing => refl
+      | opPong => refl
+      | opReserved => refl
+
+-- A fragmented control frame fails, whatever its length (§5.5).
+def control-needs-fin : evidence Π (op : Op) → Π (form : Form) → {wor (wnot (isControl op)) (isFinFault (headFault wfalse wtrue op wtrue roleServer form)) ≡ wtrue : WBool} :=
+  λ (op : Op) → λ (form : Form) →
+    match op motive (λ (k0 : Op) → {wor (wnot (isControl k0)) (isFinFault (headFault wfalse wtrue k0 wtrue roleServer form)) ≡ wtrue : WBool})
+      | opCont => refl
+      | opText => refl
+      | opBinary => refl
+      | opClose => refl
+      | opPing => refl
+      | opPong => refl
+      | opReserved => refl
+
+-- A control frame with a 16- or 64-bit length fails: its payload is over 125 octets (§5.5).
+def control-max-125 : evidence Π (op : Op) → Π (form : Form) → {wor (wnot (isControl op)) (wor (isForm7 form) (isLenFault (headFault wtrue wtrue op wtrue roleServer form))) ≡ wtrue : WBool} :=
+  λ (op : Op) → λ (form : Form) →
+    match op motive (λ (k0 : Op) → {wor (wnot (isControl k0)) (wor (isForm7 form) (isLenFault (headFault wtrue wtrue k0 wtrue roleServer form))) ≡ wtrue : WBool})
+      | opCont => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opCont)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opCont wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+      | opText => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opText)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opText wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+      | opBinary => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opBinary)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opBinary wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+      | opClose => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opClose)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opClose wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+      | opPing => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opPing)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opPing wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+      | opPong => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opPong)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opPong wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+      | opReserved => (match form motive (λ (k1 : Form) → {wor (wnot (isControl opReserved)) (wor (isForm7 k1) (isLenFault (headFault wtrue wtrue opReserved wtrue roleServer k1))) ≡ wtrue : WBool})
+          | form7 => refl
+          | form16 => refl
+          | form64 => refl)
+
+-- A final, short, masked control frame is accepted by a server.
+def masked-control-ok : evidence Π (op : Op) → {wor (wnot (isControl op)) (isNoFault (headFault wtrue wtrue op wtrue roleServer form7)) ≡ wtrue : WBool} :=
+  λ (op : Op) →
+    match op motive (λ (k0 : Op) → {wor (wnot (isControl k0)) (isNoFault (headFault wtrue wtrue k0 wtrue roleServer form7)) ≡ wtrue : WBool})
+      | opCont => refl
+      | opText => refl
+      | opBinary => refl
+      | opClose => refl
+      | opPing => refl
+      | opPong => refl
+      | opReserved => refl
+
+-- Evidence. Properties over every message state, opcode, and FIN bit.
+
+-- A refused frame leaves the message state where it was.
+def refused-keeps-message : evidence Π (s : Frag) → Π (op : Op) → Π (fin : WBool) → {wor (isFragOk (fragFault s op fin)) (same (fragRank (fragNext s op fin)) (fragRank s)) ≡ wtrue : WBool} :=
+  λ (s : Frag) → λ (op : Op) → λ (fin : WBool) →
+    match s motive (λ (k0 : Frag) → {wor (isFragOk (fragFault k0 op fin)) (same (fragRank (fragNext k0 op fin)) (fragRank k0)) ≡ wtrue : WBool})
+      | fragIdle => (match op motive (λ (k1 : Op) → {wor (isFragOk (fragFault fragIdle k1 fin)) (same (fragRank (fragNext fragIdle k1 fin)) (fragRank fragIdle)) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opCont k2)) (same (fragRank (fragNext fragIdle opCont k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opText k2)) (same (fragRank (fragNext fragIdle opText k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opBinary k2)) (same (fragRank (fragNext fragIdle opBinary k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opClose k2)) (same (fragRank (fragNext fragIdle opClose k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opPing k2)) (same (fragRank (fragNext fragIdle opPing k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opPong k2)) (same (fragRank (fragNext fragIdle opPong k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragIdle opReserved k2)) (same (fragRank (fragNext fragIdle opReserved k2)) (fragRank fragIdle)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+      | fragText => (match op motive (λ (k1 : Op) → {wor (isFragOk (fragFault fragText k1 fin)) (same (fragRank (fragNext fragText k1 fin)) (fragRank fragText)) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opCont k2)) (same (fragRank (fragNext fragText opCont k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opText k2)) (same (fragRank (fragNext fragText opText k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opBinary k2)) (same (fragRank (fragNext fragText opBinary k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opClose k2)) (same (fragRank (fragNext fragText opClose k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opPing k2)) (same (fragRank (fragNext fragText opPing k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opPong k2)) (same (fragRank (fragNext fragText opPong k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragText opReserved k2)) (same (fragRank (fragNext fragText opReserved k2)) (fragRank fragText)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+      | fragBinary => (match op motive (λ (k1 : Op) → {wor (isFragOk (fragFault fragBinary k1 fin)) (same (fragRank (fragNext fragBinary k1 fin)) (fragRank fragBinary)) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opCont k2)) (same (fragRank (fragNext fragBinary opCont k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opText k2)) (same (fragRank (fragNext fragBinary opText k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opBinary k2)) (same (fragRank (fragNext fragBinary opBinary k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opClose k2)) (same (fragRank (fragNext fragBinary opClose k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opPing k2)) (same (fragRank (fragNext fragBinary opPing k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opPong k2)) (same (fragRank (fragNext fragBinary opPong k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isFragOk (fragFault fragBinary opReserved k2)) (same (fragRank (fragNext fragBinary opReserved k2)) (fragRank fragBinary)) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+
+-- Inside a fragmented message, a new text or binary frame fails (§5.4).
+def no-interleave : evidence Π (s : Frag) → Π (op : Op) → Π (fin : WBool) → {wor (isIdle s) (wor (wnot (isStart op)) (isInterleaved (fragFault s op fin))) ≡ wtrue : WBool} :=
+  λ (s : Frag) → λ (op : Op) → λ (fin : WBool) →
+    match s motive (λ (k0 : Frag) → {wor (isIdle k0) (wor (wnot (isStart op)) (isInterleaved (fragFault k0 op fin))) ≡ wtrue : WBool})
+      | fragIdle => (match op motive (λ (k1 : Op) → {wor (isIdle fragIdle) (wor (wnot (isStart k1)) (isInterleaved (fragFault fragIdle k1 fin))) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opCont)) (isInterleaved (fragFault fragIdle opCont k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opText)) (isInterleaved (fragFault fragIdle opText k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opBinary)) (isInterleaved (fragFault fragIdle opBinary k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opClose)) (isInterleaved (fragFault fragIdle opClose k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opPing)) (isInterleaved (fragFault fragIdle opPing k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opPong)) (isInterleaved (fragFault fragIdle opPong k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragIdle) (wor (wnot (isStart opReserved)) (isInterleaved (fragFault fragIdle opReserved k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+      | fragText => (match op motive (λ (k1 : Op) → {wor (isIdle fragText) (wor (wnot (isStart k1)) (isInterleaved (fragFault fragText k1 fin))) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opCont)) (isInterleaved (fragFault fragText opCont k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opText)) (isInterleaved (fragFault fragText opText k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opBinary)) (isInterleaved (fragFault fragText opBinary k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opClose)) (isInterleaved (fragFault fragText opClose k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opPing)) (isInterleaved (fragFault fragText opPing k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opPong)) (isInterleaved (fragFault fragText opPong k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragText) (wor (wnot (isStart opReserved)) (isInterleaved (fragFault fragText opReserved k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+      | fragBinary => (match op motive (λ (k1 : Op) → {wor (isIdle fragBinary) (wor (wnot (isStart k1)) (isInterleaved (fragFault fragBinary k1 fin))) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opCont)) (isInterleaved (fragFault fragBinary opCont k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opText)) (isInterleaved (fragFault fragBinary opText k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opBinary)) (isInterleaved (fragFault fragBinary opBinary k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opClose)) (isInterleaved (fragFault fragBinary opClose k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opPing)) (isInterleaved (fragFault fragBinary opPing k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opPong)) (isInterleaved (fragFault fragBinary opPong k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isIdle fragBinary) (wor (wnot (isStart opReserved)) (isInterleaved (fragFault fragBinary opReserved k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+
+-- An accepted final data frame leaves no message open.
+def fin-ends-message : evidence Π (s : Frag) → Π (op : Op) → {wor (wnot (isFragOk (fragFault s op wtrue))) (wor (wnot (isData op)) (isIdle (fragNext s op wtrue))) ≡ wtrue : WBool} :=
+  λ (s : Frag) → λ (op : Op) →
+    match s motive (λ (k0 : Frag) → {wor (wnot (isFragOk (fragFault k0 op wtrue))) (wor (wnot (isData op)) (isIdle (fragNext k0 op wtrue))) ≡ wtrue : WBool})
+      | fragIdle => (match op motive (λ (k1 : Op) → {wor (wnot (isFragOk (fragFault fragIdle k1 wtrue))) (wor (wnot (isData k1)) (isIdle (fragNext fragIdle k1 wtrue))) ≡ wtrue : WBool})
+          | opCont => refl
+          | opText => refl
+          | opBinary => refl
+          | opClose => refl
+          | opPing => refl
+          | opPong => refl
+          | opReserved => refl)
+      | fragText => (match op motive (λ (k1 : Op) → {wor (wnot (isFragOk (fragFault fragText k1 wtrue))) (wor (wnot (isData k1)) (isIdle (fragNext fragText k1 wtrue))) ≡ wtrue : WBool})
+          | opCont => refl
+          | opText => refl
+          | opBinary => refl
+          | opClose => refl
+          | opPing => refl
+          | opPong => refl
+          | opReserved => refl)
+      | fragBinary => (match op motive (λ (k1 : Op) → {wor (wnot (isFragOk (fragFault fragBinary k1 wtrue))) (wor (wnot (isData k1)) (isIdle (fragNext fragBinary k1 wtrue))) ≡ wtrue : WBool})
+          | opCont => refl
+          | opText => refl
+          | opBinary => refl
+          | opClose => refl
+          | opPing => refl
+          | opPong => refl
+          | opReserved => refl)
+
+-- A message is open after a frame only if it was open before, or the frame started it without FIN.
+def open-needs-data : evidence Π (s : Frag) → Π (op : Op) → Π (fin : WBool) → {wor (isIdle (fragNext s op fin)) (wor (wnot (isIdle s)) (wand (isStart op) (wnot fin))) ≡ wtrue : WBool} :=
+  λ (s : Frag) → λ (op : Op) → λ (fin : WBool) →
+    match s motive (λ (k0 : Frag) → {wor (isIdle (fragNext k0 op fin)) (wor (wnot (isIdle k0)) (wand (isStart op) (wnot fin))) ≡ wtrue : WBool})
+      | fragIdle => (match op motive (λ (k1 : Op) → {wor (isIdle (fragNext fragIdle k1 fin)) (wor (wnot (isIdle fragIdle)) (wand (isStart k1) (wnot fin))) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opCont k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opCont) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opText k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opText) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opBinary k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opBinary) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opClose k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opClose) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opPing k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opPing) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opPong k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opPong) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragIdle opReserved k2)) (wor (wnot (isIdle fragIdle)) (wand (isStart opReserved) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+      | fragText => (match op motive (λ (k1 : Op) → {wor (isIdle (fragNext fragText k1 fin)) (wor (wnot (isIdle fragText)) (wand (isStart k1) (wnot fin))) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opCont k2)) (wor (wnot (isIdle fragText)) (wand (isStart opCont) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opText k2)) (wor (wnot (isIdle fragText)) (wand (isStart opText) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opBinary k2)) (wor (wnot (isIdle fragText)) (wand (isStart opBinary) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opClose k2)) (wor (wnot (isIdle fragText)) (wand (isStart opClose) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opPing k2)) (wor (wnot (isIdle fragText)) (wand (isStart opPing) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opPong k2)) (wor (wnot (isIdle fragText)) (wand (isStart opPong) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragText opReserved k2)) (wor (wnot (isIdle fragText)) (wand (isStart opReserved) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+      | fragBinary => (match op motive (λ (k1 : Op) → {wor (isIdle (fragNext fragBinary k1 fin)) (wor (wnot (isIdle fragBinary)) (wand (isStart k1) (wnot fin))) ≡ wtrue : WBool})
+          | opCont => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opCont k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opCont) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opText => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opText k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opText) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opBinary => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opBinary k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opBinary) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opClose => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opClose k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opClose) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPing => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opPing k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opPing) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opPong => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opPong k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opPong) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl)
+          | opReserved => (match fin motive (λ (k2 : WBool) → {wor (isIdle (fragNext fragBinary opReserved k2)) (wor (wnot (isIdle fragBinary)) (wand (isStart opReserved) (wnot k2))) ≡ wtrue : WBool})
+              | wtrue => refl
+              | wfalse => refl))
+
+-- Only a text frame, or a continuation of a text message, carries text (§5.6).
+def textual-is-text : evidence Π (s : Frag) → Π (op : Op) → {wor (wnot (fragTextual s op)) (wor (same (opWord op) (toU64 1)) (wand (same (opWord op) (toU64 0)) (same (fragRank s) (toU64 1)))) ≡ wtrue : WBool} :=
+  λ (s : Frag) → λ (op : Op) →
+    match s motive (λ (k0 : Frag) → {wor (wnot (fragTextual k0 op)) (wor (same (opWord op) (toU64 1)) (wand (same (opWord op) (toU64 0)) (same (fragRank k0) (toU64 1)))) ≡ wtrue : WBool})
+      | fragIdle => (match op motive (λ (k1 : Op) → {wor (wnot (fragTextual fragIdle k1)) (wor (same (opWord k1) (toU64 1)) (wand (same (opWord k1) (toU64 0)) (same (fragRank fragIdle) (toU64 1)))) ≡ wtrue : WBool})
+          | opCont => refl
+          | opText => refl
+          | opBinary => refl
+          | opClose => refl
+          | opPing => refl
+          | opPong => refl
+          | opReserved => refl)
+      | fragText => (match op motive (λ (k1 : Op) → {wor (wnot (fragTextual fragText k1)) (wor (same (opWord k1) (toU64 1)) (wand (same (opWord k1) (toU64 0)) (same (fragRank fragText) (toU64 1)))) ≡ wtrue : WBool})
+          | opCont => refl
+          | opText => refl
+          | opBinary => refl
+          | opClose => refl
+          | opPing => refl
+          | opPong => refl
+          | opReserved => refl)
+      | fragBinary => (match op motive (λ (k1 : Op) → {wor (wnot (fragTextual fragBinary k1)) (wor (same (opWord k1) (toU64 1)) (wand (same (opWord k1) (toU64 0)) (same (fragRank fragBinary) (toU64 1)))) ≡ wtrue : WBool})
+          | opCont => refl
+          | opText => refl
+          | opBinary => refl
+          | opClose => refl
+          | opPing => refl
+          | opPong => refl
+          | opReserved => refl)
+
+-- Control frames pass through a fragmented message and leave its state
+-- alone (§5.4).
+def close-keeps-message : evidence Π (s : Frag) → Π (fin : WBool) → {fragNext s opClose fin ≡ s : Frag} :=
+  λ (s : Frag) → λ (fin : WBool) → refl
+
+def ping-keeps-message : evidence Π (s : Frag) → Π (fin : WBool) → {fragNext s opPing fin ≡ s : Frag} :=
+  λ (s : Frag) → λ (fin : WBool) → refl
+
+def pong-keeps-message : evidence Π (s : Frag) → Π (fin : WBool) → {fragNext s opPong fin ≡ s : Frag} :=
+  λ (s : Frag) → λ (fin : WBool) → refl
+
+def control-fits-message : evidence Π (s : Frag) → Π (fin : WBool) → {fragFault s opPing fin ≡ ffNone : FragFault} :=
+  λ (s : Frag) → λ (fin : WBool) → refl
+
+-- A continuation with no message open fails (§5.4).
+def unstarted-continuation : evidence Π (fin : WBool) → {fragFault fragIdle opCont fin ≡ ffUnstarted : FragFault} :=
+  λ (fin : WBool) → refl
+
+def text-opens : evidence {fragNext fragIdle opText wfalse ≡ fragText : Frag} := refl
+def binary-opens : evidence {fragNext fragIdle opBinary wfalse ≡ fragBinary : Frag} := refl
+def continuation-continues : evidence {fragNext fragText opCont wfalse ≡ fragText : Frag} := refl
+def continuation-ends : evidence {fragNext fragBinary opCont wtrue ≡ fragIdle : Frag} := refl
+def single-text : evidence {fragNext fragIdle opText wtrue ≡ fragIdle : Frag} := refl
+def text-in-binary : evidence {fragFault fragBinary opText wtrue ≡ ffInterleaved : FragFault} := refl
+def binary-in-text : evidence {fragFault fragText opBinary wfalse ≡ ffInterleaved : FragFault} := refl
+def text-continuation-is-text : evidence {fragTextual fragText opCont ≡ wtrue : WBool} := refl
+def binary-continuation-is-not-text : evidence {fragTextual fragBinary opCont ≡ wfalse : WBool} := refl
+
+-- Evidence. Close payloads.
+
+-- An empty Close has no status code; one octet is never valid
+-- (§5.5.1), whatever the code word and the reason.
+def close-empty : evidence Π (code : U64) → Π (r : WBool) → {closeKind (toU64 0) code r ≡ closeEmpty : Close} :=
+  λ (code : U64) → λ (r : WBool) → refl
+
+def close-one-octet : evidence Π (code : U64) → Π (r : WBool) → {closeKind (toU64 1) code r ≡ closeShort : Close} :=
+  λ (code : U64) → λ (r : WBool) → refl
+
+-- What this end answers: an accepted code is echoed, a bad payload is
+-- 1002, a bad reason is 1007.
+def reply-echoes : evidence Π (code : U64) → {closeReply closeOk code ≡ code : U64} :=
+  λ (code : U64) → refl
+
+def reply-short : evidence Π (code : U64) → {closeReply closeShort code ≡ toU64 1002 : U64} :=
+  λ (code : U64) → refl
+
+def reply-code : evidence Π (code : U64) → {closeReply closeCode code ≡ toU64 1002 : U64} :=
+  λ (code : U64) → refl
+
+def reply-reason : evidence Π (code : U64) → {closeReply closeReason code ≡ toU64 1007 : U64} :=
+  λ (code : U64) → refl
+
+-- Codes that are refused whatever the reason (§7.4.1, §7.4.2).
+def close-0 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 0) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-999 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 999) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-1004 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1004) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-1005 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1005) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-1006 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1006) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-1012 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1012) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-1015 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1015) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-1016 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 1016) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-2999 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 2999) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-5000 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 5000) r ≡ closeCode : Close} := λ (r : WBool) → refl
+def close-65535 : evidence Π (r : WBool) → {closeKind (toU64 2) (toU64 65535) r ≡ closeCode : Close} := λ (r : WBool) → refl
+
+-- Codes that are accepted with a UTF-8 reason.
+def close-1000 : evidence {closeKind (toU64 2) (toU64 1000) wtrue ≡ closeOk : Close} := refl
+def close-1003 : evidence {closeKind (toU64 2) (toU64 1003) wtrue ≡ closeOk : Close} := refl
+def close-1007 : evidence {closeKind (toU64 2) (toU64 1007) wtrue ≡ closeOk : Close} := refl
+def close-1011 : evidence {closeKind (toU64 2) (toU64 1011) wtrue ≡ closeOk : Close} := refl
+def close-3000 : evidence {closeKind (toU64 9) (toU64 3000) wtrue ≡ closeOk : Close} := refl
+def close-4999 : evidence {closeKind (toU64 125) (toU64 4999) wtrue ≡ closeOk : Close} := refl
+def close-bad-reason : evidence {closeKind (toU64 5) (toU64 1000) wfalse ≡ closeReason : Close} := refl
+
+-- The same rules on payload octets.
+def close-of-empty : evidence {closeOf b"" wtrue ≡ closeEmpty : Close} := refl
+def close-of-one : evidence {closeOf b"\x03" wtrue ≡ closeShort : Close} := refl
+def close-of-normal : evidence {closeOf b"\x03\xe8" wtrue ≡ closeOk : Close} := refl
+def close-of-reason : evidence {closeOf b"\x03\xe8bye" wtrue ≡ closeOk : Close} := refl
+def close-of-1005 : evidence {closeOf b"\x03\xed" wtrue ≡ closeCode : Close} := refl
+def close-of-4999 : evidence {closeOf b"\x13\x87" wtrue ≡ closeOk : Close} := refl
+def close-of-5000 : evidence {closeOf b"\x13\x88" wtrue ≡ closeCode : Close} := refl
+def code-ok-1001 : evidence {codeOk 1001 ≡ wtrue : WBool} := refl
+def code-ok-1010 : evidence {codeOk 1010 ≡ wtrue : WBool} := refl
+def code-ok-1014 : evidence {codeOk 1014 ≡ wfalse : WBool} := refl
+
+-- Evidence. Frame headers (§5.2, §5.7).
+
+-- Fewer than two octets is always more, whatever the role and limit.
+def empty-head : evidence Π (role : Role) → Π (mx : U64) → {kindOf (parseHead b"" role mx) ≡ kMore : Kind} :=
+  λ (role : Role) → λ (mx : U64) → refl
+
+def one-octet-head : evidence Π (role : Role) → Π (mx : U64) → {kindOf (parseHead b"\x81" role mx) ≡ kMore : Kind} :=
+  λ (role : Role) → λ (mx : U64) → refl
+
+-- RFC 6455 §5.7: an unmasked "Hello" from a server, and the masked one
+-- from a client.
+def hello-client : evidence {headKind b"\x81\x05\x48\x65\x6c\x6c\x6f" roleClient ≡ kOk : Kind} := refl
+def hello-client-op : evidence {headOp b"\x81\x05\x48\x65\x6c\x6c\x6f" roleClient ≡ opText : Op} := refl
+def hello-client-len : evidence {headLen b"\x81\x05\x48\x65\x6c\x6c\x6f" roleClient ≡ 5 : Nat} := refl
+def hello-client-size : evidence {headSize b"\x81\x05\x48\x65\x6c\x6c\x6f" roleClient ≡ 2 : Nat} := refl
+def hello-server : evidence {headKind b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58" roleServer ≡ kOk : Kind} := refl
+def hello-server-size : evidence {headSize b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58" roleServer ≡ 6 : Nat} := refl
+def hello-unmasked-to-server : evidence {headKind b"\x81\x05\x48\x65\x6c\x6c\x6f" roleServer ≡ kProtocol : Kind} := refl
+def hello-masked-to-client : evidence {headKind b"\x81\x85\x37\xfa\x21\x3d" roleClient ≡ kProtocol : Kind} := refl
+-- A fragmented unmasked text message, and an unmasked Ping and Pong.
+def frag-first : evidence {headOp b"\x01\x03Hel" roleClient ≡ opText : Op} := refl
+def frag-last : evidence {headOp b"\x80\x02lo" roleClient ≡ opCont : Op} := refl
+def ping-hello : evidence {headOp b"\x89\x05Hello" roleClient ≡ opPing : Op} := refl
+def pong-hello : evidence {headOp b"\x8a\x05Hello" roleClient ≡ opPong : Op} := refl
+-- 256 octets and 64 KiB of binary data, unmasked.
+def len-256 : evidence {headLen b"\x82\x7e\x01\x00" roleClient ≡ 256 : Nat} := refl
+def size-256 : evidence {headSize b"\x82\x7e\x01\x00" roleClient ≡ 4 : Nat} := refl
+def len-65536 : evidence {headLen b"\x82\x7f\x00\x00\x00\x00\x00\x01\x00\x00" roleClient ≡ 65536 : Nat} := refl
+def size-65536 : evidence {headSize b"\x82\x7f\x00\x00\x00\x00\x00\x01\x00\x00" roleClient ≡ 10 : Nat} := refl
+def len-masked-max-16 : evidence {headLen b"\x82\xfe\xff\xff\x01\x02\x03\x04" roleServer ≡ 65535 : Nat} := refl
+def size-masked-64 : evidence {headSize b"\x82\xff\x00\x00\x00\x00\x00\x01\x00\x00\x01\x02\x03\x04" roleServer ≡ 14 : Nat} := refl
+
+-- Partial headers wait for more octets.
+def more-16 : evidence {headKind b"\x82\xfe\x01" roleServer ≡ kMore : Kind} := refl
+def more-64 : evidence {headKind b"\x82\xff\x00\x00\x00\x00\x00\x01\x00" roleServer ≡ kMore : Kind} := refl
+def more-key : evidence {headKind b"\x82\x85\x01\x02" roleServer ≡ kMore : Kind} := refl
+
+-- Every header rule.
+def rsv1 : evidence {headKind b"\xc1\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def rsv2 : evidence {headKind b"\xa1\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def rsv3 : evidence {headKind b"\x91\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def opcode-3 : evidence {headKind b"\x83\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def opcode-7 : evidence {headKind b"\x87\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def opcode-b : evidence {headKind b"\x8b\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def opcode-f : evidence {headKind b"\x8f\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def ping-fragmented : evidence {headKind b"\x09\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def close-fragmented : evidence {headKind b"\x08\x80\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def ping-125 : evidence {headKind b"\x89\xfd\x00\x00\x00\x00" roleServer ≡ kOk : Kind} := refl
+def ping-126 : evidence {headKind b"\x89\xfe\x00\x7e\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def pong-64 : evidence {headKind b"\x8a\xff\x00\x00\x00\x00\x00\x00\x00\x7e\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def non-minimal-16 : evidence {headKind b"\x82\xfe\x00\x7d\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def minimal-16 : evidence {headKind b"\x82\xfe\x00\x7e\x00\x00\x00\x00" roleServer ≡ kOk : Kind} := refl
+def non-minimal-64 : evidence {headKind b"\x82\xff\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def minimal-64 : evidence {headKind b"\x82\xff\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" roleServer ≡ kOk : Kind} := refl
+def high-bit-64 : evidence {headKind b"\x82\xff\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" roleServer ≡ kProtocol : Kind} := refl
+def too-big : evidence {headKind b"\x82\xff\x00\x00\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00" roleServer ≡ kTooBig : Kind} := refl
+def at-limit : evidence {headKindAt b"\x82\xfe\x01\x00\x00\x00\x00\x00" roleServer 256 ≡ kOk : Kind} := refl
+def over-limit : evidence {headKindAt b"\x82\xfe\x01\x01\x00\x00\x00\x00" roleServer 256 ≡ kTooBig : Kind} := refl
+def too-big-before-key : evidence {headKindAt b"\x82\xfe\x01\x01" roleServer 256 ≡ kTooBig : Kind} := refl
