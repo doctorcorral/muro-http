@@ -27,6 +27,7 @@ typedef struct TlsConn {
   int fatal; /* SSL_ERROR_SSL or SSL_ERROR_SYSCALL: no close_notify */
   int read_wants_write; /* the last read returned WANT_WRITE */
   int write_wants_read; /* the last write returned WANT_READ */
+  int starved; /* the last read returned WANT_READ: no whole record buffered */
 } TlsConn;
 
 static SSL_CTX *tls_ctx;
@@ -97,7 +98,10 @@ static ssize_t tls_fail(TlsConn *c, int rc, int writing) {
   switch (err) {
   case SSL_ERROR_WANT_READ:
     if (writing) c->write_wants_read = 1;
-    else c->read_wants_write = 0;
+    else {
+      c->read_wants_write = 0;
+      c->starved = 1;
+    }
     errno = EAGAIN;
     return -1;
   case SSL_ERROR_WANT_WRITE:
@@ -160,6 +164,7 @@ static ssize_t tls_read(void *conn, uint8_t *dst, size_t cap) {
   rc = SSL_read_ex(c->ssl, dst, cap, &got);
   if (rc == 1) {
     c->read_wants_write = 0;
+    c->starved = 0;
     return (ssize_t)got;
   }
   return tls_fail(c, rc, 0);
@@ -183,12 +188,18 @@ static ssize_t tls_write(void *conn, const uint8_t *src, size_t n) {
   return tls_fail(c, rc, 1);
 }
 
-/* Decrypted bytes from a record already taken off the socket. With
-   read-ahead off, a record still on the socket keeps it readable,
-   and a partial record waits for the rest to arrive. */
+/* Bytes already taken off the socket that the next read returns.
+   Read-ahead lets libssl read several records per read(2), so a
+   record can sit in its buffer with the socket drained:
+   SSL_has_pending reports it. That includes a partial record, which
+   the next read cannot return; once a read has said WANT_READ the
+   buffered bytes are not a whole record, so they count only after
+   the socket brings more (the wait reports that). */
 static int tls_pending(void *conn) {
   TlsConn *c = conn;
-  return !c->fatal && SSL_pending(c->ssl) > 0;
+  if (c->fatal) return 0;
+  if (SSL_pending(c->ssl) > 0) return 1;
+  return !c->starved && SSL_has_pending(c->ssl);
 }
 
 static int tls_read_wants_write(void *conn) {
@@ -276,6 +287,10 @@ static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
   /* A short write is reported like write(2). The step keeps the span
      parked, so a retry after WANT_WRITE sends the same bytes. */
   SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  /* One read(2) takes every record that has arrived, instead of a
+     5-octet header read and a body read per record. tls_pending
+     reports what stays buffered. */
+  SSL_CTX_set_read_ahead(ctx, 1);
   if (SSL_CTX_use_certificate_chain_file(ctx, cfg->tls_cert) != 1) {
     log_ssl("cannot load certificate", cfg->tls_cert);
     SSL_CTX_free(ctx);

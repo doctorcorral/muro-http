@@ -677,7 +677,10 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
         s->want_read = 0;
         break;
       }
-      if ((size_t)n < sizeof buf && !s->xc) break;
+      /* A short read drained the socket, or (TLS) the transport
+         buffer: the level-triggered wait reports later bytes, so do
+         not spend a read(2) on EAGAIN. */
+      if ((size_t)n < sizeof buf && (!s->xc || !sv->xt->pending(s->xc))) break;
       continue;
     }
     if (n == 0) {
