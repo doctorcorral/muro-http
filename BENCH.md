@@ -218,9 +218,9 @@ about 0.5, so user-space cycles there mostly measure how long the core
 waits on the socket. `+tls` cut the server's `read(2)` calls from 3.0 to
 1.0 per request at `-m 1` (`write(2)` stays at 1.0).
 
-Other servers, from a separate sitting the same day with the same
-harness and settings, `book-tls` row replaced by the numbers above for
-comparison (median req/s):
+Against the other servers (median req/s). The viltrum and nginx cells
+are from a separate sitting on the same day with the same harness and
+settings; the h2o cells are the re-measurement in Correction below:
 
 | mode | `+tls` | viltrum | h2o 2.3.0-DEV | nginx 1.30.7 |
 | --- | --- | --- | --- | --- |
@@ -228,9 +228,8 @@ comparison (median req/s):
 | TLS h2 `-m 1` | 124,905 | 142,909 | 129,083 | 131,491 |
 | TLS HTTP/1.1 (`--h1`) | 144,404 | 165,235 | 129,878 | 143,817 |
 
-The viltrum and nginx cells come from a different sitting than the
-`+tls` cells (the h2o cells are the 4 December solo re-measurement
-above), so these ratios carry that caveat. At `-m 100` the checked
+Because those cells come from different sittings than the `+tls`
+cells, these ratios carry that caveat. At `-m 100` the checked
 server is now 0.77× viltrum and 1.60× h2o. viltrum uses about 2,000
 user-space cycles per request at `-m 100`, against about 5,000 here.
 What is left in the profile at `-m 100` is spread over the request
