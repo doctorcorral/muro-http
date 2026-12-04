@@ -293,6 +293,7 @@ and the wait. The backend contract is
 | [docs/http2.md](docs/http2.md) | HTTP/2 framing and stream-state book (RFC 9113) |
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
+| [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455) |
 | [docs/host.md](docs/host.md) | Host loop, reply order, writing a backend, limits |
 | [docs/examples.md](docs/examples.md) | Hello, stream, and challenge servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |

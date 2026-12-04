@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- WebSocket books (RFC 6455): `priv/muro/ws/utf8.muro` (strict
+  RFC 3629 UTF-8, one octet at a time, across fragments),
+  `priv/muro/ws/frame.muro` (frame header, masking, control frames,
+  fragmentation, Close payload and status codes), and
+  `priv/muro/ws/upgrade.muro` (the server side of the opening
+  handshake). Emitted to `MuroHttp.WsUtf8`, `MuroHttp.WsFrame`, and
+  `MuroHttp.WsUpgrade`, with generated ExUnit suites and
+  `test/ws_book_test.exs`. No C target. See
+  [docs/websocket.md](docs/websocket.md).
 - The HTTP/2 concurrent stream limit is configurable and defaults to
   100 (it was a fixed 32). `--h2-max-streams N` and
   `MURO_HTTP_H2_MAX_STREAMS` take 1 through 256, and
