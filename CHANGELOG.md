@@ -9,8 +9,10 @@
   that step. The handwritten step in `c/step.c` remains as
   `c/muro-hello-ref` and `c/muro-hello-ref-tls`, and as the oracle
   `c/test_step_slice` compares the default against. There is no
-  runtime switch. `make c-conformance-ref`, `c/test_step_ref`,
-  and `make fuzz-smoke-ref` cover the reference step.
+  runtime switch. `make c-conformance` runs the HTTP/1.1 suite
+  against both `c/muro-hello` and `c/muro-hello-ref`.
+  `make c-conformance-ref`, `c/test_step_ref`, and
+  `make fuzz-smoke-ref` cover the reference step alone.
   `c/check_step_pure.sh` takes `book` or `ref`, and allows the fortified `memcpy_chk` family (used on Darwin) of the libc functions the step may already call. Notes 6 and 7
   (`MURO_STEP_NOTE_COVER`, `MURO_STEP_NOTE_STUCK`) are in
   `c/step.h`, and the host logs them. After a WROTE of a parked

@@ -323,10 +323,13 @@ c-sanitize-tls:
 c-h2spec: c/muro-hello-tls c/muro-hello-ref-tls
 	sh c/h2spec.sh c/muro-hello-tls c/muro-hello-ref-tls
 
-c-conformance: c/muro-hello
+# The suite starts the server with --wait epoll, so it is not part
+# of c-check (the macOS job uses kqueue). Linux CI runs this target.
+c-conformance: c/muro-hello c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-# The same suite against the reference-step server. c-check runs it.
+# The same suite against the reference-step server only.
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
@@ -364,7 +367,6 @@ c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test
 	./c/test_book_host
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-ref-tls c/muro-hello-ref
-	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
 c-sanitize:
 	$(MAKE) clean

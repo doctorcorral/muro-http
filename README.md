@@ -177,7 +177,7 @@ and runs the C drivers, then `c/test_h2_tls.py` on both `-tls`
 servers: HTTP/2 GET, POST, HEAD, multiplexed streams, HPACK dynamic
 table reuse, flow control, SETTINGS and PING, protocol errors, and
 ALPN fallback to HTTP/1.1. `make c-conformance` runs
-`c/test_conformance.py` against `c/muro-hello`. `make c-tls-check`
+`c/test_conformance.py` against `c/muro-hello` and `c/muro-hello-ref`. `make c-tls-check`
 runs `c/test_tls.py` on both `-tls` servers with a throwaway
 self-signed certificate: HTTPS and ALPN cases, then the same
 conformance suite over HTTPS and over plain HTTP on that binary.
@@ -284,8 +284,8 @@ stream states, HPACK, and flow-control windows and field semantics.
 committed C, Elixir, and ExUnit files still match a fresh emit.
 `mix test` runs the Elixir suite. `make c-check` runs the C drivers
 and `c/test_h2_tls.py` on both `-tls` servers. `make c-conformance`
-runs the HTTP/1.1 suite against `c/muro-hello`
-(`make c-conformance-ref` runs it against `c/muro-hello-ref`).
+runs the HTTP/1.1 suite against `c/muro-hello` and `c/muro-hello-ref`
+(`make c-conformance-ref` runs the reference server alone).
 `make c-h2spec` runs h2spec 2.6.0 against both `-tls` servers
 (146/146 default, 147/147 strict). CI also runs `make c-sanitize` (ASan and UBSan) and
 `make fuzz-smoke`. The macOS job runs `make c-check` with kqueue
