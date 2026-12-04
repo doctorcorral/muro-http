@@ -34,8 +34,9 @@ esac
 funcs='read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|sendto|recvfrom|pread|pwrite|readv|writev|fcntl|ioctl|select|pselect|pipe|dup|dup2|mmap|open|time|nanosleep|clock_gettime|gmtime_r|gmtime|gettimeofday|usleep|sleep|syscall'
 headers='unistd\.h|sys/socket\.h|sys/epoll\.h|sys/event\.h|poll\.h|fcntl\.h|sys/ioctl\.h|sys/time\.h|time\.h|sys/mman\.h|sys/select\.h|sys/uio\.h'
 
-# libc the step may call. Sanitizer and stack-check symbols are
-# prefixes after leading underscores are stripped. Every other
+# libc the step may call. A fortified libc may also export name_chk
+# for those (memcpy_chk on Darwin). Sanitizer and stack-check symbols
+# are prefixes after leading underscores are stripped. Every other
 # undefined symbol must be defined in the books, the admit wall, or
 # the render and stream helpers.
 libc='memcpy memmove memset memcmp malloc free realloc calloc strlen bzero'
@@ -129,7 +130,8 @@ while IFS= read -r sym; do
   [ -n "$sym" ] || continue
   ok=0
   for name in $libc; do
-    if [ "$sym" = "$name" ]; then
+    # Darwin (and some fortified libcs) emit memcpy_chk for memcpy.
+    if [ "$sym" = "$name" ] || [ "$sym" = "${name}_chk" ]; then
       ok=1
       break
     fi
