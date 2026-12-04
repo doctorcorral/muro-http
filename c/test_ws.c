@@ -84,6 +84,64 @@ static void frame(Buf *b, int fin, int op, const void *p, size_t n) {
   frame_ex(b, fin, 0, op, p, n, 1, 0);
 }
 
+/* A 64-bit length header with declared payload length, followed by
+   only n payload octets. Used to test 1009 before buffering. */
+static void frame_declared(Buf *b, int fin, int op, unsigned long long declared,
+                           const void *p, size_t n) {
+  unsigned char h[14];
+  size_t hn = 0;
+  static const unsigned char key[4] = {0x37, 0xfa, 0x21, 0x3d};
+  size_t i;
+  h[hn++] = (unsigned char)((fin ? 0x80 : 0) | (op & 0x0f));
+  if (declared < 126) {
+    h[hn++] = (unsigned char)(0x80 | (unsigned)declared);
+  } else if (declared <= 0xffff) {
+    h[hn++] = (unsigned char)(0x80 | 126);
+    h[hn++] = (unsigned char)(declared >> 8);
+    h[hn++] = (unsigned char)declared;
+  } else {
+    h[hn++] = (unsigned char)(0x80 | 127);
+    for (i = 0; i < 8; i++)
+      h[hn++] = (unsigned char)(declared >> (56 - 8 * (unsigned)i));
+  }
+  memcpy(h + hn, key, 4);
+  hn += 4;
+  put(b, h, hn);
+  for (i = 0; i < n; i++) {
+    unsigned char c = ((const unsigned char *)p)[i];
+    c ^= key[i & 3];
+    put(b, &c, 1);
+  }
+}
+
+/* Close status of frames starting at the first octet (no HTTP head). */
+static int close_of(const Buf *b) {
+  size_t i = 0, n = b->n;
+  const unsigned char *p = b->p;
+  int code = -1;
+  while (i + 2 <= n) {
+    int op = p[i] & 0x0f;
+    size_t len = p[i + 1] & 0x7f;
+    size_t h = 2;
+    if (len == 126) {
+      if (i + 4 > n) break;
+      len = ((size_t)p[i + 2] << 8) | p[i + 3];
+      h = 4;
+    } else if (len == 127) {
+      size_t k;
+      if (i + 10 > n) break;
+      len = 0;
+      for (k = 0; k < 8; k++) len = (len << 8) | p[i + 2 + k];
+      h = 10;
+    }
+    if (i + h + len > n) break;
+    if (op == 8) code = len >= 2 ? (p[i + h] << 8) | p[i + h + 1] : 0;
+    else code = -1;
+    i += h + len;
+  }
+  return code;
+}
+
 /* What the server did with a script. */
 typedef struct Run {
   Buf out;     /* bytes the server queued */
@@ -487,6 +545,118 @@ int main(void) {
     frame(&b, 1, 0, p, 30);
     both("message-too-big", &small, &b, 0, ck_close);
     b.n = 0;
+
+    /* Declared payload over the limit: 1009 as soon as the header is
+       parsed, without buffering the trickle that follows. */
+    {
+      WsConn c;
+      WsMessage m;
+      Buf in = {0};
+      Buf out = {0};
+      unsigned char trickle[200];
+      size_t cap_up, unread;
+      const unsigned char *p;
+      size_t n;
+      memset(trickle, 'x', sizeof trickle);
+      ws_conn_init(&c, &small);
+      puts_(&in, UPGRADE);
+      ws_conn_input(&c, in.p, in.n);
+      CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_OPEN, "open before oversize header");
+      p = ws_conn_out(&c, &n);
+      if (p) ws_conn_wrote(&c, n);
+      cap_up = ws_conn_rbuf_cap(&c);
+      in.n = 0;
+      frame_declared(&in, 1, 2, 1ULL << 40, trickle, sizeof trickle);
+      ws_conn_input(&c, in.p, 14);
+      unread = c.rlen - c.rpos;
+      CHECK(unread <= 14, "oversize header: only the header is held (%zu)", unread);
+      CHECK(ws_conn_rbuf_cap(&c) == cap_up, "oversize header: rbuf cap stayed %zu, now %zu",
+            cap_up, ws_conn_rbuf_cap(&c));
+      ws_conn_input(&c, in.p + 14, in.n - 14);
+      unread = c.rlen - c.rpos;
+      CHECK(unread <= 14, "oversize trickle: payload not buffered (%zu)", unread);
+      CHECK(ws_conn_rbuf_cap(&c) == cap_up, "oversize trickle: rbuf cap stayed %zu, now %zu",
+            cap_up, ws_conn_rbuf_cap(&c));
+      CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_CLOSED, "oversize header closes");
+      p = ws_conn_out(&c, &n);
+      if (p) put(&out, p, n);
+      CHECK(close_of(&out) == 1009, "oversize header is 1009, got %d", close_of(&out));
+      ws_conn_free(&c);
+      free(in.p);
+      free(out.p);
+    }
+
+    /* Same, one shot: upgrade already done, header plus trickle in one
+       input. The payload still must not enter rbuf. */
+    {
+      WsConn c;
+      WsMessage m;
+      Buf in = {0};
+      Buf out = {0};
+      unsigned char trickle[200];
+      size_t cap_up, unread;
+      const unsigned char *p;
+      size_t n;
+      memset(trickle, 'y', sizeof trickle);
+      ws_conn_init(&c, &small);
+      puts_(&in, UPGRADE);
+      ws_conn_input(&c, in.p, in.n);
+      CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_OPEN, "open before one-shot oversize");
+      p = ws_conn_out(&c, &n);
+      if (p) ws_conn_wrote(&c, n);
+      cap_up = ws_conn_rbuf_cap(&c);
+      in.n = 0;
+      frame_declared(&in, 1, 2, 1ULL << 40, trickle, sizeof trickle);
+      ws_conn_input(&c, in.p, in.n);
+      unread = c.rlen - c.rpos;
+      CHECK(unread <= 14, "one-shot oversize: only the header is held (%zu)", unread);
+      CHECK(ws_conn_rbuf_cap(&c) == cap_up, "one-shot oversize: rbuf cap stayed %zu, now %zu",
+            cap_up, ws_conn_rbuf_cap(&c));
+      CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_CLOSED, "one-shot oversize closes");
+      p = ws_conn_out(&c, &n);
+      if (p) put(&out, p, n);
+      CHECK(close_of(&out) == 1009, "one-shot oversize is 1009, got %d", close_of(&out));
+      ws_conn_free(&c);
+      free(in.p);
+      free(out.p);
+    }
+
+    /* A continuation that would push the message over the limit is
+       1009 from the header; its payload is not buffered. */
+    {
+      WsConn c;
+      WsMessage m;
+      Buf in = {0};
+      Buf out = {0};
+      unsigned char p30[30], trickle[80];
+      size_t cap_mid, unread;
+      const unsigned char *p;
+      size_t n;
+      memset(p30, 'z', sizeof p30);
+      memset(trickle, 'w', sizeof trickle);
+      ws_conn_init(&c, &small);
+      puts_(&in, UPGRADE);
+      frame(&in, 0, 2, p30, 30);
+      ws_conn_input(&c, in.p, in.n);
+      CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_OPEN, "open after first fragment");
+      p = ws_conn_out(&c, &n);
+      if (p) ws_conn_wrote(&c, n);
+      cap_mid = ws_conn_rbuf_cap(&c);
+      in.n = 0;
+      frame_declared(&in, 1, 0, 30, trickle, sizeof trickle);
+      ws_conn_input(&c, in.p, in.n);
+      unread = c.rlen - c.rpos;
+      CHECK(unread <= 14, "fragment oversize: only the header is held (%zu)", unread);
+      CHECK(ws_conn_rbuf_cap(&c) == cap_mid, "fragment oversize: rbuf cap stayed %zu, now %zu",
+            cap_mid, ws_conn_rbuf_cap(&c));
+      CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_CLOSED, "fragment oversize closes");
+      p = ws_conn_out(&c, &n);
+      if (p) put(&out, p, n);
+      CHECK(close_of(&out) == 1009, "fragment oversize is 1009, got %d", close_of(&out));
+      ws_conn_free(&c);
+      free(in.p);
+      free(out.p);
+    }
   }
 
   /* An app-initiated close waits for the peer's Close. */

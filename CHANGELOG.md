@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The C WebSocket echo server advertises only `http/1.1` in ALPN, so
+  it never selects `h2` and then drops the connection. An oversized
+  frame or message is refused with 1009 as soon as the header is
+  parsed, without buffering the payload. Idle is no read and no write
+  progress for `--idle-ms`, so a slow echo under backpressure stays
+  up and a stalled handshake is closed.
 - C WebSocket host. The three WebSocket books are emitted to C
   (`c/generated/ws_utf8.c`, `ws_frame.c`, `ws_upgrade.c`).
   `c/host_ws.c` runs them over held bytes with `request.muro` framing

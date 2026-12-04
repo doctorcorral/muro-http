@@ -42,7 +42,7 @@ typedef struct Client {
   int ready;  /* transport handshake finished */
   int eof;    /* peer closed its side */
   int linger; /* shut down; draining until EOF or the deadline */
-  uint64_t last_rx;
+  uint64_t last_progress;
   uint64_t deadline; /* close wait or linger deadline, 0 none */
   WsConn ws;
 } Client;
@@ -90,8 +90,9 @@ static void usage(FILE *out) {
           "MURO_WS_MAX_MESSAGE. Flags win over the environment.\n"
           "Every WebSocket upgrade is echoed. max-message (default 64 MiB)\n"
           "is also the largest frame. idle-ms (default 60000) closes a\n"
-          "connection with 1001 when nothing arrives for that long.\n"
-          "TLS is 1.2 or newer; a client must not select h2 by ALPN.\n");
+          "connection with 1001 when there is no read and no write\n"
+          "progress for that long. A stalled handshake is closed too.\n"
+          "TLS is 1.2 or newer; ALPN offers only http/1.1.\n");
 }
 
 static int take_env(const char *name, long long lo, long long hi, long long *out) {
@@ -247,7 +248,7 @@ static void client_run(Client *c) {
 }
 
 /* -1 the client is finished. */
-static int client_flush(Client *c) {
+static int client_flush(Client *c, uint64_t now) {
   for (;;) {
     size_t n;
     const uint8_t *p = ws_conn_out(&c->ws, &n);
@@ -255,6 +256,7 @@ static int client_flush(Client *c) {
     if (!p) return 0;
     w = c_write(c, p, n);
     if (w > 0) {
+      c->last_progress = now;
       ws_conn_wrote(&c->ws, (size_t)w);
       continue;
     }
@@ -273,7 +275,7 @@ static int client_read(Client *c, uint64_t now) {
     if (out_n >= OUT_HIGH) return 0;
     r = c_read(c, buf, sizeof buf);
     if (r > 0) {
-      c->last_rx = now;
+      c->last_progress = now;
       if (ws_conn_input(&c->ws, buf, (size_t)r) < 0) return -1;
       client_run(c);
       continue;
@@ -304,24 +306,27 @@ static int client_step(Client *c, short revents, uint64_t now, int idle_ms) {
   if (xt && !c->ready) {
     int h = xt->handshake ? xt->handshake(c->xc) : 1;
     if (h < 0) return -1;
-    if (h == 0) return now - c->last_rx >= (uint64_t)idle_ms ? -1 : 0;
-    /* This server speaks HTTP/1.1 only; RFC 8441 is not served. */
-    if (xt->alpn_h2 && xt->alpn_h2(c->xc) == 1) return -1;
+    if (h == 0) {
+      /* Handshake I/O counts as progress; a stalled one is idle. */
+      if (revents) c->last_progress = now;
+      return now - c->last_progress >= (uint64_t)idle_ms ? -1 : 0;
+    }
+    c->last_progress = now;
     c->ready = 1;
   }
   if ((revents & (POLLIN | POLLHUP | POLLERR)) || (c->xc && xt->pending && xt->pending(c->xc))) {
     if (client_read(c, now) < 0) return -1;
   }
-  if (client_flush(c) < 0) return -1;
+  if (client_flush(c, now) < 0) return -1;
   if (c->ws.state == WS_CLOSE_SENT) {
     if (c->deadline == 0) c->deadline = now + CLOSE_WAIT_MS;
     else if (now >= c->deadline) ws_conn_eof(&c->ws);
-  } else if (c->ws.state != WS_CLOSED && now - c->last_rx >= (uint64_t)idle_ms) {
+  } else if (c->ws.state != WS_CLOSED && now - c->last_progress >= (uint64_t)idle_ms) {
     if (c->ws.state == WS_OPEN) {
       static const char why[] = "idle timeout";
       ws_conn_close(&c->ws, WS_CLOSE_GOING_AWAY, why, sizeof why - 1);
       c->deadline = now + CLOSE_WAIT_MS;
-      if (client_flush(c) < 0) return -1;
+      if (client_flush(c, now) < 0) return -1;
     } else {
       ws_conn_eof(&c->ws);
     }
@@ -378,7 +383,7 @@ int main(int argc, char **argv) {
   hcfg.name = NAME;
   hcfg.tls_cert = o.tls_cert;
   hcfg.tls_key = o.tls_key;
-  if (muro_http_tls_attach(&hcfg) < 0) return 2;
+  if (muro_http_tls_attach_http11(&hcfg) < 0) return 2;
   xt = hcfg.transport;
 
   ws_config_init(&wcfg);
@@ -444,7 +449,7 @@ int main(int argc, char **argv) {
         c = &cl[n];
         memset(c, 0, sizeof *c);
         c->fd = fd;
-        c->last_rx = now;
+        c->last_progress = now;
         ws_conn_init(&c->ws, &wcfg);
         if (xt) {
           c->xc = xt->open(xt, fd);

@@ -16,4 +16,11 @@
    inherit the loaded context. */
 int muro_http_tls_attach(MuroHttpConfig *cfg);
 
+/* Same load and transport as muro_http_tls_attach, but ALPN offers
+   only "http/1.1". A client that offers "h2" and "http/1.1" is
+   served HTTP/1.1. A client that offers only "h2" gets
+   no_application_protocol (RFC 7301). A client that offers no ALPN
+   is served as before. For servers that do not speak HTTP/2. */
+int muro_http_tls_attach_http11(MuroHttpConfig *cfg);
+
 #endif

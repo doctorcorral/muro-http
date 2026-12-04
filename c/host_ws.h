@@ -98,8 +98,10 @@ typedef struct WsConn {
 int ws_conn_init(WsConn *c, const WsConfig *cfg);
 void ws_conn_free(WsConn *c);
 
-/* Append received bytes. 0 ok, -1 out of memory (the connection is
-   then WS_CLOSED). Bytes after WS_CLOSED are dropped. */
+/* Append received bytes, stopping before the payload of a frame the
+   header already refuses (1009 or a header violation). 0 ok, -1 out
+   of memory (the connection is then WS_CLOSED). Bytes after
+   WS_CLOSED are dropped. */
 int ws_conn_input(WsConn *c, const uint8_t *p, size_t n);
 
 /* Run the books over the unread bytes: answer the handshake, Pings,
@@ -134,5 +136,9 @@ int ws_conn_done(const WsConn *c);
    SHA-1 of the key and the GUID. out gets 28 characters and a NUL.
    0 ok, -1 on an OpenSSL failure. */
 int ws_accept_key(const uint8_t *key, size_t key_n, char out[29]);
+
+/* Capacity of the inbound buffer, in bytes. Tests use this to check
+   an oversize frame is refused before the payload is buffered. */
+size_t ws_conn_rbuf_cap(const WsConn *c);
 
 #endif

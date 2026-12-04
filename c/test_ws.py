@@ -11,7 +11,11 @@ handshake, Close codes the books choose for violations (1002, 1007,
 1009), handshake refusals (400, 426), the plain HTTP answer,
 concurrent clients, the idle timeout, the CLI and environment, and
 a clean exit on SIGTERM with nothing on stderr (so sanitizer
-reports fail the run).
+reports fail the run). TLS ALPN offers only http/1.1: a client
+that also offers h2 is served HTTP/1.1 and one that offers only
+h2 is rejected. An oversize declared payload is 1009 before the
+body is read. Idle is no read and no write progress, so a slow
+echo under backpressure stays up and a stalled handshake closes.
 """
 
 import base64
@@ -159,6 +163,14 @@ class Client:
             self.s.close()
         except OSError:
             pass
+
+
+def mask_frame_declared(op, declared, payload=b"", fin=True, key=b"\x12\x34\x56\x78"):
+    """A 64-bit length header with declared payload length, plus payload."""
+    b0 = (0x80 if fin else 0) | op
+    h = bytes([b0, 0x80 | 127]) + struct.pack(">Q", declared) + key
+    body = bytes(c ^ key[i & 3] for i, c in enumerate(payload))
+    return h + body
 
 
 def mask_frame(op, payload, fin=True, masked=True, rsv=0, key=b"\x12\x34\x56\x78"):
@@ -408,6 +420,156 @@ def cli(binary):
     check("cli", run)
 
 
+def oversize_header(binary):
+    def run():
+        srv = Srv(binary, ["--max-message", "1000"])
+        try:
+            c = open_ws(srv.port)
+            # Header claims 2^40 octets; only a short trickle follows.
+            c.send(mask_frame_declared(2, 1 << 40, b"x" * 200))
+            expect_close(c, 1009)
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("oversize-declared-header-1009", run)
+
+
+def tls_alpn(binary, cert, key):
+    def make_ctx(protocols):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(list(protocols))
+        return ctx
+
+    def both():
+        srv = Srv(binary, ["--tls-cert", cert, "--tls-key", key])
+        try:
+            c = Client(srv.port, make_ctx(["h2", "http/1.1"]))
+            expect(c.s.selected_alpn_protocol() == "http/1.1",
+                   "ALPN %r, want http/1.1" % (c.s.selected_alpn_protocol(),))
+            key_b64 = base64.b64encode(os.urandom(16)).decode()
+            c.send(upgrade_req(key_b64))
+            status, hdrs, _ = c.http()
+            expect(status == 101, "upgrade status %s" % status)
+            accept = base64.b64encode(
+                hashlib.sha1((key_b64 + GUID.decode()).encode()).digest()
+            ).decode()
+            expect(hdrs.get("sec-websocket-accept") == accept, "accept key")
+            c.send(mask_frame(1, b"hi"))
+            fin, op, payload = c.frame()
+            expect(fin and op == 1 and payload == b"hi", "echo after ALPN")
+            c.close()
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("tls-alpn-h2-and-http11-is-http11", both)
+
+    def h2_only():
+        srv = Srv(binary, ["--tls-cert", cert, "--tls-key", key])
+        try:
+            raw = socket.create_connection((HOST, srv.port), timeout=5)
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                try:
+                    sock = make_ctx(["h2"]).wrap_socket(raw)
+                except (ssl.SSLError, ConnectionResetError, BrokenPipeError, OSError) as e:
+                    expect(True, "rejected: %s" % e)
+                    return
+                proto = sock.selected_alpn_protocol()
+                sock.close()
+                raise Fail("only-h2 ALPN was accepted (%r)" % (proto,))
+            finally:
+                try:
+                    raw.close()
+                except OSError:
+                    pass
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("tls-alpn-only-h2-rejected", h2_only)
+
+
+def idle_progress_and_backpressure(binary):
+    def slow_echo():
+        # 5 MiB is above OUT_HIGH (4 MiB), so the server is in
+        # backpressure while the client drains slowly. idle-ms is
+        # much shorter than the transfer.
+        payload = os.urandom(5 * 1024 * 1024)
+        srv = Srv(binary, ["--idle-ms", "400", "--max-message", str(8 * 1024 * 1024)])
+        try:
+            c = open_ws(srv.port)
+            try:
+                c.s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+            except OSError:
+                pass
+            c.send(mask_frame(2, payload))
+            c.s.settimeout(15)
+            got = bytearray()
+            # Read the frame header, then the payload in modest
+            # pieces with a pause shorter than idle-ms.
+            def recv_n(n):
+                out = b""
+                while len(out) < n:
+                    time.sleep(0.03)
+                    try:
+                        chunk = c.s.recv(min(65536, n - len(out)))
+                    except socket.timeout:
+                        raise Fail("timeout after %d of %d; idle-killed?" %
+                                   (len(got) + len(out), n))
+                    if not chunk:
+                        raise Fail("eof after %d of %d; idle-killed?" %
+                                   (len(got) + len(out), n))
+                    out += chunk
+                return out
+
+            b0, b1 = recv_n(2)
+            expect(not (b1 & 0x80), "server frame is masked")
+            n = b1 & 0x7F
+            if n == 126:
+                (n,) = struct.unpack(">H", recv_n(2))
+            elif n == 127:
+                (n,) = struct.unpack(">Q", recv_n(8))
+            got = recv_n(n)
+            expect(got == payload, "slow echo payload mismatch (%d vs %d)" %
+                   (len(got), len(payload)))
+            c.close()
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("slow-echo-under-backpressure-not-idle", slow_echo)
+
+    def stalled_handshake():
+        srv = Srv(binary, ["--idle-ms", "300"])
+        try:
+            s = socket.create_connection((HOST, srv.port), timeout=5)
+            s.sendall(b"GET /chat HTTP/1.1\r\nHost: h\r\n")
+            s.settimeout(3)
+            t0 = time.time()
+            closed = False
+            try:
+                while True:
+                    b = s.recv(4096)
+                    if not b:
+                        closed = True
+                        break
+            except socket.timeout:
+                closed = False
+            s.close()
+            expect(closed, "stalled handshake was not closed")
+            expect(time.time() - t0 < 3, "stalled handshake close took %.2fs" %
+                   (time.time() - t0,))
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("stalled-handshake-idle", stalled_handshake)
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -422,7 +584,9 @@ def main():
     check("tcp clean exit", lambda: expect(code == 0 and not err.strip(),
                                             "exit %r stderr %r" % (code, err[-2000:])))
     limits(binary)
+    oversize_header(binary)
     env_and_idle(binary)
+    idle_progress_and_backpressure(binary)
     if shutil.which("openssl"):
         d = tempfile.mkdtemp(prefix="muro-ws-")
         try:
@@ -444,6 +608,7 @@ def main():
                 code, err = srv.stop()
             check("tls clean exit", lambda: expect(code == 0 and not err.strip(),
                                                     "exit %r stderr %r" % (code, err[-2000:])))
+            tls_alpn(binary, cert, key)
         finally:
             shutil.rmtree(d, ignore_errors=True)
     else:

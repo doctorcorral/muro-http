@@ -79,6 +79,10 @@ static void drop_input(WsConn *c) {
   c->done = 0;
 }
 
+static muro__slice sl(const uint8_t *p, size_t n) { return muro__slice_of(p, n); }
+
+static muro__slice sl_str(const char *s) { return muro__slice_of((const uint8_t *)s, strlen(s)); }
+
 /* Out of memory: nothing more can be queued safely. */
 static void fail_hard(WsConn *c) {
   c->state = WS_CLOSED;
@@ -116,29 +120,134 @@ void ws_conn_wrote(WsConn *c, size_t n) {
 
 int ws_conn_done(const WsConn *c) { return c && c->state == WS_CLOSED && c->wpos >= c->wlen; }
 
+/* Parsed frame header. Shared by ingress_room (no side effects) and
+   read_head (which fails the connection on a violation). */
+typedef struct Head {
+  int fin;
+  int masked;
+  ws_frame_Op op;
+  uint64_t len;
+  size_t hlen;
+  const uint8_t *key; /* NULL when unmasked; set only by read_head */
+} Head;
+
+/* 1 header at p, 0 need more, -1 violation (*code is the close code). */
+static int look_head(const uint8_t *p, size_t n, uint64_t max_frame, Head *h, uint64_t *code) {
+  size_t take = n < WS_MAX_HEADER ? n : WS_MAX_HEADER;
+  ws_frame_Head hd = ws_frame_parseHead(sl(p, take), ws_frame_muro__tag_Role_roleServer, max_frame);
+  uint64_t kind = hd.muro__as.frame.muro__f_0;
+  if (code) *code = hd.muro__as.frame.muro__f_1;
+  if (kind == 1) return 0;
+  if (kind != 0) return -1;
+  h->fin = hd.muro__as.frame.muro__f_2 == 1;
+  h->op = ws_frame_opOf(hd.muro__as.frame.muro__f_3);
+  h->len = hd.muro__as.frame.muro__f_4;
+  h->hlen = (size_t)hd.muro__as.frame.muro__f_5;
+  h->masked = hd.muro__as.frame.muro__f_6 == 1;
+  h->key = NULL;
+  return 1;
+}
+
+static int message_too_big(size_t base, uint64_t len, size_t max_message) {
+  if (len > (uint64_t)max_message) return 1;
+  if (base > max_message - (size_t)len) return 1;
+  return 0;
+}
+
+/* Room for frames beginning at off, with the current reassembled
+   message length mlen. 0 means the next header already refuses the
+   frame or the payload would exceed the limit. */
+static size_t frame_ingress_room(const WsConn *c, size_t off, size_t mlen) {
+  for (;;) {
+    Head h;
+    size_t avail = c->rlen - off;
+    uint64_t code = 0;
+    uint64_t need;
+    int r;
+    if (avail == 0) return WS_MAX_HEADER;
+    r = look_head(c->rbuf + off, avail, c->cfg.max_frame, &h, &code);
+    if (r == 0) return WS_MAX_HEADER - avail;
+    if (r < 0) return 0;
+    if (h.hlen > avail) return h.hlen - avail;
+    if (!ws_frame_isControl(h.op)) {
+      size_t base = (h.op == ws_frame_muro__tag_Op_opCont) ? mlen : 0;
+      if (message_too_big(base, h.len, c->cfg.max_message)) return 0;
+    }
+    need = (uint64_t)h.hlen + h.len;
+    if (need < h.len) return 0;
+    if (need > (uint64_t)avail) return (size_t)(need - avail);
+    if (!ws_frame_isControl(h.op)) {
+      if (h.op != ws_frame_muro__tag_Op_opCont) mlen = 0;
+      mlen += (size_t)h.len;
+      if (h.fin) mlen = 0;
+    }
+    off += h.hlen + (size_t)h.len;
+  }
+}
+
+/* How many more inbound bytes may be appended without growing past
+   the limit plus a maximum header, or past a header that already
+   refuses the frame. 0 means stop. During the handshake, the request
+   is capped at max_request; bytes past a complete request are frames
+   and use the frame cap. */
+static size_t ingress_room(const WsConn *c) {
+  if (c->state == WS_CLOSED) return 0;
+  if (c->state == WS_HANDSHAKE) {
+    muro__slice s = sl(c->rbuf + c->rpos, c->rlen - c->rpos);
+    Status st;
+    uint64_t end;
+    if (s.n == 0) return c->cfg.max_request;
+    st = statusOf(s);
+    if (st == muro__tag_Status_statuszdneedzdmore) {
+      if (s.n >= c->cfg.max_request) return 0;
+      return c->cfg.max_request - (size_t)s.n;
+    }
+    if (st == muro__tag_Status_statuszdmalformed ||
+        st == muro__tag_Status_statuszdunimplemented) {
+      /* handshake() will close; do not grow further. */
+      return 0;
+    }
+    end = framedEnd(s);
+    if (end > s.n) end = s.n;
+    if (end > c->cfg.max_request) return 0;
+    return frame_ingress_room(c, c->rpos + (size_t)end, 0);
+  }
+  return frame_ingress_room(c, c->rpos, c->mlen);
+}
+
 int ws_conn_input(WsConn *c, const uint8_t *p, size_t n) {
   if (!c) return -1;
   if (c->state == WS_CLOSED || n == 0) return 0;
-  if (c->rpos > 0 && c->rpos == c->rlen) {
-    c->rpos = c->rlen = 0;
+  while (n > 0 && c->state != WS_CLOSED) {
+    size_t want, take;
+    if (c->rpos > 0 && c->rpos == c->rlen) {
+      c->rpos = c->rlen = 0;
+    }
+    want = ingress_room(c);
+    if (want == 0) break;
+    take = n < want ? n : want;
+    if (c->rlen + take < c->rlen) {
+      fail_hard(c);
+      return -1;
+    }
+    if (c->rlen + take > c->rcap && c->rpos > 0) {
+      memmove(c->rbuf, c->rbuf + c->rpos, c->rlen - c->rpos);
+      c->rlen -= c->rpos;
+      c->rpos = 0;
+    }
+    if (grow(&c->rbuf, &c->rcap, c->rlen + take) < 0) {
+      fail_hard(c);
+      return -1;
+    }
+    memcpy(c->rbuf + c->rlen, p, take);
+    c->rlen += take;
+    p += take;
+    n -= take;
   }
-  if (c->rlen + n < c->rlen) {
-    fail_hard(c);
-    return -1;
-  }
-  if (c->rlen + n > c->rcap && c->rpos > 0) {
-    memmove(c->rbuf, c->rbuf + c->rpos, c->rlen - c->rpos);
-    c->rlen -= c->rpos;
-    c->rpos = 0;
-  }
-  if (grow(&c->rbuf, &c->rcap, c->rlen + n) < 0) {
-    fail_hard(c);
-    return -1;
-  }
-  memcpy(c->rbuf + c->rlen, p, n);
-  c->rlen += n;
   return 0;
 }
+
+size_t ws_conn_rbuf_cap(const WsConn *c) { return c ? c->rcap : 0; }
 
 /* ---------------------------------------------------------------- */
 /* Frames out. Encoding is host work: the server never masks. */
@@ -256,10 +365,6 @@ static int utf8_feed(int s, const uint8_t *p, size_t n) {
 
 /* ---------------------------------------------------------------- */
 /* The opening handshake. */
-
-static muro__slice sl(const uint8_t *p, size_t n) { return muro__slice_of(p, n); }
-
-static muro__slice sl_str(const char *s) { return muro__slice_of((const uint8_t *)s, strlen(s)); }
 
 typedef struct Field {
   uint8_t v[WS_FIELD_MAX];
@@ -471,37 +576,29 @@ static int handshake(WsConn *c) {
 /* ---------------------------------------------------------------- */
 /* Frames in. */
 
-typedef struct Head {
-  int fin;
-  ws_frame_Op op;
-  uint64_t len;
-  size_t hlen;
-  const uint8_t *key; /* NULL when unmasked */
-} Head;
-
 /* -1 violation (already answered), 0 need more, 1 a header. */
 static int read_head(WsConn *c, Head *h) {
   size_t avail = c->rlen - c->rpos;
-  size_t take = avail < WS_MAX_HEADER ? avail : WS_MAX_HEADER;
-  ws_frame_Head hd = ws_frame_parseHead(sl(c->rbuf + c->rpos, take),
-                                        ws_frame_muro__tag_Role_roleServer, c->cfg.max_frame);
-  uint64_t kind = hd.muro__as.frame.muro__f_0;
-  uint64_t code = hd.muro__as.frame.muro__f_1;
-  if (kind == 1) return 0;
-  if (kind != 0) {
+  uint64_t code = 0;
+  int r = look_head(c->rbuf + c->rpos, avail, c->cfg.max_frame, h, &code);
+  if (r == 0) return 0;
+  if (r < 0) {
     fail_ws(c, (unsigned)code,
             code == WS_CLOSE_TOO_BIG ? "frame too large" : "frame header violates RFC 6455 5.2");
     return -1;
   }
-  h->fin = hd.muro__as.frame.muro__f_2 == 1;
-  h->op = ws_frame_opOf(hd.muro__as.frame.muro__f_3);
-  h->len = hd.muro__as.frame.muro__f_4;
-  h->hlen = (size_t)hd.muro__as.frame.muro__f_5;
-  h->key = hd.muro__as.frame.muro__f_6 == 1 ? c->rbuf + c->rpos + h->hlen - 4 : NULL;
+  h->key = h->masked ? c->rbuf + c->rpos + h->hlen - 4 : NULL;
   if (h->op == ws_frame_muro__tag_Op_opReserved) {
     /* parseHead refuses reserved opcodes; kept for a total match. */
     fail_ws(c, WS_CLOSE_PROTOCOL, "reserved opcode");
     return -1;
+  }
+  if (!ws_frame_isControl(h->op) && c->state != WS_CLOSED) {
+    size_t base = (h->op == ws_frame_muro__tag_Op_opCont) ? c->mlen : 0;
+    if (message_too_big(base, h->len, c->cfg.max_message)) {
+      fail_ws(c, WS_CLOSE_TOO_BIG, "message too large");
+      return -1;
+    }
   }
   return 1;
 }
