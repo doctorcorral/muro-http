@@ -83,7 +83,13 @@ enum {
   MURO_STEP_NOTE_TOO_BIG_COMMIT = 2,
   MURO_STEP_NOTE_TOO_BIG = 3,
   MURO_STEP_NOTE_HANDLER_500 = 4,
-  MURO_STEP_NOTE_FUEL = 5
+  MURO_STEP_NOTE_FUEL = 5,
+  /* The default step (c/step_book.c) shuts a connection it cannot
+     decide: a fact or body override the book has no case for
+     (COVER), or an invariant failure in the adapter (STUCK). The
+     reference step (c/step.c) never sets either. */
+  MURO_STEP_NOTE_COVER = 6,
+  MURO_STEP_NOTE_STUCK = 7
 };
 
 typedef struct StepIn {
@@ -159,7 +165,7 @@ typedef struct HttpStep {
   size_t spare_len;
   /* Header-block end carried across steps. 0 means unknown. The book
      adapter (muro_http_step in step_book.c) load/stores this as
-     BookStep.bhend so muro-hello-book can reuse a stored end.
+     BookStep.bhend so the default host can reuse a stored end.
      te, sawcl, and cl are the first-scan framing facts stored next
      to it (chunked TE, saw Content-Length, and that length). */
   uint64_t hend;

@@ -5,7 +5,7 @@ CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generate
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-sanitize c-conformance c-conformance-book clean fuzz fuzz-smoke books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
+.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
 
 # HTTPS is opt-in for the link: only the -tls targets compile
 # c/host_tls.c and link OpenSSL. Plain binaries do not. c-check builds
@@ -138,7 +138,16 @@ c/stream.o: examples/stream/stream.c
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
 H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
-HOST = c/host.o c/step.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(H2OBJS) $(CORE)
+HOST_COMMON = c/host.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(H2OBJS) $(CORE)
+# The default host. The generated step slice plus the buffer adapter
+# (c/step_book.c) decide each HTTP/1.1 connection fact, so every
+# server below and the -tls builds link this step.
+HOST = $(HOST_COMMON) c/step_book_host.o c/step_slice.o c/step_slice_memo.o
+# The handwritten reference step (c/step.c). It is the oracle that
+# c/test_step_slice compares the default step against. It is linked
+# only by the -ref servers and the -ref tests, never by a default
+# target.
+REF_HOST = $(HOST_COMMON) c/step.o
 
 c/test_classify: c/test_classify.o c/request.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_classify.o c/request.o c/shim.o
@@ -284,18 +293,15 @@ c/muro-httpd: c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o
 c/muro-hello: c/hello.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST)
 
-# Opt-in host. The generated slice plus the buffer adapter replace
-# c/step.o. The default muro-hello target does not link either.
-BOOK_HOST = c/host.o c/step_book_host.o c/step_slice.o c/step_slice_memo.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/render.o $(H2OBJS) $(CORE)
-
+# c/step_book.c compiled with -DMURO_STEP_BOOK exports muro_http_step
+# and the rest of the step API. c/step_book.o (no macro) is the same
+# adapter for the differential driver c/test_step_slice, which links it
+# next to the reference step.
 c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_stream.h c/generated/step_slice.h
 	$(CC) $(CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
 
-c/muro-hello-book: c/hello.o $(BOOK_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(BOOK_HOST)
-
-c/test_book_host: c/test_book_host.o $(BOOK_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(BOOK_HOST)
+c/test_book_host: c/test_book_host.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST)
 
 c/muro-stream: c/stream.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST)
@@ -305,6 +311,13 @@ c/test_http11: c/test_http11.o
 
 c/test_step: c/mem_adapter.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST)
+
+c/test_step_ref: c/mem_adapter.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST)
+
+# The reference servers: the same programs on the handwritten step.
+c/muro-hello-ref: c/hello.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST)
 
 # The book defines onBufV, the clock-free read verdict. Rename that
 # definition so every call, including the one in onBuf, goes through
@@ -319,8 +332,11 @@ c/step_slice.o: c/step_slice.patched.c c/shim.h
 c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
 	$(CC) $(CFLAGS) -c -o $@ c/step_slice_memo.c
 
-c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(HOST)
+# Differential driver: the reference step (muro_http_step) against the
+# adapter and the slice. Links REF_HOST, plus the adapter without
+# -DMURO_STEP_BOOK so the two do not collide.
+c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST)
 
 # TLS builds. Same host and book objects as the plain servers. The
 # transport is chosen at run time: no --tls-cert, no TLS.
@@ -333,39 +349,43 @@ c/hello_tls.o: examples/hello/hello.c c/host_tls.h c/muro_http.h
 c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
 	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS)
 
-c/muro-hello-book-tls: c/hello_tls.o c/host_tls.o $(BOOK_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(BOOK_HOST) $(OPENSSL_LIBS)
+c/muro-hello-ref-tls: c/hello_tls.o c/host_tls.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS)
 
-c-tls: c/muro-hello-tls c/muro-hello-book-tls
+c-tls: c/muro-hello-tls c/muro-hello-ref-tls
 
-# HTTPS and ALPN cases, then the HTTP/1.1 suite over TLS, on both
-# servers. Needs the openssl CLI for the throwaway certificate.
-c-tls-check: c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls
-	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py c/muro-hello-book-tls c/muro-hello-book
+# HTTPS and ALPN cases, then the HTTP/1.1 suite over TLS, on the
+# default server and on the reference-step server. Needs the openssl
+# CLI for the throwaway certificate.
+c-tls-check: c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py c/muro-hello-tls c/muro-hello
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py c/muro-hello-ref-tls c/muro-hello-ref
 
-c-conformance-tls: c/muro-hello-tls c/muro-hello-book-tls
-	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py --conformance-only c/muro-hello-book-tls
+c-conformance-tls: c/muro-hello-tls c/muro-hello-ref-tls
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py --conformance-only c/muro-hello-tls
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_tls.py --conformance-only c/muro-hello-ref-tls
 
 c-sanitize-tls:
 	$(MAKE) clean
 	$(MAKE) c-tls-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
-# h2spec 2.6.0 (default suite, then --strict) against both -tls
-# servers. Not part of c-check: it needs h2spec on PATH (or H2SPEC)
+# h2spec 2.6.0 (default suite, then --strict) against the default
+# and the reference-step -tls servers. Not part of c-check: it needs h2spec on PATH (or H2SPEC)
 # and the openssl CLI.
-c-h2spec: c/muro-hello-tls c/muro-hello-book-tls
-	sh c/h2spec.sh c/muro-hello-tls c/muro-hello-book-tls
+c-h2spec: c/muro-hello-tls c/muro-hello-ref-tls
+	sh c/h2spec.sh c/muro-hello-tls c/muro-hello-ref-tls
 
-c-conformance: c/muro-hello
+# The suite starts the server with --wait epoll, so it is not part
+# of c-check (the macOS job uses kqueue). Linux CI runs this target.
+c-conformance: c/muro-hello c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-# Not part of c-check. The book server is opt-in.
-c-conformance-book: c/muro-hello-book
-	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-book
+# The same suite against the reference-step server only.
+c-conformance-ref: c/muro-hello-ref
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_slice c/test_book_host c/test_ws c/muro-ws-echo
+c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_ws c/muro-ws-echo
 	./c/test_classify
 	./c/test_h2
 	./c/test_hpack
@@ -388,15 +408,17 @@ c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test
 	./c/test_hello
 	./c/test_e2e c/muro-httpd
 	./c/test_http11
-	sh c/check_step_pure.sh
+	sh c/check_step_pure.sh book
+	sh c/check_step_pure.sh ref
 	./c/test_step
+	./c/test_step_ref
 	if grep -nE "\\<(read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|clock_gettime|gmtime|gettimeofday)[[:space:]]*\\([^0-9]" c/generated/step_slice.c c/generated/step_slice.h; then \
 	  echo "c/generated/step_slice calls the OS" >&2; exit 1; \
 	fi
 	./c/test_step_slice
 	./c/test_book_host
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
-	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-book-tls c/muro-hello-book
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-ref-tls c/muro-hello-ref
 	$(MAKE) c-ws-check
 
 c-sanitize:
@@ -404,7 +426,8 @@ c-sanitize:
 	$(MAKE) c-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 clean:
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-book c/muro-hello-tls c/muro-hello-book-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo bench/loadgen fuzz/step_fuzz
+	rm -f c/muro-hello-book c/muro-hello-book-tls
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.
@@ -414,19 +437,33 @@ FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=unde
 # The server steps through c/conn.patched.c plus the scan cache and
 # the step and view memos. The fuzzer links that same path.
 # c/generated/conn.c and c/generated/request.c define those symbols
-# again. render.c is separate.
-FUZZ_SRCS = fuzz/step_fuzz.c c/step.c c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/generated/session.c c/generated/admit.c c/generated/render.c
+# again. render.c is separate. The default fuzz target links the
+# default step: the adapter (compiled with -DMURO_STEP_BOOK) and the
+# patched slice with its memo. The -ref target links c/step.c.
+FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/generated/session.c c/generated/admit.c c/generated/render.c
+FUZZ_SRCS = fuzz/step_fuzz.c c/step_book.c c/step_slice.patched.c c/step_slice_memo.c $(FUZZ_COMMON)
+FUZZ_REF_SRCS = fuzz/step_fuzz.c c/step.c $(FUZZ_COMMON)
 
-fuzz/step_fuzz: $(FUZZ_SRCS) c/step.h c/shim.h c/host_stream.h c/host_render.h
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $(FUZZ_SRCS)
+fuzz/step_fuzz: $(FUZZ_SRCS) c/step.h c/step_book.h c/shim.h c/host_stream.h c/host_render.h c/generated/step_slice.h
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_SRCS)
+
+fuzz/step_fuzz_ref: $(FUZZ_REF_SRCS) c/step.h c/shim.h c/host_stream.h c/host_render.h
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $(FUZZ_REF_SRCS)
 
 fuzz: fuzz/step_fuzz
+
+fuzz-ref: fuzz/step_fuzz_ref
 
 # Replay the seed corpus and fuzz for 45 seconds. Writes any
 # artifact under fuzz/work/, which is gitignored.
 fuzz-smoke: fuzz/step_fuzz
 	mkdir -p fuzz/work
 	./fuzz/step_fuzz -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus
+
+# The same smoke run on the reference step.
+fuzz-smoke-ref: fuzz/step_fuzz_ref
+	mkdir -p fuzz/work
+	./fuzz/step_fuzz_ref -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus
 
 # Type-check each unique book in muro.exs, then compare committed
 # targets. Same checks as `mix muro.gen --check`.

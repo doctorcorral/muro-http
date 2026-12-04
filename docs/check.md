@@ -61,14 +61,30 @@ and `make c-sanitize`. See [h2sem.md](h2sem.md).
 ## C driver
 
 `make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,
-`c/muro-hello-book`, `c/muro-stream`, and the two `-tls` hello
+`c/muro-hello-ref`, `c/muro-stream`, and the two `-tls` hello
 servers with `-Wall -Wextra -Werror -std=c11 -O2` and runs them.
-The `-tls` link needs OpenSSL. Plain binaries do not link it. The
-target also runs `c/test_h2_tls.py` against both TLS servers (and
-the matching plain server for a cleartext preface). It also runs
-`sh c/check_step_pure.sh` and `c/test_step`.
-The script rejects an OS call or an OS header in `c/step.c` and
-`c/step.h`. `c/test_step` drives `examples/adapter/mem.c`: two
+Every server except the `-ref` ones links the default HTTP/1.1
+step: `c/step_book.c` over the generated slice. The `-ref` servers
+(`c/muro-hello-ref`, `c/muro-hello-ref-tls`) link the handwritten
+reference step in `c/step.c`, which stays as the oracle for
+`c/test_step_slice`. The `-tls` link needs OpenSSL. Plain binaries
+do not link it. The target also runs `c/test_h2_tls.py` against
+both TLS servers (and the matching plain server for a cleartext
+preface), and `make c-ws-check` (`c/test_ws` and `c/test_ws.py`).
+It does not run the HTTP/1.1 conformance suite, which starts the
+hello server with `--wait epoll`. `make c-conformance` runs
+`c/test_conformance.py` against `c/muro-hello` and
+`c/muro-hello-ref`; `make c-conformance-ref` runs the reference
+server alone. It also
+runs `sh c/check_step_pure.sh book`, `sh c/check_step_pure.sh ref`,
+`c/test_step`, and `c/test_step_ref`.
+The script rejects an OS call or an OS header in the step's C file
+(`c/step_book.c` for `book`, `c/step.c` for `ref`) and `c/step.h`,
+and in the headers they include, and an undefined symbol in the
+compiled step object that the books, the admit wall, and the render
+and stream helpers do not define. `c/test_step` drives
+`examples/adapter/mem.c` on the default step, and `c/test_step_ref`
+drives the same program on the reference step: two
 keep-alive responses whose bytes point into the caller-owned send
 buffer, then a peer close of a partial request (400, body
 `malformed`). `c/test_hello` runs the hello server. `c/test_http11`
@@ -81,7 +97,7 @@ driver.
 `c/test_transport` (in `make c-check`, no OpenSSL) runs the host against a mock transport whose reads wait for a writable socket and whose writes wait for a readable one: a streamed body past 16384 bytes (Content-Length and chunked), twelve streamed bodies at once so the body wait nests past eight, and a response write that must resume on input without spinning.
 
 `make c-tls-check` builds `c/muro-hello-tls` and
-`c/muro-hello-book-tls` (OpenSSL) and runs `c/test_tls.py` against
+`c/muro-hello-ref-tls` (OpenSSL) and runs `c/test_tls.py` against
 each with a throwaway P-256 certificate from the `openssl` CLI. It
 checks startup refusals (missing or mismatched certificate and key,
 a plain binary given the TLS flags), HTTPS GET, POST with

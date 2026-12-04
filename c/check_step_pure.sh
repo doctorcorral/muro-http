@@ -1,21 +1,47 @@
 #!/bin/sh
 # The protocol step must not call the operating system. Readiness,
-# sockets, and the clock stay in the adapter. The grep covers c/step.c,
-# c/step.h, and the headers they include. The nm check is the undefined
-# symbols in the compiled c/step.o.
+# sockets, and the clock stay in the adapter. The grep covers the
+# step's C file, c/step.h, and the headers they include. The nm check
+# is the undefined symbols in the compiled step object.
+#
+# usage: c/check_step_pure.sh [book|ref]
+#   book (default)  c/step_book.c, the default step, with the
+#                   generated slice and its memo
+#   ref             c/step.c, the handwritten reference step
 set -e
 cd "$(dirname "$0")/.."
+
+mode=${1:-book}
+case "$mode" in
+  book)
+    src=c/step_book.c
+    step_obj=c/step_book_host.o
+    extra_objs='c/step_slice.o c/step_slice_memo.o'
+    extra_files='c/generated/step_slice.c c/step_slice_memo.c'
+    ;;
+  ref)
+    src=c/step.c
+    step_obj=c/step.o
+    extra_objs=''
+    extra_files=''
+    ;;
+  *)
+    echo "usage: $0 [book|ref]" >&2
+    exit 2
+    ;;
+esac
 
 funcs='read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|sendto|recvfrom|pread|pwrite|readv|writev|fcntl|ioctl|select|pselect|pipe|dup|dup2|mmap|open|time|nanosleep|clock_gettime|gmtime_r|gmtime|gettimeofday|usleep|sleep|syscall'
 headers='unistd\.h|sys/socket\.h|sys/epoll\.h|sys/event\.h|poll\.h|fcntl\.h|sys/ioctl\.h|sys/time\.h|time\.h|sys/mman\.h|sys/select\.h|sys/uio\.h'
 
-# libc the step may call. Sanitizer and stack-check symbols are
-# prefixes after leading underscores are stripped. Every other
+# libc the step may call. A fortified libc may also export name_chk
+# for those (memcpy_chk on Darwin). Sanitizer and stack-check symbols
+# are prefixes after leading underscores are stripped. Every other
 # undefined symbol must be defined in the books, the admit wall, or
 # the render and stream helpers.
 libc='memcpy memmove memset memcmp malloc free realloc calloc strlen bzero'
 allow_prefix='asan_ ubsan_ sanitizer_ stack_chk chkstk'
-objs='c/proto.o c/admit_glue.o c/host_render.o c/host_stream.o c/render.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o c/request.o c/shim.o c/session.o c/admit.o'
+objs="c/proto.o c/admit_glue.o c/host_render.o c/host_stream.o c/render.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o c/request.o c/shim.o c/session.o c/admit.o $extra_objs"
 
 seen=$(mktemp)
 queue=$(mktemp)
@@ -23,7 +49,7 @@ defined=$(mktemp)
 miss=$(mktemp)
 err=$(mktemp)
 trap 'rm -f "$seen" "$queue" "$defined" "$miss" "$err"' EXIT
-printf '%s\n' c/step.c c/step.h > "$queue"
+printf '%s\n' $src c/step.h $extra_files > "$queue"
 
 n=0
 while true; do
@@ -39,12 +65,12 @@ while true; do
     exit 1
   fi
   if grep -nE "^[[:space:]]*#[[:space:]]*include[[:space:]]*[<\"]($headers)[>\"]" "$file"; then
-    echo "c/step includes an OS header via $file" >&2
+    echo "c/step ($mode) includes an OS header via $file" >&2
     exit 1
   fi
   # poll(2) in a comment is a manual reference, not a call.
   if grep -nE "\\<($funcs)[[:space:]]*\\([^0-9]" "$file"; then
-    echo "c/step calls the OS via $file" >&2
+    echo "c/step ($mode) calls the OS via $file" >&2
     exit 1
   fi
   grep -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*"' "$file" > "$err" || true
@@ -68,8 +94,8 @@ while true; do
   done < "$err"
 done
 
-if [ ! -f c/step.o ]; then
-  echo "c/step.o is missing; build it before the symbol check" >&2
+if [ ! -f "$step_obj" ]; then
+  echo "$step_obj is missing; build it before the symbol check" >&2
   exit 1
 fi
 
@@ -92,7 +118,7 @@ for obj in $objs; do
   ' >> "$defined"
 done
 
-nm -u c/step.o | awk '
+nm -u "$step_obj" | awk '
   {
     sym = $NF
     sub(/^_+/, "", sym)
@@ -104,7 +130,8 @@ while IFS= read -r sym; do
   [ -n "$sym" ] || continue
   ok=0
   for name in $libc; do
-    if [ "$sym" = "$name" ]; then
+    # Darwin (and some fortified libcs) emit memcpy_chk for memcpy.
+    if [ "$sym" = "$name" ] || [ "$sym" = "${name}_chk" ]; then
       ok=1
       break
     fi
@@ -127,7 +154,7 @@ done < "$err"
 
 if [ -s "$miss" ]; then
   while IFS= read -r sym; do
-    echo "c/step.o undefined symbol not allowed: $sym" >&2
+    echo "$step_obj undefined symbol not allowed: $sym" >&2
   done < "$miss"
   exit 1
 fi

@@ -2,10 +2,13 @@
 
 TLS 1.3 comparison of muro-http against nginx 1.30.7 and
 h2o 2.3.0-DEV, 3 December 2026. The headline is multiplexed
-HTTP/2: the checked book server (`c/muro-hello-book-tls`)
-reaches 709,590 req/s at `-m 100`, 2.85× nginx and 2.70× h2o.
-Handwritten C (`c/muro-hello-tls`) stays within 3% of the
-book path across the matrix.
+HTTP/2: the checked book server reaches 709,590 req/s at `-m 100`,
+2.85× nginx and 2.70× h2o. Handwritten C stays within 3% of the
+book path across the matrix. The book step was the opt-in
+`c/muro-hello-book-tls` when these runs were recorded. It is now
+the default step, so that server is `c/muro-hello-tls`, and the
+handwritten-C server is `c/muro-hello-ref-tls`. The tables keep the
+names from the run (`book-tls`, `hello-tls`).
 
 The older loopback HTTP/1.1 (no TLS) comparison, measured
 with `bench/loadgen` on 23 November 2026, stays in the
@@ -36,8 +39,8 @@ req/s in the same mode.
 
 ## Servers
 
-- muro-http `c/muro-hello-book-tls` (checked books) and
-  `c/muro-hello-tls` (handwritten C), both with 4 workers
+- muro-http `book-tls` (checked books; `c/muro-hello-tls` now) and
+  `hello-tls` (handwritten C; `c/muro-hello-ref-tls` now), both with 4 workers
   (`reuseport`) and an HTTP/2 concurrent stream limit of 100.
 - nginx 1.30.7, `return 200 "hello\n"`,
   `http2_max_concurrent_streams 128`, `access_log off`.

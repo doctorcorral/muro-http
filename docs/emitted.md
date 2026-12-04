@@ -9,25 +9,28 @@ views, `findHeader`), `conn.muro`, `session.muro`, `admit.muro`, and
 `httpNotImplemented`, `httpTooLarge`, `httpExpect`, `httpContinue`).
 `request.muro` also emits `streamTake` and `framedEnd`.
 `step.muro` emits `c/generated/step_slice.c`, the read, write,
-and idle slice `c/test_step_slice` compares with `c/step.c`. The same
+and idle slice. The default host steps through it (`c/step_book.c`),
+and `c/test_step_slice` compares that step with the handwritten
+reference step `c/step.c`. The same
 backend emits the challenge books `decide.muro`, `route.muro`, and
 `body.muro` (`bodyClass`, `textOff`, `textLen`). `--backend fsm`
 emits `family.muro` as `MuroHttp.FamilyFsm`. That backend is the one
 that emits a keyed family. The C backend omits it, and `c/host.c`
 does not call the dispatcher.
 
-Hand-written core: `c/muro_http.h`, `c/step.h`, `c/step.c`,
-`c/host.c`, `c/host_h2.c`, `c/host_poll.c`, `c/host_render.c`,
+Hand-written core: `c/muro_http.h`, `c/step.h`, `c/step_book.c`,
+`c/step.c` (the reference step), `c/host.c`, `c/host_h2.c`, `c/host_poll.c`, `c/host_render.c`,
 `c/host_date.c`, `c/host_stream.c`, `c/proto.c`, `c/admit_glue.c`,
 `c/shim.c`. `c/host_tls.c` is the OpenSSL transport, linked only
 into the `-tls` binaries. `c/host_h2.c` is the HTTP/2 connection
 engine. It calls the emitted `h2`, `hpack`, and `h2sem` books and
 does not link OpenSSL.
-`examples/adapter/mem.c` is the socket-free backend. `c/step.c`
+`examples/adapter/mem.c` is the socket-free backend. The step
 calls the books. It does not replace them.
 `priv/muro/http/step.muro` is a checked slice of that step, emitted
-as `c/generated/step_slice.c` (`http_step_stepFact`). The host does
-not call it. `c/test_step_slice` feeds the same bytes to both on
+as `c/generated/step_slice.c` (`http_step_stepFact`). The default
+host calls it through `c/step_book.c`; the `-ref` servers call
+`c/step.c` instead. `c/test_step_slice` feeds the same bytes to both on
 the read, the protocol write, the handler write, keep-alive, one
 pipelined leftover, and the idle tick. After a close the book and
 the handwritten step both ignore a later fact.

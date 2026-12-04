@@ -1,16 +1,19 @@
 #ifndef MURO_HTTP_STEP_BOOK_H
 #define MURO_HTTP_STEP_BOOK_H
 
-/* Buffer and handler adapter over the generated step slice.
-   Not linked into the production host. c/step.c remains that step.
-   Compile this file with -DMURO_STEP_BOOK to export muro_http_step
-   in its place (see the muro-hello-book target).
+/* Buffer and handler adapter over the generated step slice. This is
+   the default HTTP/1.1 step: every server target links it. It is
+   compiled with -DMURO_STEP_BOOK, which exports muro_http_step and
+   the rest of the step API. Without the macro it exports only
+   muro_book_step, for c/test_step_slice, which links it next to the
+   handwritten reference step in c/step.c (the muro-hello-ref
+   targets) and compares the two.
 
    cover 1 fails closed: close_conn, image closed, note
    MURO_BOOK_NOTE_COVER, no read or write interest, and no span.
    A later fact on that step stays shut. Note
    MURO_BOOK_NOTE_STUCK is an invariant failure, not a cover.
-   The host logger only prints notes 1..5.
+   The host logger prints both notes.
    There is no fallback into c/step.c.
 
    Accept begins the same Proto session c/step.c begins. Each later
@@ -20,7 +23,7 @@
 
 #include "step.h"
 
-enum { MURO_BOOK_NOTE_COVER = 6, MURO_BOOK_NOTE_STUCK = 7 };
+enum { MURO_BOOK_NOTE_COVER = MURO_STEP_NOTE_COVER, MURO_BOOK_NOTE_STUCK = MURO_STEP_NOTE_STUCK };
 
 typedef struct BookStep {
   int *read_more;

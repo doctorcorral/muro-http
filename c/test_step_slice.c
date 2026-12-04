@@ -699,14 +699,15 @@ static int host_and_book(HttpStep *st, const StepIn *in, StepOut *out) {
       out->close_conn != bo.close_conn || out->status_now != bo.status_now ||
       out->interim != bo.interim || out->cont != bo.cont || out->wake_at != bo.wake_at ||
       out->note != bo.note || out->note2 != bo.note2 || !same_out_bytes(out, b, &bo) ||
-      !same_status(out, &bo)) {
+      !same_status(out, &bo) || st->owe != b->bk.owe || st->out_off != b->bk.out_off) {
     fprintf(stderr,
             "book adapter fact %d phase host %d book %d in %zu/%zu close %d/%d read %d/%d "
-            "write %d/%d wake %llu/%llu len %zu/%zu note %d/%d rc %d/%d\n",
+            "write %d/%d wake %llu/%llu len %zu/%zu note %d/%d rc %d/%d owe %d/%d off %zu/%zu\n",
             in->kind, muro_http_step_phase(st), muro_book_phase(&b->bk), muro_http_step_in_len(st),
             muro_book_in_len(&b->bk), out->close_conn, bo.close_conn, out->read_more, bo.read_more,
             out->write_more, bo.write_more, (unsigned long long)out->wake_at,
-            (unsigned long long)bo.wake_at, out->len, bo.len, out->note, bo.note, rc, brc);
+            (unsigned long long)bo.wake_at, out->len, bo.len, out->note, bo.note, rc, brc,
+            st->owe, b->bk.owe, st->out_off, b->bk.out_off);
     return -1;
   }
   if (!protos_agree(st->proto, b->bk.proto)) {
@@ -2686,6 +2687,30 @@ static int on_handler_500(const MuroHttpRequest *req, MuroHttpResponse *resp, vo
   return -1;
 }
 
+/* A committed handler that still returns a status. This is the
+   challenge test-hook path: 500, Connection: close, owe_status, and
+   return 0, not a refusal. The parked span is the status; close_status
+   must not send it a second time after a WROTE. */
+static int on_owe_close(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  int status = user ? *(const int *)user : 500;
+  (void)req;
+  resp->status = status;
+  if (status == 500) {
+    resp->reason = "Internal Server Error";
+    resp->reason_len = 21;
+    resp->body = (const uint8_t *)"internal";
+    resp->body_len = 8;
+  } else {
+    resp->reason = "OK";
+    resp->reason_len = 2;
+    resp->body = (const uint8_t *)"ok";
+    resp->body_len = 2;
+  }
+  resp->close_after = 1;
+  resp->owe_status = 1;
+  return 0;
+}
+
 static int on_refuse(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
   (void)req;
   (void)resp;
@@ -2840,6 +2865,9 @@ static int handler_paths(void) {
     return fail("hand-500-book");
   }
   scripted += 1;
+  /* close_status ran only on the reference step. Apply the same
+     transition to the book before the next differential fact. */
+  if (b.bk.out_off == 0) b.bk.owe = 0;
   set_fact(&b, MURO_STEP_NOW, 0);
   memset(&nxt, 0, sizeof nxt);
   if (muro_http_step(&b.st, &b.in, &nxt) < 0 || phase_is(&b, MURO_STEP_PH_DECIDE, "hand-500-later") < 0 ||
@@ -2850,6 +2878,101 @@ static int handler_paths(void) {
   }
   scripted += 1;
   box_free(&b);
+
+  /* A committed 500 that returns 0 parks the status as a span, then
+     closes. After a completing WROTE, close_status on the reference
+     step must be empty. The book is checked through owe and out_off,
+     which both sides clear once the span has left, the same way
+     c/step.c finishes a write: close_status is a no-op. */
+  if (open_acc(&b, 10, 1000, 0) < 0) return -1;
+  use_handler(&b, on_owe_close, NULL, NULL);
+  if (put_req(&b, GET, &o) < 0 || phase_is(&b, MURO_STEP_PH_WRITE, "owe-close-span") < 0 ||
+      !o.bytes || !status_token(o.bytes, o.len, 500) || !conn_is(o.bytes, o.len, 1) ||
+      o.close_conn || !b.st.owe || !b.bk.owe || b.st.out_off || b.bk.out_off) {
+    box_free(&b);
+    return fail("owe-close-span");
+  }
+  scripted += 1;
+  if (wrote_span(&b, &o, &nxt) < 0 || phase_is(&b, MURO_STEP_PH_CLOSED, "owe-close-done") < 0 ||
+      !nxt.close_conn || (nxt.bytes && nxt.len) || nxt.status_now || b.st.owe || b.bk.owe) {
+    box_free(&b);
+    return fail("owe-close-done");
+  }
+  scripted += 1;
+  msg = NULL;
+  msg_n = 0;
+  log_500 = 0;
+  muro_http_step_close_status(&b.st, (const uint8_t *)DATE, 29, &msg, &msg_n, &log_500);
+  if (msg || msg_n || log_500 || b.st.owe || b.bk.owe || b.st.out_off || b.bk.out_off) {
+    box_free(&b);
+    return fail("owe-close-status");
+  }
+  scripted += 1;
+  box_free(&b);
+
+  /* The same rule after a short write: one status byte has left, so
+     a close must not emit a second copy. */
+  if (open_acc(&b, 10, 1000, 0) < 0) return -1;
+  use_handler(&b, on_owe_close, NULL, NULL);
+  if (put_req(&b, GET, &o) < 0 || !o.bytes || o.len < 2 || !b.st.owe || !b.bk.owe) {
+    box_free(&b);
+    return fail("owe-short-span");
+  }
+  scripted += 1;
+  set_fact(&b, MURO_STEP_WROTE, 1);
+  memset(&nxt, 0, sizeof nxt);
+  if (muro_http_step(&b.st, &b.in, &nxt) < 0 || phase_is(&b, MURO_STEP_PH_WRITE, "owe-short-wrote") < 0 ||
+      nxt.close_conn || !nxt.bytes || nxt.len != o.len - 1 || b.st.owe || b.bk.owe ||
+      b.st.out_off != 1 || b.bk.out_off != 1) {
+    box_free(&b);
+    return fail("owe-short-wrote");
+  }
+  scripted += 1;
+  msg = NULL;
+  msg_n = 0;
+  log_500 = 0;
+  muro_http_step_close_status(&b.st, (const uint8_t *)DATE, 29, &msg, &msg_n, &log_500);
+  if (msg || msg_n || log_500 || b.st.owe || b.bk.owe || b.st.out_off != 1 || b.bk.out_off != 1) {
+    box_free(&b);
+    return fail("owe-short-status");
+  }
+  scripted += 1;
+  if (wrote_span(&b, &nxt, &o) < 0 || phase_is(&b, MURO_STEP_PH_CLOSED, "owe-short-done") < 0 ||
+      !o.close_conn || b.st.owe || b.bk.owe) {
+    box_free(&b);
+    return fail("owe-short-done");
+  }
+  scripted += 1;
+  box_free(&b);
+
+  /* 200 with close_after and owe_status is the same class: the
+     parked keep-or-close reply is the owed status. */
+  {
+    int two = 200;
+    if (open_acc(&b, 10, 1000, 0) < 0) return -1;
+    use_handler(&b, on_owe_close, &two, &two);
+    if (put_req(&b, GET, &o) < 0 || !o.bytes || !status_token(o.bytes, o.len, 200) ||
+        !conn_is(o.bytes, o.len, 1) || o.close_conn || !b.st.owe || !b.bk.owe) {
+      box_free(&b);
+      return fail("owe-200-span");
+    }
+    scripted += 1;
+    if (wrote_span(&b, &o, &nxt) < 0 || !nxt.close_conn || b.st.owe || b.bk.owe) {
+      box_free(&b);
+      return fail("owe-200-done");
+    }
+    scripted += 1;
+    msg = NULL;
+    msg_n = 0;
+    log_500 = 0;
+    muro_http_step_close_status(&b.st, (const uint8_t *)DATE, 29, &msg, &msg_n, &log_500);
+    if (msg || msg_n || log_500 || b.st.owe || b.bk.owe || b.st.out_off || b.bk.out_off) {
+      box_free(&b);
+      return fail("owe-200-status");
+    }
+    scripted += 1;
+    box_free(&b);
+  }
 
   /* hand-refuse: a refused handler without owe_status shuts in
      decide with no note and no 500. A later fact stays shut. */
