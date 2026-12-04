@@ -200,7 +200,9 @@ The tool is `h2load` (`nghttp2/1.71.0`) with `-c 64 -t 4 -D 10`.
 The body is `hello\n` (6 bytes). TLS 1.3 `TLS_AES_128_GCM_SHA256`
 and X25519 are pinned on every server. Each cell is a discarded
 3-second warmup and the median of three 10-second rotated
-interleaved trials. The server is pinned to 4 cores, and `h2load`
+interleaved trials, except the h2o row, which is a 4 December
+solo re-measurement (median of five 10-second trials; see
+[BENCH.md](BENCH.md)). The server is pinned to 4 cores, and `h2load`
 to 4 cores. muro-http uses 4 workers (`reuseport`). Every cell had
 0 failed, errored, timeout, or non-2xx requests.
 

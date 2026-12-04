@@ -28,7 +28,9 @@ Linux x86_64, Intel Core i7-7820HQ, 4 cores / 8 hardware
 threads, governor `powersave`. OpenSSL 3.6.4. The tool is
 `h2load` (`nghttp2/1.71.0`) with `-c 64 -t 4 -D 10`. Each
 cell is a discarded 3-second warmup and the median of three
-10-second rotated interleaved trials. The server is pinned
+10-second rotated interleaved trials, except the h2o cells,
+which are a 4 December solo re-measurement with the median
+of five 10-second trials (see Correction below). The server is pinned
 to 4 cores, and `h2load` to 4 cores. muro-http uses 4
 workers (`reuseport`). The body on every server is `hello\n`
 (6 bytes). TLS 1.3 `TLS_AES_128_GCM_SHA256` and X25519 are
@@ -49,7 +51,7 @@ req/s in the same mode.
 - h2o 2.3.0-DEV, a static 6-byte file (`file.file`) with
   etag and compression off,
   `http2-max-concurrent-requests-per-connection: 128`,
-  `access-log` off. This h2o build has no `mruby`, so the
+  `access-log: /dev/null`. This h2o build has no `mruby`, so the
   response is served from a file rather than a handler.
 
 Default response headers differ slightly:
@@ -65,10 +67,15 @@ Median req/s:
 
 | mode | muro-http `book-tls` | muro-http `hello-tls` | nginx 1.30.7 | h2o 2.3.0-DEV | `book-tls` vs nginx |
 | --- | --- | --- | --- | --- | --- |
-| TLS h2 `-m 100` | 709,590 | 702,410 | 249,017 | 262,650 | 2.85× |
-| TLS h2 `-m 32` | 641,856 | 633,610 | 239,662 | 250,730 | 2.68× |
-| TLS h2 `-m 1` | 114,405 | 115,617 | 118,741 | 94,213 | 0.96× |
-| TLS HTTP/1.1 (`--h1`) | 128,921 | 132,468 | 127,722 | 95,672 | 1.01× |
+| TLS h2 `-m 100` | 709,590 | 702,410 | 249,017 | 994,700 | 2.85× |
+| TLS h2 `-m 32` | 641,856 | 633,610 | 239,662 | 795,062 | 2.68× |
+| TLS h2 `-m 1` | 114,405 | 115,617 | 118,741 | 129,083 | 0.96× |
+| TLS HTTP/1.1 (`--h1`) | 128,921 | 132,468 | 127,722 | 129,878 | 1.01× |
+
+The h2o column is from the 4 December solo re-measurement
+(median of five 10-second trials; see Correction). The other
+columns are the original 3 December interleaved three-trial
+medians.
 
 ## TLS h2 `-m 100`
 
@@ -118,8 +125,9 @@ each other across the whole matrix. The multiplexed HTTP/2
 modes (`-m 32` and `-m 100`) are where muro-http pulls ahead
 of nginx, and behind h2o (0.71× at `-m 100`, 0.81× at `-m 32`).
 Single-stream HTTP/2 and TLS HTTP/1.1 are a much tighter band,
-with nginx and h2o slightly ahead at `-m 1` and muro-http
-slightly ahead on TLS HTTP/1.1.
+with nginx and h2o slightly ahead at `-m 1`. On TLS HTTP/1.1,
+`hello-tls` leads; `book-tls` is slightly ahead of nginx and
+slightly behind h2o.
 
 h2o served a static file because that build has no `mruby`.
 The 6-byte body is the same on every server; the default
@@ -130,10 +138,10 @@ response headers are not.
 The h2o numbers first published here were measured with h2o's
 access log enabled by mistake: the config line `access-log: ~`
 makes h2o write every request to a file named `~` (it is not a
-YAML null). That line is gone, so the h2o rows now reflect the
-setup described under Servers (`access-log` off). They are
-roughly 3.8× higher at `-m 100`, 3.2× at `-m 32`, and 1.4× for
-`-m 1` and TLS HTTP/1.1.
+YAML null). The re-measurement set `access-log: /dev/null`
+rather than omitting the directive, which is also what Servers
+describes. They are roughly 3.8× higher at `-m 100`, 3.2× at
+`-m 32`, and 1.4× for `-m 1` and TLS HTTP/1.1.
 
 How the corrected rows were measured: same machine, same
 `h2load` flags, cipher, group, cert, and core pinning as above,
