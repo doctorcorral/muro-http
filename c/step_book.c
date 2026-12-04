@@ -866,6 +866,10 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
   /* Span 6 is the interim. Admit already moved the image. Do not
      map book phase 6 onto that image, and do not admit a reply. */
   if (span == 6) {
+    /* A closed image hands out no span. The book closes on every fact
+       that closes the image (cont-peer-fail), so this is an invariant
+       check, not a path. */
+    if (st->img_phase == MURO_STEP_PH_CLOSED) return closed_out(st, out, MURO_BOOK_NOTE_STUCK, 0);
     if (park_cont(st, in, out, left, wake) < 0) return closed_out(st, out, MURO_STEP_NOTE_TOO_BIG, 0);
     return 0;
   }

@@ -458,12 +458,12 @@ fuzz-ref: fuzz/step_fuzz_ref
 # artifact under fuzz/work/, which is gitignored.
 fuzz-smoke: fuzz/step_fuzz
 	mkdir -p fuzz/work
-	./fuzz/step_fuzz -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus
+	./fuzz/step_fuzz -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus fuzz/crashes
 
 # The same smoke run on the reference step.
 fuzz-smoke-ref: fuzz/step_fuzz_ref
 	mkdir -p fuzz/work
-	./fuzz/step_fuzz_ref -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus
+	./fuzz/step_fuzz_ref -max_total_time=45 -timeout=5 -dict=fuzz/http.dict -artifact_prefix=fuzz/work/ fuzz/corpus fuzz/crashes
 
 # Type-check each unique book in muro.exs, then compare committed
 # targets. Same checks as `mix muro.gen --check`.
