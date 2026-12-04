@@ -214,6 +214,19 @@ static void clear_pull(BookStep *b) {
   b->pull_until_end = 0;
 }
 
+/* A WROTE of the parked response advances the send offset. Once any
+   status byte has left, owe is clear so close_status will not send
+   the same buffer again. Matches PEND_OUT in c/step.c. The 100
+   Continue span lives in `cont`, not here. */
+static void took_wrote(BookStep *st, size_t n) {
+  size_t rem;
+  if (!st->rendered || st->out_off >= st->out_len) return;
+  rem = st->out_len - st->out_off;
+  if (n > rem) n = rem;
+  st->out_off += n;
+  if (st->out_off > 0) st->owe = 0;
+}
+
 /* The header span is already written. Same continuation as c/step.c
    fill_pull: the next chunk, the last chunk, or a finished body.
    0 when out_len is the next span, or 0 because the body is done.
@@ -741,6 +754,7 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
     if (!admit_at(st, out, BK_EV_PROGRESS, 0, -1, -1))
       return admit_refused(st, out, in, saved_image);
     did_progress = 1;
+    took_wrote(st, in->n);
   }
   /* A pulled body stays in book phase 3 until the pull returns 0.
      The header-finishing write, and each chunk write, parks the next
@@ -885,12 +899,7 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
   if (!(wr && span == 2)) return 0;
   fresh = finishing || !st->rendered || st->out_off >= st->out_len;
   if (!fresh) {
-    if (in->kind == MURO_STEP_WROTE) {
-      size_t adv = (size_t)in->n;
-      size_t rem = st->out_len - st->out_off;
-      if (adv > rem) adv = rem;
-      st->out_off += adv;
-    }
+    /* out_off already moved in took_wrote. */
     if (st->out_off >= st->out_len) return closed_out(st, out, MURO_BOOK_NOTE_STUCK, 0);
     park(st, out);
     return 0;

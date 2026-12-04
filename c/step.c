@@ -4,6 +4,11 @@
    wait, accept, or transfer on a socket. c/check_step_pure.sh greps
    this translation unit.
 
+   This is the handwritten reference step. The default step is
+   c/step_book.c over the generated slice. This file is linked by the
+   muro-hello-ref targets and by c/test_step_slice, which compares the
+   default step against it.
+
    The image is conn.step. The moves are proto_admit. Origin 1 is
    httpMalformed. A header block the book rejects for passing 16384
    bytes is 414 when the request line itself passes that cap, and

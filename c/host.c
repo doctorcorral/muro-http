@@ -1,7 +1,9 @@
 /* Socket adapter for one worker. Poll, kqueue, or epoll, the
    listen socket, worker processes, and the SCM_RIGHTS handoff live
    here. HTTP/1.1 (classify, admit, the handler, keep or close, the
-   body limit, the idle deadline) is c/step.c. This file turns an
+   body limit, the idle deadline) is the step: c/step_book.c over the
+   generated step slice by default, or the handwritten reference
+   step in c/step.c. This file turns an
    accepted fd, arrived bytes, a finished write, a peer close, and
    the clock into step facts, then writes the span the step returns.
    That span points at the connection's own send buffer. */
@@ -470,6 +472,10 @@ static void log_step(const Server *sv, const StepOut *out) {
       fprintf(stderr, "%s: handler failed after a commit; sending 500\n", sv->name);
     else if (note == MURO_STEP_NOTE_FUEL)
       fprintf(stderr, "%s: pump fuel exhausted\n", sv->name);
+    else if (note == MURO_STEP_NOTE_COVER)
+      fprintf(stderr, "%s: step has no case for this fact; closing\n", sv->name);
+    else if (note == MURO_STEP_NOTE_STUCK)
+      fprintf(stderr, "%s: step invariant failed; closing\n", sv->name);
   }
 }
 

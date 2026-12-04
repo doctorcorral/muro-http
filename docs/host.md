@@ -139,8 +139,10 @@ itself. The parent returns 0 when every worker exits 0.
 `c/host.c` is the socket adapter. It owns the sockets, the buffers,
 the connection table, the clock, and the wait. HTTP/1.1 for one
 connection (classify, admit, the handler, keep or close, the body
-limit, the idle deadline) is `c/step.c`. The adapter reports facts
-and writes the span the step returns. That span points at the
+limit, the idle deadline) is the step: `c/step_book.c` over the
+generated step slice by default, or the handwritten reference step
+`c/step.c`. The adapter reports facts and writes the span the
+step returns. That span points at the
 connection's own send buffer. `docs/protocol-backend.md` is the
 contract. `make c-check` compiles both with
 `-Wall -Wextra -Werror -std=c11 -O2`, then runs the drivers. The
@@ -208,7 +210,7 @@ HTTP worker.
 
 Each accepted socket is one `Conn` and one session. The adapter
 turns an accepted fd, arrived bytes, a finished write, a hard write
-error, a peer close, and a due deadline into `StepIn`. `c/step.c`
+error, a peer close, and a due deadline into `StepIn`. The step
 feeds those through `proto_admit` and then `step`, the same order
 as `c/test_conn`. A refusal closes the socket. The image does not
 run. A read error closes the socket and is not `evError`: that
@@ -446,7 +448,7 @@ refuses new streams. Plaintext bytes that look like a preface stay
 on the HTTP/1.1 path.
 
 `make c-h2spec` runs [h2spec](https://github.com/summerwind/h2spec)
-2.6.0 against `c/muro-hello-tls` and `c/muro-hello-book-tls`, first
+2.6.0 against `c/muro-hello-tls` and `c/muro-hello-ref-tls`, first
 the default suite and then `--strict`. `c/h2spec.sh` makes a
 throwaway certificate, starts each server on an ephemeral port, and
 fails unless every case passes. Both servers pass all 146 default

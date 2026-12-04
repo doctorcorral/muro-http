@@ -55,6 +55,14 @@ such as `POST /echo`, echoes the body. `PUT`, `DELETE`, `OPTIONS`,
 do not reach the handler. SIGINT and SIGTERM drain in-flight
 requests and exit 0.
 
+The HTTP/1.1 connection step in every server here is the checked
+book path: the generated step slice (`priv/muro/http/step.muro`)
+decides each fact, and `c/step_book.c` owns the buffers and calls the
+handler. The handwritten step it replaced is still built as
+`c/muro-hello-ref` (and `c/muro-hello-ref-tls`) and is what
+`c/test_step_slice` compares the default against. See
+[docs/protocol-backend.md](docs/protocol-backend.md).
+
 `./c/muro-hello --help` lists the flags. Defaults are bind
 `127.0.0.1`, port 8080, 1 worker, 128 connections, 5 s idle, and an
 8 MiB max body. `--workers N` is 1 through 64; the default does not
@@ -78,10 +86,10 @@ binaries do not. `make c-check` builds the `-tls` servers so the
 HTTP/2 tests run:
 
 ```sh
-make c-tls   # c/muro-hello-tls and c/muro-hello-book-tls
+make c-tls   # c/muro-hello-tls and c/muro-hello-ref-tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
   -days 30 -subj /CN=localhost -keyout key.pem -out cert.pem
-./c/muro-hello-book-tls --port 8443 --tls-cert cert.pem --tls-key key.pem
+./c/muro-hello-tls --port 8443 --tls-cert cert.pem --tls-key key.pem
 curl -k https://127.0.0.1:8443/
 ```
 
@@ -202,9 +210,11 @@ Headline, TLS h2 `-m 100`. p50 and p99 are from the median run:
 | nginx 1.30.7 | 249,017 | 23.04 ms | 59.54 ms | 1.00× |
 | h2o 2.3.0-DEV | 262,650 | 24.08 ms | 32.11 ms | 1.05× |
 
-The checked book path (`c/muro-hello-book-tls`) is 2.85× nginx
-and 2.70× h2o at this multiplexed load, and within 1% of
-handwritten C (`c/muro-hello-tls`). The same sitting at `-m 32`
+The checked book path is 2.85× nginx and 2.70× h2o at this
+multiplexed load, and within 1% of handwritten C. These tables
+were recorded before the book step became the default: `book-tls`
+is what `c/muro-hello-tls` builds now, and `hello-tls` is what
+`c/muro-hello-ref-tls` builds. The same sitting at `-m 32`
 is 641,856 req/s for `book-tls` (2.68× nginx). At TLS h2 `-m 1`
 and TLS HTTP/1.1 the four servers are in a much tighter band.
 The full four-mode matrix, ranges, methodology, and caveats are
@@ -242,15 +252,17 @@ Keep-alive GET, median req/s:
 | 4 | 32 | 237,252 | 221,499 | 241,049 |
 | 4 | 128 | 236,145 | 221,140 | 243,011 |
 
-The verified `step_book` path (`c/muro-hello-book`) is at parity
-with handwritten C on the same keep-alive GET `/`, c=128, 4-worker
-setup, measured on 1 December 2026 (27 runs, 0 errors).
-71/71 conformance on both binaries. Details are in
+The verified `step_book` path is at parity with handwritten C on
+the same keep-alive GET `/`, c=128, 4-worker setup, measured on
+1 December 2026 (27 runs, 0 errors). 71/71 conformance on both
+binaries. It was the opt-in `c/muro-hello-book` then and is what
+`c/muro-hello` builds now; the "handwritten C" row is
+`c/muro-hello-ref`. Details are in
 [bench/NOTES.md](bench/NOTES.md).
 
 | server | req/s | p50 µs | p99 µs | vs C |
 | --- | --- | --- | --- | --- |
-| handwritten C (`muro-hello`) | 229,371 | 515 | 1151 | 1.000× |
+| handwritten C (`muro-hello-ref`) | 229,371 | 515 | 1151 | 1.000× |
 | `step_book` (hoist + memo) | 229,671 | 505 | 1097 | 1.001× |
 | `step_book` without the memo | 208,601 | 574 | 1223 | 0.909× |
 
@@ -272,9 +284,10 @@ stream states, HPACK, and flow-control windows and field semantics.
 committed C, Elixir, and ExUnit files still match a fresh emit.
 `mix test` runs the Elixir suite. `make c-check` runs the C drivers
 and `c/test_h2_tls.py` on both `-tls` servers. `make c-conformance`
-runs the HTTP/1.1 suite against `c/muro-hello`. `make c-h2spec` runs
-h2spec 2.6.0 against both `-tls` servers (146/146 default, 147/147
-strict). CI also runs `make c-sanitize` (ASan and UBSan) and
+runs the HTTP/1.1 suite against `c/muro-hello`
+(`make c-conformance-ref` runs it against `c/muro-hello-ref`).
+`make c-h2spec` runs h2spec 2.6.0 against both `-tls` servers
+(146/146 default, 147/147 strict). CI also runs `make c-sanitize` (ASan and UBSan) and
 `make fuzz-smoke`. The macOS job runs `make c-check` with kqueue
 and does not run the conformance suite, which starts the hello
 server with `--wait epoll`.
@@ -305,7 +318,9 @@ and the wait. The backend contract is
 priv/muro/http/     muro books
 priv/muro/http2/    HTTP/2 books: framing and stream states, HPACK, flow control and fields
 c/muro_http.h       reusable C server API
-c/host.c, c/step.c  socket adapter and one-connection HTTP/1.1 step
+c/host.c            socket adapter
+c/step_book.c       default one-connection HTTP/1.1 step (over the generated slice)
+c/step.c            handwritten reference step (`-ref` servers, differential tests)
 c/host_h2.c         HTTP/2 connection engine (calls the three books)
 c/host_tls.c        optional OpenSSL transport (`-tls` builds)
 c/generated/        committed C emit

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- The default C HTTP/1.1 step is now the checked book path:
+  `c/step_book.c` over the generated slice from
+  `priv/muro/http/step.muro`. Every server (`c/muro-hello`,
+  `c/muro-httpd`, `c/muro-stream`, and the `-tls` builds) links
+  that step. The handwritten step in `c/step.c` remains as
+  `c/muro-hello-ref` and `c/muro-hello-ref-tls`, and as the oracle
+  `c/test_step_slice` compares the default against. There is no
+  runtime switch. `make c-conformance-ref`, `c/test_step_ref`,
+  and `make fuzz-smoke-ref` cover the reference step.
+  `c/check_step_pure.sh` takes `book` or `ref`. Notes 6 and 7
+  (`MURO_STEP_NOTE_COVER`, `MURO_STEP_NOTE_STUCK`) are in
+  `c/step.h`, and the host logs them. After a WROTE of a parked
+  response, `c/step_book.c` clears `owe` once any status byte has
+  left, matching `c/step.c`, so `muro_http_step_close_status` does
+  not send a second copy of a committed 500 (or any other owed
+  status) that was already written as a span. `c/test_step_slice`
+  covers a handler that returns 0 with `owe_status` and
+  `close_after` (500 and 200), including a short write.
 - WebSocket books (RFC 6455): `priv/muro/ws/utf8.muro` (strict
   RFC 3629 UTF-8, one octet at a time, across fragments),
   `priv/muro/ws/frame.muro` (frame header, masking, control frames,
@@ -16,8 +34,7 @@
   `MURO_HTTP_H2_MAX_STREAMS` take 1 through 256, and
   `MuroHttpConfig.h2_max_streams` carries it (`muro_http_config_init`
   sets 100; 0 also means 100; a value outside 0..256 makes
-  `muro_http_serve` return -1). Both `c/muro-hello-tls` and
-  `c/muro-hello-book-tls` advertise it in
+  `muro_http_serve` return -1). Both `-tls` hello servers advertise it in
   `SETTINGS_MAX_CONCURRENT_STREAMS` and refuse the stream past it with
   `RST_STREAM` `REFUSED_STREAM`, because both share `c/host_h2.c`. The
   stream table is now a pointer table of twice the limit (at least 64

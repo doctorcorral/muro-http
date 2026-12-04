@@ -1,9 +1,12 @@
 # Protocol step and backends
 
-The HTTP/1.1 decisions for one connection live in `c/step.c`. A
-backend reports facts and performs the actions the step returns. It
-does not classify, admit, or choose a status. The reference backend
-is `c/host.c` (poll, kqueue, or epoll, worker processes, the
+The HTTP/1.1 decisions for one connection live in the step. The
+default step is `c/step_book.c` over the generated slice from
+`priv/muro/http/step.muro`. The handwritten reference step is
+`c/step.c`, linked by the `-ref` servers and by the differential
+driver. A backend reports facts and performs the actions the step
+returns. It does not classify, admit, or choose a status. The
+reference backend is `c/host.c` (poll, kqueue, or epoll, worker processes, the
 `SCM_RIGHTS` handoff). `examples/adapter/mem.c` is a second backend
 with no socket. It is the pattern, not a second server.
 
@@ -140,7 +143,8 @@ use other numbers for those roles. The mapping table is in Step 2.
 
 ## What moved, and what stayed
 
-Moved into `c/step.c`: the per-connection pump. That is classify
+Moved into the step (`c/step_book.c` by default, `c/step.c` as the
+handwritten reference): the per-connection pump. That is classify
 through `conn.step`, `proto_admit`, the handler call, keep-alive
 consume, pipelined `more`, 100 Continue bytes, 400 / 413 / 414 /
 431 / 417 / 501 while still reading, the idle-deadline decision,
@@ -173,11 +177,13 @@ Stayed, and not rewritten:
 - `c/host_date.c` (the adapter calls it; the step receives the
   29 bytes)
 
-`c/step.c`, `c/step.h`, and the quoted headers they include
-(followed transitively) must not include `unistd.h`,
+The step (`c/step_book.c` or `c/step.c`), `c/step.h`, and the quoted
+headers they include (followed transitively) must not include
+`unistd.h`,
 `sys/socket.h`, `poll.h`, `sys/event.h`, `sys/epoll.h`, `fcntl.h`,
 `time.h`, `sys/time.h`, `sys/mman.h`, `sys/select.h`, `sys/uio.h`,
-or `sys/ioctl.h`. `make c-check` runs `sh c/check_step_pure.sh`.
+or `sys/ioctl.h`. `make c-check` runs `sh c/check_step_pure.sh book`
+and `sh c/check_step_pure.sh ref`.
 The script rejects those includes and a call, with whitespace
 allowed before `(`, to `read`, `write`, `pread`, `pwrite`,
 `readv`, `writev`, `send`, `recv`, `accept`, `kqueue`,
@@ -267,8 +273,9 @@ with 400 and `malformed`. The same driver checks a one-byte accept,
 `empty_before` 0, and a body of 100001 bytes under a one-byte
 window.
 
-The reference server is still `c/muro-hello` through `c/host.c`.
-The memory adapter is not on that path.
+The default server is `c/muro-hello` through `c/host.c` and the
+book step. `c/muro-hello-ref` is the same server on the handwritten
+step. The memory adapter is not on that path.
 
 Workers stay a host concern. The default is 1: no fork, no
 `SO_REUSEPORT`. `--workers N` (1 through 64) and `MURO_HTTP_WORKERS`
@@ -281,12 +288,12 @@ set the count. Above 1, Linux binds each worker with
 
 `priv/muro/http/step.muro` is a checked slice of `muro_http_step`.
 `mix muro.gen` emits it as `c/generated/step_slice.c` with
-`c_prefix` `http_step_`. The production host still calls the
-handwritten function in `c/step.c`. `c/host.c` is unchanged.
-`c/step_book.c` is an opt-in adapter: it owns the recv buffer and
-the consume, calls the handler and `host_copy_response`, and feeds
-`http_step_stepFact`. The slice does not call the kernel or the
-clock, and it does not render bytes.
+`c_prefix` `http_step_`. The production host calls `c/step_book.c`,
+which owns the recv buffer and the consume, calls the handler and
+`host_copy_response`, and feeds `http_step_stepFact`. `c/host.c` is
+unchanged. The handwritten function in `c/step.c` remains the
+reference step (`c/muro-hello-ref`, `c/test_step_slice`). The slice
+does not call the kernel or the clock, and it does not render bytes.
 
 The book decides one read, the protocol write, the handler write,
 and the idle tick. The numbers in this section are book phases.
@@ -443,28 +450,30 @@ span. `priv/muro/http/neg/step_span.muro` claims a span after the
 on that file refuses `span-after-close`, and `mix test` gates that
 refusal.
 
-The generated step is not what `c/host.c` calls. It returns span
-kinds, not pointers into the send buffer. It does not call the
-handler, `host_copy_response`, or the admit wall, and it does not
-update `in_len`. `c/step_book.c` does that buffer and handler work
-and writes `Out` onto `StepOut`. `cover=1` fails closed: `close_conn`,
-image closed, note 6 (`MURO_BOOK_NOTE_COVER`). There is no fallback
-into `c/step.c`. The production link is still `c/step.c`.
-`make c/muro-hello-book` builds the same hello server with
-`-DMURO_STEP_BOOK`. It is not the default target. A keep-alive span
-from the handwritten step still points into the send buffer bound
-by `muro_http_step_bind`. The admit wall stays in C. Accept calls
-`proto_begin`. Each later fact calls `proto_admit` with the image
-phase, the classifier tag, and the reply bit `c/step.c` passes. A
-refusal is note 1 (`MURO_STEP_NOTE_ADMIT`) and the same close or
-`-1` the host returns. The adapter does not cover fuel or the
-deadline decision: `c/host.c` `on_tick` still decides when a
-deadline is due, and the book takes `NOW` as the tick. The
-interim, pull, and override cases named above stay outside the
-differential for the reasons given there.
-`make c-conformance` on `c/muro-hello` and `make c-conformance-book`
-on `c/muro-hello-book` each pass 71 of 71. The book target is not
-part of `c-check`.
+The generated step returns span kinds, not pointers into the send
+buffer. It does not call the handler, `host_copy_response`, or the
+admit wall, and it does not update `in_len`. `c/step_book.c` does
+that buffer and handler work and writes `Out` onto `StepOut`. That
+adapter is the production `muro_http_step` (`-DMURO_STEP_BOOK`).
+`cover=1` fails closed: `close_conn`, image closed, note 6
+(`MURO_STEP_NOTE_COVER`). There is no fallback into `c/step.c`.
+The handwritten step is still built as `c/muro-hello-ref` and is
+the oracle `c/test_step_slice` compares the default against. A
+keep-alive span from the handwritten step still points into the
+send buffer bound by `muro_http_step_bind`. The admit wall stays
+in C. Accept calls `proto_begin`. Each later fact calls
+`proto_admit` with the image phase, the classifier tag, and the
+reply bit the step passes. A refusal is note 1
+(`MURO_STEP_NOTE_ADMIT`) and the same close or `-1` the host
+returns. The adapter does not cover fuel or the deadline decision:
+`c/host.c` `on_tick` still decides when a deadline is due, and the
+book takes `NOW` as the tick. The interim, pull, and override
+cases named above stay outside the differential for the reasons
+given there. After a WROTE of a parked response, once any status
+byte has left, `owe` is clear so `muro_http_step_close_status`
+does not send that buffer again.
+`make c-conformance` on `c/muro-hello` and `make c-conformance-ref`
+on `c/muro-hello-ref` each pass 71 of 71. Both run in `c-check`.
 This step backend is HTTP/1.1. HTTP/2 is the C host after ALPN
 `h2` (`c/host_h2.c`), not a second step image. There is no Elixir
 or muro-beam backend.
