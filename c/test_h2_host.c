@@ -652,6 +652,131 @@ static void test_response_memo_table_size(void) {
   host_h2_free(c);
 }
 
+/* SETTINGS_HEADER_TABLE_SIZE payload, sent as a non-ACK SETTINGS frame. */
+static int send_table_size(HostH2 *c, uint32_t cap) {
+  uint8_t b[32], pl[6];
+  size_t n = 0, len;
+  pl[0] = 0;
+  pl[1] = 1;
+  pl[2] = (uint8_t)(cap >> 24);
+  pl[3] = (uint8_t)(cap >> 16);
+  pl[4] = (uint8_t)(cap >> 8);
+  pl[5] = (uint8_t)cap;
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 4, 0, 0, pl, sizeof pl);
+  return host_h2_input(c, b, len);
+}
+
+/* RFC 7541 §6.3: a Dynamic Table Size Update is 001 plus a 5-bit prefix
+   integer. 0 if one was read into *val, -1 if the next octet is not an
+   update or the integer is truncated. */
+static int take_size_update(const uint8_t *h, size_t hn, size_t *i, uint64_t *val) {
+  uint64_t v, m;
+  if (*i >= hn || (h[*i] & 0xe0) != 0x20) return -1;
+  v = (uint64_t)(h[*i] & 0x1f);
+  (*i)++;
+  if (v < 31) {
+    *val = v;
+    return 0;
+  }
+  m = 1;
+  while (*i < hn) {
+    uint8_t b = h[(*i)++];
+    if (m > (UINT64_MAX - (uint64_t)(b & 0x7f)) / 1) return -1;
+    v += (uint64_t)(b & 0x7f) * m;
+    if (!(b & 0x80)) {
+      *val = v;
+      return 0;
+    }
+    if (m > UINT64_MAX / 128) return -1;
+    m *= 128;
+  }
+  return -1;
+}
+
+/* The peer lowered, then raised, SETTINGS_HEADER_TABLE_SIZE. The next
+   header block must start with a size update for the minimum, then one
+   for the final cap (RFC 7541 §4.2). An unchanged setting, or a later
+   block after the update was sent, must not start with one. A change
+   also invalidates the response memo, so a warmed block is not reused
+   without the update. */
+static void test_encoder_table_size_update(void) {
+  const uint8_t *p, *h;
+  size_t n, hn = 0, i;
+  uint8_t warm[256];
+  size_t warm_n;
+  uint64_t v = 0, v2 = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && hn && (h[0] & 0xe0) != 0x20 && hn < sizeof warm, "warm starts with a size update");
+  if (!h || hn >= sizeof warm) {
+    host_h2_free(c);
+    return;
+  }
+  memcpy(warm, h, hn);
+  warm_n = hn;
+
+  /* The same advertised size is not a change. */
+  CHECK(send_table_size(c, 4096) == 0, "settings 4096");
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after unchanged");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0, "unchanged settings rewrote the block");
+
+  /* A lower cap: one size update, then the same field octets (256
+     still holds the date and content-type entries). The memo must
+     not send the warmed block as-is. */
+  CHECK(send_table_size(c, 256) == 0, "settings 256");
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower");
+  h = resp_block(p, n, 7, &hn);
+  i = 0;
+  CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 256, "lower update is %llu",
+        (unsigned long long)v);
+  CHECK(h && take_size_update(h, hn, &i, &v2) < 0, "lower emitted a second update %llu",
+        (unsigned long long)v2);
+  CHECK(h && i < hn && hn - i == warm_n && memcmp(h + i, warm, warm_n) == 0,
+        "lower did not keep the field encoding");
+  CHECK(h && (hn != warm_n || memcmp(h, warm, hn) != 0), "lower reused the memo block");
+
+  /* Once the update has been sent, the next block is the memo again. */
+  CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower ack");
+  h = resp_block(p, n, 9, &hn);
+  CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0, "block after the lower update was prefixed");
+
+  /* Lower then raise between two blocks: emit 64, then 4096. */
+  CHECK(send_table_size(c, 64) == 0, "settings 64");
+  CHECK(send_table_size(c, 4096) == 0, "settings 4096 after 64");
+  CHECK(send_block(c, 11, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower-then-raise");
+  h = resp_block(p, n, 11, &hn);
+  i = 0;
+  v = v2 = 0;
+  CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 64, "min update is %llu",
+        (unsigned long long)v);
+  CHECK(h && take_size_update(h, hn, &i, &v2) == 0 && v2 == 4096, "final update is %llu",
+        (unsigned long long)v2);
+  CHECK(h && i < hn && (h[i] & 0xe0) != 0x20, "a third size update after min-then-final");
+  CHECK(h && (hn < i || hn - i != warm_n || memcmp(h, warm, warm_n) != 0),
+        "lower-then-raise reused the memo block");
+
+  /* SETTINGS 0 empties the table: a size update of 0, and content-type
+     is a literal again. */
+  CHECK(send_table_size(c, 0) == 0, "settings 0");
+  CHECK(send_block(c, 13, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after zero");
+  h = resp_block(p, n, 13, &hn);
+  i = 0;
+  v = 0;
+  CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 0, "zero update is %llu",
+        (unsigned long long)v);
+  CHECK(h && contains(h + i, hn - i, "text/plain"), "content-type still indexed after a zero cap");
+  host_h2_free(c);
+}
+
 /* One stream stays open while thousands of later ids pass through the
    id index, including ids whose home position collides with it. */
 static void test_stream_index(void) {
@@ -710,6 +835,7 @@ int main(void) {
   test_request_memo_invalid();
   test_response_memo();
   test_response_memo_table_size();
+  test_encoder_table_size_update();
   test_stream_index();
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);

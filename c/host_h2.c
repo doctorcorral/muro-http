@@ -130,6 +130,13 @@ struct HostH2 {
   uint64_t peer_init_window;
   int64_t send_conn, recv_conn;
   H2Dyn dec, enc;
+  /* Encoder size the peer last saw (enc_ack) and the smallest
+     SETTINGS_HEADER_TABLE_SIZE since then (enc_min). enc_sync means
+     the next header block must start with a Dynamic Table Size
+     Update (RFC 7541 §4.2, RFC 9113 §6.5.2): the minimum if it
+     dropped, then the current cap if that is different. */
+  uint64_t enc_ack, enc_min;
+  int enc_sync;
   /* Stream slots fill in order and stay allocated until the connection
      is freed: streams[0..nslots) are never NULL. cap is the table
      size, max_streams the advertised and enforced concurrent limit.
@@ -790,6 +797,24 @@ static int enc_field(HostH2 *c, uint8_t *dst, size_t cap, size_t *u, const uint8
   return enc_raw(dst, cap, u, v, vl);
 }
 
+/* Write any pending Dynamic Table Size Update into the next header
+   block. The table cap and evictions already happened when SETTINGS
+   arrived, so the fields that follow use the new table. enc_ack is
+   not advanced until the block is kept. */
+static int enc_write_updates(const HostH2 *c, uint8_t *dst, size_t cap, size_t *u) {
+  if (!c->enc_sync) return 0;
+  if (c->enc_min != c->enc_ack && enc_int(dst, cap, u, c->enc_min, 5, 0x20) < 0) return -1;
+  if (c->enc.cap != c->enc_min && enc_int(dst, cap, u, c->enc.cap, 5, 0x20) < 0) return -1;
+  return 0;
+}
+
+static void enc_ack_updates(HostH2 *c) {
+  if (!c->enc_sync) return;
+  c->enc_ack = c->enc.cap;
+  c->enc_min = c->enc.cap;
+  c->enc_sync = 0;
+}
+
 static int name_is(const uint8_t *n, size_t nl, const char *s) {
   size_t i;
   size_t m = strlen(s);
@@ -1351,6 +1376,7 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   int k;
   size_t block_n = 0;
   size_t body_n = 0;
+  size_t prefix = 0;
   if (!s || s->responded || s->rst_sent || c->goaway) return 0;
   if (status < 100 || status > 999) status = 500;
   snprintf(status_txt, sizeof status_txt, "%03d", status);
@@ -1359,7 +1385,10 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     len_n = snprintf(len_txt, sizeof len_txt, "%zu", clen);
     if (len_n < 0 || (size_t)len_n >= sizeof len_txt) send_len = 0;
   }
-  if (rs_hit(c, status, send_len ? len_txt : "", date, extra, extra_len)) {
+  /* A pending size update is not part of the memo: the memo is the
+     field encoding on the current table. enc.gen already changed
+     when the cap changed, so this is a miss when an update is due. */
+  if (!c->enc_sync && rs_hit(c, status, send_len ? len_txt : "", date, extra, extra_len)) {
     memcpy(final, c->rs_blk, c->rs_blk_len);
     fu = c->rs_blk_len;
   } else {
@@ -1434,6 +1463,10 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
       if (h2sem_hsFault(hs)) failed = 1;
     }
     if (!failed) {
+      if (enc_write_updates(c, final, sizeof final, &fu) < 0) failed = 1;
+      else prefix = fu;
+    }
+    if (!failed) {
       for (k = 0; k < nf; k++) {
         int er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
                            fs[k].add);
@@ -1444,12 +1477,14 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
         insert[k] = er == 1;
       }
     }
-    if (!failed) rs_store(c, status, send_len ? len_txt : "", date, extra, extra_len, final, fu, insert, nf);
+    if (!failed) rs_store(c, status, send_len ? len_txt : "", date, extra, extra_len, final + prefix,
+                          fu - prefix, insert, nf);
   }
   if (failed) {
     fu = 0;
     nf = 0;
-    if (enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
+    if (enc_write_updates(c, final, sizeof final, &fu) < 0 ||
+        enc_field(c, final, sizeof final, &fu, (const uint8_t *)":status", 7, (const uint8_t *)"500", 3,
                   0) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
@@ -1462,6 +1497,7 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
+  enc_ack_updates(c);
   if (!no_body && body_len && body) {
     if (grow(&s->resp_body, &body_n, &s->resp_body_cap, body, body_len) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1611,7 +1647,17 @@ static int on_settings(HostH2 *c, const uint8_t *p, uint64_t len, uint64_t flags
     uint64_t val = h2_be32(h2_oct(sl, i + 2), h2_oct(sl, i + 3), h2_oct(sl, i + 4), h2_oct(sl, i + 5));
     if (id == 1) {
       uint64_t cap = val > H2_TABLE ? H2_TABLE : val;
-      dyn_set_cap(&c->enc, cap);
+      /* Evict now so the next block does not emit indexes the
+         decoder will drop when it sees the size update. The update
+         itself is written at the start of that block. */
+      if (cap != c->enc.cap) {
+        if (!c->enc_sync)
+          c->enc_min = c->enc.cap < cap ? c->enc.cap : cap;
+        else if (cap < c->enc_min)
+          c->enc_min = cap;
+        dyn_set_cap(&c->enc, cap);
+        c->enc_sync = 1;
+      }
     } else if (id == h2_setInitialWindow()) {
       int si;
       for (si = 0; si < c->nslots; si++) {
@@ -2079,6 +2125,8 @@ HostH2 *host_h2_new(MuroHttpHandler handler, void *user, uint64_t max_body, int 
   c->recv_conn = h2sem_defaultWindow();
   dyn_init(&c->dec, H2_TABLE);
   dyn_init(&c->enc, H2_TABLE);
+  c->enc_ack = H2_TABLE;
+  c->enc_min = H2_TABLE;
   if (queue_preface_settings(c) < 0) {
     host_h2_free(c);
     return NULL;
