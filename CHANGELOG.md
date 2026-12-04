@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- An incomplete WebSocket upgrade that reaches the request cap is
+  refused with 431. Idle progress is consumed input, written output,
+  or a finished TLS handshake: discarded bytes and raw readiness do
+  not reset the timer, so a request stuck at the cap or a trickled
+  TLS handshake closes in bounded time.
+- The C WebSocket echo server advertises only `http/1.1` in ALPN, so
+  it never selects `h2` and then drops the connection. An oversized
+  frame or message is refused with 1009 as soon as the header is
+  parsed, without buffering the payload. Idle is no read and no write
+  progress for `--idle-ms`, so a slow echo under backpressure stays
+  up and a stalled handshake is closed.
+- C WebSocket host. The three WebSocket books are emitted to C
+  (`c/generated/ws_utf8.c`, `ws_frame.c`, `ws_upgrade.c`).
+  `c/host_ws.c` runs them over held bytes with `request.muro` framing
+  the upgrade request: handshake, frame headers, masking rule,
+  fragmentation, control frames, UTF-8, and the closing handshake are
+  book calls; the C keeps buffers, unmasks, and computes
+  `Sec-WebSocket-Accept` with OpenSSL. `c/muro-ws-echo`
+  (`examples/ws/echo.c`) is a poll(2) echo server with the same flags
+  as the Rust `ws_echo` (`--bind`, `--port`, `--max-message`, TLS),
+  plus `--idle-ms` and `--max-connections` and the `MURO_HTTP_*` and
+  `MURO_WS_MAX_MESSAGE` environment. `make c-ws-check` (in
+  `make c-check`) runs `c/test_ws` and `c/test_ws.py`;
+  `make c-ws-sanitize` runs them under ASan and UBSan;
+  `make c-ws-autobahn` runs the Autobahn fuzzingclient (docker or
+  `WSTEST`).
+- C tests `c/test_store` and `c/test_e2e` place their temporary
+  files in `TMPDIR` when it is set, and in `/tmp` otherwise.
 - WebSocket books (RFC 6455): `priv/muro/ws/utf8.muro` (strict
   RFC 3629 UTF-8, one octet at a time, across fragments),
   `priv/muro/ws/frame.muro` (frame header, masking, control frames,
@@ -9,8 +37,7 @@
   `priv/muro/ws/upgrade.muro` (the server side of the opening
   handshake). Emitted to `MuroHttp.WsUtf8`, `MuroHttp.WsFrame`, and
   `MuroHttp.WsUpgrade`, with generated ExUnit suites and
-  `test/ws_book_test.exs`. No C target. See
-  [docs/websocket.md](docs/websocket.md).
+  `test/ws_book_test.exs`. See [docs/websocket.md](docs/websocket.md).
 - The HTTP/2 concurrent stream limit is configurable and defaults to
   100 (it was a fixed 32). `--h2-max-streams N` and
   `MURO_HTTP_H2_MAX_STREAMS` take 1 through 256, and

@@ -4,8 +4,9 @@ Three books under `priv/muro/ws/` state RFC 6455 for octets and header
 values a host already holds. None of them reads a socket, unmasks a
 payload, computes `Sec-WebSocket-Accept`, or keeps a clock. They are
 emitted to Elixir (`MuroHttp.WsUtf8`, `MuroHttp.WsFrame`,
-`MuroHttp.WsUpgrade`) and to Rust (`muro-http-rs`). There is no C
-target and no C host for WebSockets yet.
+`MuroHttp.WsUpgrade`), to Rust (`muro-http-rs`), and to C
+(`c/generated/ws_utf8.c`, `ws_frame.c`, `ws_upgrade.c`), which the C
+WebSocket host below links.
 
 | Book | Decides | Host entry points |
 | --- | --- | --- |
@@ -67,3 +68,77 @@ Unicode scalar values against Erlang's UTF-8 decoder, every first and
 second header octet for both roles, length boundaries, all 65536 close
 codes, and seeded random headers, fragment sequences, keys, and token
 lists.
+
+## C host
+
+`c/host_ws.c` (`c/host_ws.h`) is a server-side RFC 6455 connection
+over bytes the caller already holds: no socket, no clock, no wait.
+The caller feeds received bytes (`ws_conn_input`), takes messages
+(`ws_conn_next`), queues replies (`ws_conn_send`, `ws_conn_close`),
+and writes `ws_conn_out`. Every protocol decision is a call into an
+emitted book:
+
+| Decision | Book call |
+| --- | --- |
+| The HTTP/1.1 request carrying the upgrade is complete, malformed (400), or unimplemented (501); where it ends; its method, version, and header lines | `request.muro`: `statusOf`, `framedEnd`, `methodView`, `versionView`, `headerName`, `headerValue`, `nameEq` |
+| The upgrade verdict and status (101, 400, 426); whether a request asks for WebSocket at all | `ws/upgrade.muro`: `upgradeCheck`, `upgradeStatus`, `isUpgrade` |
+| Every frame header: RSV, opcode, the MASK rule, control-frame FIN and length, minimal lengths, the frame limit (1002, 1009) | `ws/frame.muro`: `parseHead`, `opOf`, `isControl` |
+| Message state: continuation without a message, interleaving, text or binary | `ws/frame.muro`: `fragFault`, `fragNext`, `fragTextual` |
+| Close payloads and the status echoed back | `ws/frame.muro`: `closeKind`, `closeReply`, `validCode` |
+| UTF-8 of text messages and close reasons, failing fast inside a partly received frame and across fragments (1007) | `ws/utf8.muro`: `utf8Step` |
+
+The C code keeps the buffers. It joins repeated header lines with
+`,`, computes `Sec-WebSocket-Accept` with OpenSSL (SHA-1 and base64),
+XORs payloads in place with the key `parseHead` located, reassembles
+fragments (up to the message limit, 1009 above it), and encodes
+outgoing frame headers. An ASCII run from `uAccept` is skipped
+without stepping, which `ascii-keeps-accept` proves is the same
+state. No extension or subprotocol is negotiated.
+
+`examples/ws/echo.c` builds `c/muro-ws-echo`, the echo server
+Autobahn runs against. It owns the sockets, the clock, and poll(2):
+
+```
+c/muro-ws-echo --port 9001
+c/muro-ws-echo --port 9443 --tls-cert cert.pem --tls-key key.pem
+```
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--bind HOST` | `MURO_HTTP_BIND` | 127.0.0.1 |
+| `--port N` (0 picks one; prints `listening HOST PORT`) | `MURO_HTTP_PORT` | 9001 |
+| `--max-message BYTES` (also the frame limit) | `MURO_WS_MAX_MESSAGE` | 64 MiB |
+| `--idle-ms MS` (Close 1001 after the upgrade when there is no progress; a stall before WS_OPEN is EOF or a hard drop) | `MURO_HTTP_IDLE_MS` | 60000 |
+| `--max-connections N` | `MURO_HTTP_MAX_CONNECTIONS` | 1024 |
+| `--tls-cert PEM --tls-key PEM` | `MURO_HTTP_TLS_CERT`, `MURO_HTTP_TLS_KEY` | plain TCP |
+
+Every upgrade, on any path, is echoed. A plain HTTP request gets
+`ws echo\n` and the connection closes. After sending Close it waits
+2 seconds for the peer's; the server closes the TCP connection first
+(RFC 6455 7.1.1). An oversized frame or message is refused with 1009
+as soon as the header is parsed, without buffering the payload.
+`--idle-ms` closes a connection when there is no protocol progress
+for that long. Progress is consumed input, written output, or a
+finished TLS handshake — not raw readiness or discarded bytes. After
+the WebSocket upgrade, the server sends Close 1001. A stall before
+`WS_OPEN` (TLS handshake or an incomplete HTTP upgrade) closes the
+stream with EOF or a hard drop, not 1001. A connection still flushing
+under backpressure is not treated as idle. An incomplete upgrade that
+fills the request cap is refused with 431.
+
+TLS comes from `c/host_tls.c` through `muro_http_tls_attach_http11`.
+ALPN offers only `http/1.1`: a client that also offers `h2` is served
+HTTP/1.1, and one that offers only `h2` is rejected with
+`no_application_protocol` (RFC 7301). A client that offers no ALPN is
+served HTTP/1.1. RFC 8441 is not served.
+
+`make c-ws-check` (part of `make c-check`) checks that the generated
+WebSocket books neither call the operating system nor allocate, runs
+`c/test_ws` (scripted bytes fed whole, one octet at a time, and in
+7-octet pieces: handshake, length forms, fragments with Ping, UTF-8
+split across fragments, every violation and its close code, Close
+payloads, limits, refusals), and runs `c/test_ws.py`, a socket client
+against `c/muro-ws-echo` over TCP and TLS. `make c-ws-sanitize` does
+both under ASan and UBSan. `make c-ws-autobahn` runs the Autobahn
+fuzzingclient (cases 12 and 13, permessage-deflate, excluded); it
+needs a user who can run docker, or `WSTEST` set to a local `wstest`.

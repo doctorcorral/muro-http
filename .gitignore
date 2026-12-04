@@ -46,3 +46,6 @@ fuzz/step_fuzz
 fuzz/work/
 
 .muro-books-ok/
+c/autobahn-out/
+c/test_ws
+c/muro-ws-echo

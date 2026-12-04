@@ -99,8 +99,31 @@ static void check_memory(void) {
   store_close(NULL);
 }
 
+
+/* A mkstemp template in TMPDIR when that is set and non-empty,
+   otherwise in /tmp. Returns 0, or -1 if dst is too small. */
+static int temp_template(char *dst, size_t cap, const char *name) {
+  const char *dir = getenv("TMPDIR");
+  size_t dlen, nlen, need;
+  if (!dir || !dir[0]) dir = "/tmp";
+  dlen = strlen(dir);
+  while (dlen > 0 && dir[dlen - 1] == '/') dlen--;
+  if (dlen == 0) {
+    dir = "/tmp";
+    dlen = 4;
+  }
+  nlen = strlen(name);
+  need = dlen + 1 + nlen + 6 + 1;
+  if (need > cap) return -1;
+  memcpy(dst, dir, dlen);
+  dst[dlen] = '/';
+  memcpy(dst + dlen + 1, name, nlen);
+  memcpy(dst + dlen + 1 + nlen, "XXXXXX", 7);
+  return 0;
+}
+
 static void check_file(void) {
-  char path[] = "/tmp/muro-http-store-XXXXXX";
+  char path[1024];
   Store *st;
   Store *again;
   uint8_t buf[256];
@@ -110,7 +133,12 @@ static void check_file(void) {
   int64_t id = 0;
   int syncv = -1;
   int busy = 0;
-  int fd = mkstemp(path);
+  int fd;
+  if (temp_template(path, sizeof path, "muro-http-store-") < 0) {
+    bad("temp path");
+    return;
+  }
+  fd = mkstemp(path);
   if (fd < 0) {
     bad("mkstemp");
     return;
