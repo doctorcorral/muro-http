@@ -677,7 +677,10 @@ static void h2_readable(Server *sv, Slot *s, int hangup) {
         s->want_read = 0;
         break;
       }
-      if ((size_t)n < sizeof buf && !s->xc) break;
+      /* A short read drained the socket, or (TLS) the transport
+         buffer: the level-triggered wait reports later bytes, so do
+         not spend a read(2) on EAGAIN. */
+      if ((size_t)n < sizeof buf && (!s->xc || !sv->xt->pending(s->xc))) break;
       continue;
     }
     if (n == 0) {
@@ -765,12 +768,13 @@ static void on_readable(Server *sv, Slot *s, int hangup) {
       len += (size_t)n;
       muro_http_step_set_in_len(&s->step, len);
       got = 1;
-      /* A short read drained the socket. Level-triggered wait
-         (epoll or kqueue) reports bytes that arrive later. Keep
-         reading only when this call filled the buffer. A TLS read
-         returns one record at a time, so a short one says nothing
-         about the socket: read on until EAGAIN. */
-      if ((size_t)n < want && !s->xc) break;
+      /* A short TCP read drained the socket. Level-triggered wait
+         (epoll or kqueue) reports bytes that arrive later. A TLS
+         short read can still leave a later record in the transport
+         (read-ahead), so keep reading while pending is set; otherwise
+         the socket is drained too, and a further read would only
+         return EAGAIN. */
+      if ((size_t)n < want && (!s->xc || !sv->xt->pending(s->xc))) break;
       continue;
     }
     if (n == 0) {
@@ -1472,13 +1476,14 @@ static int fd_skipped(int fd) {
   return 0;
 }
 
-/* A TLS record can leave decrypted bytes inside the transport after
-   the socket has drained, for example when the receive buffer filled
-   mid-record. The wait never reports those. Read them here, after
-   each turn, for every slot that wants to read. Each on_readable
-   takes bytes out of the transport or closes the slot (a full buffer
-   the step did not consume), and a transport holds at most one
-   record, so this ends. Plain TCP never calls this. */
+/* Decrypted TLS bytes can sit in the transport after the socket has
+   drained: read-ahead may have taken several records in one read(2).
+   The wait never reports those. Read them here, after each turn, for
+   every slot that wants to read and is not waiting on a writable
+   socket. Each on_readable takes bytes out of the transport or
+   closes the slot (a full buffer the step did not consume). A slot
+   whose last read was WANT_WRITE or WANT_READ is not pending, so
+   this ends. Plain TCP never calls this. */
 static void read_pending(Server *sv) {
   for (;;) {
     int again = 0;
@@ -1486,9 +1491,15 @@ static void read_pending(Server *sv) {
     for (i = 0; i < sv->max_conn && !sv->fatal; i++) {
       Slot *s = &sv->slots[i];
       if (!s->used || !s->xc || !s->want_read || fd_skipped(s->fd)) continue;
+      /* A WANT_WRITE read must wait for the socket. Skipping it
+         here is defense if pending is wrong and would otherwise
+         spin. */
+      if (s->rd_blocked || sv->xt->read_wants_write(s->xc)) continue;
       if (!sv->xt->pending(s->xc)) continue;
       on_readable(sv, s, 0);
-      if (s->used && s->xc && s->want_read && sv->xt->pending(s->xc)) again = 1;
+      if (s->used && s->xc && s->want_read && !s->rd_blocked &&
+          !sv->xt->read_wants_write(s->xc) && sv->xt->pending(s->xc))
+        again = 1;
     }
     if (!again) return;
   }
