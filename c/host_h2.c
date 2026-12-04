@@ -1418,7 +1418,9 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
       fs[nf].nl = 4;
       fs[nf].vp = (const uint8_t *)date;
       fs[nf].vl = 29;
-      fs[nf].add = 0;
+      /* Indexed: the value changes once a second, so every later
+         response in that second sends one octet for it. */
+      fs[nf].add = 1;
       nf++;
     } else {
       failed = 1;
