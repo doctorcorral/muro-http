@@ -46,11 +46,14 @@ trap 'exit 143' TERM
 # wstest, and docker with a real host network, keep 127.0.0.1.
 BIND=127.0.0.1
 URL_HOST=127.0.0.1
-DOCKER_NET=(--network host)
+# 1: --network host (Linux). 0: Docker Desktop, reach this machine
+# through host.docker.internal. A flag, not an array, so bash 3.2
+# under `set -u` can expand it.
+DOCKER_HOST_NET=1
 if [[ -z "$WSTEST" && "$(uname -s)" == Darwin ]]; then
   BIND=0.0.0.0
   URL_HOST=host.docker.internal
-  DOCKER_NET=()
+  DOCKER_HOST_NET=0
 fi
 
 "$SERVER" --bind "$BIND" --port 0 >"$OUT/server.out" 2>"$OUT/server.err" &
@@ -82,9 +85,15 @@ echo "autobahn: muro-ws-echo on port $port; running fuzzingclient..."
 if [[ -n "$WSTEST" ]]; then
   (cd "$OUT" && "$WSTEST" -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1)
 else
-  docker run --rm "${DOCKER_NET[@]}" \
-    -v "$OUT:/work" -w /work \
-    "$IMAGE" wstest -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1
+  if [[ "$DOCKER_HOST_NET" == 1 ]]; then
+    docker run --rm --network host \
+      -v "$OUT:/work" -w /work \
+      "$IMAGE" wstest -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1
+  else
+    docker run --rm \
+      -v "$OUT:/work" -w /work \
+      "$IMAGE" wstest -m fuzzingclient -s fuzzingclient.json >"$OUT/wstest.log" 2>&1
+  fi
 fi
 
 python3 - "$OUT/reports/index.json" <<'PY'
