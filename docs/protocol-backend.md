@@ -473,7 +473,8 @@ given there. After a WROTE of a parked response, once any status
 byte has left, `owe` is clear so `muro_http_step_close_status`
 does not send that buffer again.
 `make c-conformance` on `c/muro-hello` and `make c-conformance-ref`
-on `c/muro-hello-ref` each pass 71 of 71. Both run in `c-check`.
+on `c/muro-hello-ref` each pass 71 of 71. Those targets are not
+part of `c-check`: they start the server with `--wait epoll`.
 This step backend is HTTP/1.1. HTTP/2 is the C host after ALPN
 `h2` (`c/host_h2.c`), not a second step image. There is no Elixir
 or muro-beam backend.

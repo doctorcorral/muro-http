@@ -19,9 +19,17 @@
   response, `c/step_book.c` clears `owe` once any status byte has
   left, matching `c/step.c`, so `muro_http_step_close_status` does
   not send a second copy of a committed 500 (or any other owed
-  status) that was already written as a span. `c/test_step_slice`
-  covers a handler that returns 0 with `owe_status` and
-  `close_after` (500 and 200), including a short write.
+  status) that was already written as a span. A status_now close
+  (413, 417, 501) also sets `out_off` to 1, matching `hand_status`
+  in `c/step.c`. A finished write that then closes clears the send
+  cursor, matching `c/step.c`. The `c/test_step_slice` differential
+  compares `owe` and `out_off` on every fact, and covers a handler
+  that returns 0 with `owe_status` and `close_after` (500 and 200),
+  including a short write.
+- The reference HTTP/1.1 step (`c/step.c`) now clears the send
+  cursor on `MURO_STEP_ACCEPTED`. A later accept after a short write
+  used to leave a stale `out_off`, so the send offset of a previous
+  connection could leak into the next one.
 - An incomplete WebSocket upgrade that reaches the request cap is
   refused with 431. Idle progress is consumed input, written output,
   or a finished TLS handshake: discarded bytes and raw readiness do

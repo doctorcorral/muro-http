@@ -70,8 +70,12 @@ reference step in `c/step.c`, which stays as the oracle for
 `c/test_step_slice`. The `-tls` link needs OpenSSL. Plain binaries
 do not link it. The target also runs `c/test_h2_tls.py` against
 both TLS servers (and the matching plain server for a cleartext
-preface), and `c/test_conformance.py` against `c/muro-hello-ref`
-(CI's `make c-conformance` runs it against `c/muro-hello`). It also
+preface), and `make c-ws-check` (`c/test_ws` and `c/test_ws.py`).
+It does not run the HTTP/1.1 conformance suite, which starts the
+hello server with `--wait epoll`. `make c-conformance` runs
+`c/test_conformance.py` against `c/muro-hello` and
+`c/muro-hello-ref`; `make c-conformance-ref` runs the reference
+server alone. It also
 runs `sh c/check_step_pure.sh book`, `sh c/check_step_pure.sh ref`,
 `c/test_step`, and `c/test_step_ref`.
 The script rejects an OS call or an OS header in the step's C file

@@ -878,7 +878,13 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
   out->status_now = status_b ? 1 : 0;
   interests(st, out, rd ? 1 : 0, wr ? 1 : 0);
   if (close_b || status_b) st->shut = 1;
-  if (phase == 0 || phase == 4 || phase == 7) {
+  /* After a finished write, c/step.c clears the send cursor before
+     evDone, including when the next image is closed. Book phase 2
+     without status_now is that close only when the span has left.
+     A mid-write error leaves the cursor, matching evError. status_now
+     uses the spare path below and keeps the close_status sentinel. */
+  if (phase == 0 || phase == 4 || phase == 7 ||
+      (phase == 2 && !status_b && st->rendered && st->out_off >= st->out_len)) {
     clear_pull(st);
     st->rendered = 0;
     st->owe = 0;
@@ -893,6 +899,11 @@ int muro_book_step(BookStep *st, const StepIn *in, StepOut *out) {
     out->status_now = 1;
     out->close_conn = 1;
     out->wake_at = 0;
+    /* Same close_status sentinel as hand_status in c/step.c: the
+       status is in spare, not a parked out span, and out_off > 0
+       keeps close_status a no-op. */
+    st->owe = 0;
+    st->out_off = 1;
     interests(st, out, 0, 0);
     return 0;
   }

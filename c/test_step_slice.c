@@ -699,14 +699,15 @@ static int host_and_book(HttpStep *st, const StepIn *in, StepOut *out) {
       out->close_conn != bo.close_conn || out->status_now != bo.status_now ||
       out->interim != bo.interim || out->cont != bo.cont || out->wake_at != bo.wake_at ||
       out->note != bo.note || out->note2 != bo.note2 || !same_out_bytes(out, b, &bo) ||
-      !same_status(out, &bo)) {
+      !same_status(out, &bo) || st->owe != b->bk.owe || st->out_off != b->bk.out_off) {
     fprintf(stderr,
             "book adapter fact %d phase host %d book %d in %zu/%zu close %d/%d read %d/%d "
-            "write %d/%d wake %llu/%llu len %zu/%zu note %d/%d rc %d/%d\n",
+            "write %d/%d wake %llu/%llu len %zu/%zu note %d/%d rc %d/%d owe %d/%d off %zu/%zu\n",
             in->kind, muro_http_step_phase(st), muro_book_phase(&b->bk), muro_http_step_in_len(st),
             muro_book_in_len(&b->bk), out->close_conn, bo.close_conn, out->read_more, bo.read_more,
             out->write_more, bo.write_more, (unsigned long long)out->wake_at,
-            (unsigned long long)bo.wake_at, out->len, bo.len, out->note, bo.note, rc, brc);
+            (unsigned long long)bo.wake_at, out->len, bo.len, out->note, bo.note, rc, brc,
+            st->owe, b->bk.owe, st->out_off, b->bk.out_off);
     return -1;
   }
   if (!protos_agree(st->proto, b->bk.proto)) {
@@ -2864,6 +2865,9 @@ static int handler_paths(void) {
     return fail("hand-500-book");
   }
   scripted += 1;
+  /* close_status ran only on the reference step. Apply the same
+     transition to the book before the next differential fact. */
+  if (b.bk.out_off == 0) b.bk.owe = 0;
   set_fact(&b, MURO_STEP_NOW, 0);
   memset(&nxt, 0, sizeof nxt);
   if (muro_http_step(&b.st, &b.in, &nxt) < 0 || phase_is(&b, MURO_STEP_PH_DECIDE, "hand-500-later") < 0 ||
@@ -2876,9 +2880,10 @@ static int handler_paths(void) {
   box_free(&b);
 
   /* A committed 500 that returns 0 parks the status as a span, then
-     closes. After any WROTE, close_status must be empty on both the
-     reference step and the book adapter: the owed status already
-     left as that span. */
+     closes. After a completing WROTE, close_status on the reference
+     step must be empty. The book is checked through owe and out_off,
+     which both sides clear once the span has left, the same way
+     c/step.c finishes a write: close_status is a no-op. */
   if (open_acc(&b, 10, 1000, 0) < 0) return -1;
   use_handler(&b, on_owe_close, NULL, NULL);
   if (put_req(&b, GET, &o) < 0 || phase_is(&b, MURO_STEP_PH_WRITE, "owe-close-span") < 0 ||
@@ -2898,7 +2903,7 @@ static int handler_paths(void) {
   msg_n = 0;
   log_500 = 0;
   muro_http_step_close_status(&b.st, (const uint8_t *)DATE, 29, &msg, &msg_n, &log_500);
-  if (msg || msg_n || log_500 || b.st.owe || b.bk.owe) {
+  if (msg || msg_n || log_500 || b.st.owe || b.bk.owe || b.st.out_off || b.bk.out_off) {
     box_free(&b);
     return fail("owe-close-status");
   }
@@ -2927,7 +2932,7 @@ static int handler_paths(void) {
   msg_n = 0;
   log_500 = 0;
   muro_http_step_close_status(&b.st, (const uint8_t *)DATE, 29, &msg, &msg_n, &log_500);
-  if (msg || msg_n || log_500) {
+  if (msg || msg_n || log_500 || b.st.owe || b.bk.owe || b.st.out_off != 1 || b.bk.out_off != 1) {
     box_free(&b);
     return fail("owe-short-status");
   }
@@ -2961,7 +2966,7 @@ static int handler_paths(void) {
     msg_n = 0;
     log_500 = 0;
     muro_http_step_close_status(&b.st, (const uint8_t *)DATE, 29, &msg, &msg_n, &log_500);
-    if (msg || msg_n || log_500) {
+    if (msg || msg_n || log_500 || b.st.owe || b.bk.owe || b.st.out_off || b.bk.out_off) {
       box_free(&b);
       return fail("owe-200-status");
     }

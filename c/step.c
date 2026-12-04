@@ -701,6 +701,20 @@ static int take_fact(HttpStep *st, const StepIn *in, StepOut *out) {
     st->proto = proto_begin();
     st->ver11 = 1;
     st->pend_kind = PEND_NONE;
+    /* A new connection starts with a clear send cursor. A later
+       ACCEPTED after a short write used to leave out_off set. */
+    st->rendered = 0;
+    st->owe = 0;
+    st->out_len = 0;
+    st->out_off = 0;
+    st->resp_mode = 0;
+    st->pull = NULL;
+    st->pull_user = NULL;
+    st->pull_left = 0;
+    st->pull_until_end = 0;
+    st->cont_len = 0;
+    st->cont_off = 0;
+    st->sent_100 = 0;
     if (!st->proto) return -1;
     interests(st, out, 1, 0);
     out->wake_at = in->now_ms + (uint64_t)st->idle_ms;
