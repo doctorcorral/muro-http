@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An incomplete WebSocket upgrade that reaches the request cap is
+  refused with 431. Idle progress is consumed input, written output,
+  or a finished TLS handshake: discarded bytes and raw readiness do
+  not reset the timer, so a request stuck at the cap or a trickled
+  TLS handshake closes in bounded time.
 - The C WebSocket echo server advertises only `http/1.1` in ALPN, so
   it never selects `h2` and then drops the connection. An oversized
   frame or message is refused with 1009 as soon as the header is

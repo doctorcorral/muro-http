@@ -108,7 +108,7 @@ c/muro-ws-echo --port 9443 --tls-cert cert.pem --tls-key key.pem
 | `--bind HOST` | `MURO_HTTP_BIND` | 127.0.0.1 |
 | `--port N` (0 picks one; prints `listening HOST PORT`) | `MURO_HTTP_PORT` | 9001 |
 | `--max-message BYTES` (also the frame limit) | `MURO_WS_MAX_MESSAGE` | 64 MiB |
-| `--idle-ms MS` (Close 1001 when no read or write progress) | `MURO_HTTP_IDLE_MS` | 60000 |
+| `--idle-ms MS` (Close 1001 after the upgrade when there is no progress; a stall before WS_OPEN is EOF or a hard drop) | `MURO_HTTP_IDLE_MS` | 60000 |
 | `--max-connections N` | `MURO_HTTP_MAX_CONNECTIONS` | 1024 |
 | `--tls-cert PEM --tls-key PEM` | `MURO_HTTP_TLS_CERT`, `MURO_HTTP_TLS_KEY` | plain TCP |
 
@@ -117,9 +117,14 @@ Every upgrade, on any path, is echoed. A plain HTTP request gets
 2 seconds for the peer's; the server closes the TCP connection first
 (RFC 6455 7.1.1). An oversized frame or message is refused with 1009
 as soon as the header is parsed, without buffering the payload.
-`--idle-ms` closes a connection when there is no read and no write
-progress for that long, including a stalled handshake; a connection
-still flushing under backpressure is not treated as idle.
+`--idle-ms` closes a connection when there is no protocol progress
+for that long. Progress is consumed input, written output, or a
+finished TLS handshake — not raw readiness or discarded bytes. After
+the WebSocket upgrade, the server sends Close 1001. A stall before
+`WS_OPEN` (TLS handshake or an incomplete HTTP upgrade) closes the
+stream with EOF or a hard drop, not 1001. A connection still flushing
+under backpressure is not treated as idle. An incomplete upgrade that
+fills the request cap is refused with 431.
 
 TLS comes from `c/host_tls.c` through `muro_http_tls_attach_http11`.
 ALPN offers only `http/1.1`: a client that also offers `h2` is served

@@ -682,6 +682,71 @@ int main(void) {
     free(in.p);
   }
 
+  /* An incomplete request at exactly max_request is 431, and one
+     octet under the cap still waits. A complete upgrade of exactly
+     max_request is accepted. */
+  {
+    WsConfig tight;
+    WsConn c;
+    WsMessage m;
+    Buf in = {0};
+    const unsigned char *p;
+    size_t n;
+    const size_t cap = 256;
+    const char *head = "GET /chat HTTP/1.1\r\nHost: x";
+    ws_config_init(&tight);
+    tight.max_request = cap;
+
+    /* max_request - 1, still incomplete: stays in handshake. */
+    ws_conn_init(&c, &tight);
+    puts_(&in, head);
+    while (in.n < cap - 1) put(&in, "y", 1);
+    CHECK(in.n == cap - 1, "short request length %zu", in.n);
+    CHECK(ws_conn_input(&c, in.p, in.n) == (int)in.n, "accepted max_request-1");
+    CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_HANDSHAKE,
+          "need-more under the cap stays in handshake (%d)", c.state);
+    /* The last octet reaches the cap: 431, no more input accepted. */
+    CHECK(ws_conn_input(&c, (const unsigned char *)"z", 1) == 1, "accepted the cap octet");
+    CHECK(ws_conn_input(&c, (const unsigned char *)"junk", 4) == 0, "nothing past the cap");
+    CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_CLOSED, "closed at exact max_request");
+    p = ws_conn_out(&c, &n);
+    CHECK(p && n >= 13 && memcmp(p, "HTTP/1.1 431 ", 13) == 0, "431 at exact max_request");
+    ws_conn_free(&c);
+    free(in.p);
+    in.p = NULL;
+    in.n = in.cap = 0;
+
+    /* One shot: exactly max_request incomplete octets. */
+    ws_conn_init(&c, &tight);
+    puts_(&in, head);
+    while (in.n < cap) put(&in, "y", 1);
+    CHECK(in.n == cap, "one-shot length %zu", in.n);
+    CHECK(ws_conn_input(&c, in.p, in.n) == (int)cap, "accepted exact max_request in one shot");
+    CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_CLOSED, "one-shot at cap closes");
+    p = ws_conn_out(&c, &n);
+    CHECK(p && n >= 13 && memcmp(p, "HTTP/1.1 431 ", 13) == 0, "one-shot 431");
+    ws_conn_free(&c);
+    free(in.p);
+    in.p = NULL;
+    in.n = in.cap = 0;
+
+    /* A complete upgrade padded to exactly max_request still 101s. */
+    ws_conn_init(&c, &tight);
+    puts_(&in,
+          "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\n"
+          "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+          "Sec-WebSocket-Version: 13\r\nX: ");
+    while (in.n + 4 < cap) put(&in, "p", 1);
+    puts_(&in, "\r\n\r\n");
+    CHECK(in.n == cap, "complete upgrade padded to %zu, got %zu", cap, in.n);
+    CHECK(ws_conn_input(&c, in.p, in.n) == (int)cap, "accepted complete at cap");
+    CHECK(ws_conn_next(&c, &m) == 0 && c.state == WS_OPEN, "complete at cap is open (%d)", c.state);
+    p = ws_conn_out(&c, &n);
+    CHECK(p && n >= 12 && memcmp(p, "HTTP/1.1 101", 12) == 0, "101 at exact max_request");
+    ws_conn_free(&c);
+    free(in.p);
+  }
+
   /* Handshake refusals: the book's status. */
   with_status(426, "ws-version-8",
               "GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"

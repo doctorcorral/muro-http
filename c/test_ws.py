@@ -569,6 +569,99 @@ def idle_progress_and_backpressure(binary):
 
     check("stalled-handshake-idle", stalled_handshake)
 
+    def cap_then_trickle():
+        # Default max_request is 64 KiB. Fill it with an incomplete
+        # request, then keep sending junk. The server must close in
+        # bounded time (431, not an idle pin).
+        srv = Srv(binary, ["--idle-ms", "300"])
+        try:
+            s = socket.create_connection((HOST, srv.port), timeout=5)
+            prefix = b"GET /chat HTTP/1.1\r\nHost: h\r\nX: "
+            req = prefix + b"y" * (65536 - len(prefix))
+            expect(len(req) == 65536, "request length %d" % len(req))
+            s.sendall(req)
+            s.settimeout(0.05)
+            t0 = time.time()
+            data = b""
+            closed = False
+            while time.time() - t0 < 3:
+                try:
+                    s.sendall(b"z")
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    closed = True
+                    break
+                try:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        closed = True
+                        break
+                    data += chunk
+                    if b"HTTP/1.1 431" in data:
+                        # drain until close
+                        s.settimeout(2)
+                        try:
+                            while True:
+                                more = s.recv(4096)
+                                if not more:
+                                    break
+                                data += more
+                        except (socket.timeout, ConnectionResetError, BrokenPipeError, OSError):
+                            pass
+                        closed = True
+                        break
+                except socket.timeout:
+                    pass
+                time.sleep(0.05)
+            s.close()
+            expect(closed, "max_request trickle was not closed")
+            expect(b"HTTP/1.1 431" in data or closed, "expected 431 or a close")
+            expect(time.time() - t0 < 3, "max_request trickle took %.2fs" %
+                   (time.time() - t0,))
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("max-request-incomplete-then-trickle", cap_then_trickle)
+
+
+def tls_handshake_idle(binary, cert, key):
+    def run():
+        srv = Srv(binary, ["--tls-cert", cert, "--tls-key", key, "--idle-ms", "300"])
+        try:
+            s = socket.create_connection((HOST, srv.port), timeout=5)
+            # A TLS handshake record that claims 256 octets; send only
+            # a trickle, so SSL_accept never finishes.
+            s.sendall(b"\x16\x03\x03\x01\x00")
+            s.settimeout(0.05)
+            t0 = time.time()
+            closed = False
+            while time.time() - t0 < 3:
+                try:
+                    s.sendall(b"\x00")
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    closed = True
+                    break
+                try:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        closed = True
+                        break
+                except socket.timeout:
+                    pass
+                except (ConnectionResetError, BrokenPipeError, OSError):
+                    closed = True
+                    break
+                time.sleep(0.05)
+            s.close()
+            expect(closed, "TLS trickle handshake was not closed")
+            expect(time.time() - t0 < 3, "TLS trickle close took %.2fs" %
+                   (time.time() - t0,))
+        finally:
+            code, err = srv.stop()
+        expect(code == 0 and not err.strip(), "exit %r stderr %r" % (code, err[-2000:]))
+
+    check("tls-trickle-handshake-idle", run)
+
 
 def main():
     if len(sys.argv) != 2:
@@ -609,6 +702,7 @@ def main():
             check("tls clean exit", lambda: expect(code == 0 and not err.strip(),
                                                     "exit %r stderr %r" % (code, err[-2000:])))
             tls_alpn(binary, cert, key)
+            tls_handshake_idle(binary, cert, key)
         finally:
             shutil.rmtree(d, ignore_errors=True)
     else:

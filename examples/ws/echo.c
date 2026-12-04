@@ -90,8 +90,10 @@ static void usage(FILE *out) {
           "MURO_WS_MAX_MESSAGE. Flags win over the environment.\n"
           "Every WebSocket upgrade is echoed. max-message (default 64 MiB)\n"
           "is also the largest frame. idle-ms (default 60000) closes a\n"
-          "connection with 1001 when there is no read and no write\n"
-          "progress for that long. A stalled handshake is closed too.\n"
+          "connection when there is no protocol progress for that long:\n"
+          "consumed input, written output, or a finished TLS handshake.\n"
+          "After the upgrade that is Close 1001; a stall before then is\n"
+          "a close of the stream. An incomplete request at the cap is 431.\n"
           "TLS is 1.2 or newer; ALPN offers only http/1.1.\n");
 }
 
@@ -275,8 +277,10 @@ static int client_read(Client *c, uint64_t now) {
     if (out_n >= OUT_HIGH) return 0;
     r = c_read(c, buf, sizeof buf);
     if (r > 0) {
-      c->last_progress = now;
-      if (ws_conn_input(&c->ws, buf, (size_t)r) < 0) return -1;
+      int took = ws_conn_input(&c->ws, buf, (size_t)r);
+      if (took < 0) return -1;
+      /* Only accepted octets count as progress, not discarded ones. */
+      if (took > 0) c->last_progress = now;
       client_run(c);
       continue;
     }
@@ -307,8 +311,8 @@ static int client_step(Client *c, short revents, uint64_t now, int idle_ms) {
     int h = xt->handshake ? xt->handshake(c->xc) : 1;
     if (h < 0) return -1;
     if (h == 0) {
-      /* Handshake I/O counts as progress; a stalled one is idle. */
-      if (revents) c->last_progress = now;
+      /* Readiness or a partial TLS record is not progress. The
+         deadline runs from accept until the handshake finishes. */
       return now - c->last_progress >= (uint64_t)idle_ms ? -1 : 0;
     }
     c->last_progress = now;

@@ -99,9 +99,10 @@ int ws_conn_init(WsConn *c, const WsConfig *cfg);
 void ws_conn_free(WsConn *c);
 
 /* Append received bytes, stopping before the payload of a frame the
-   header already refuses (1009 or a header violation). 0 ok, -1 out
-   of memory (the connection is then WS_CLOSED). Bytes after
-   WS_CLOSED are dropped. */
+   header already refuses (1009 or a header violation). Returns how
+   many octets were accepted, or -1 out of memory (the connection is
+   then WS_CLOSED). Bytes after WS_CLOSED, and bytes past a full
+   incomplete request at max_request, are not accepted. */
 int ws_conn_input(WsConn *c, const uint8_t *p, size_t n);
 
 /* Run the books over the unread bytes: answer the handshake, Pings,

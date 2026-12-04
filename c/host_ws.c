@@ -3,6 +3,7 @@
 
 #include "host_ws.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,6 +217,7 @@ static size_t ingress_room(const WsConn *c) {
 }
 
 int ws_conn_input(WsConn *c, const uint8_t *p, size_t n) {
+  size_t got = 0;
   if (!c) return -1;
   if (c->state == WS_CLOSED || n == 0) return 0;
   while (n > 0 && c->state != WS_CLOSED) {
@@ -243,8 +245,9 @@ int ws_conn_input(WsConn *c, const uint8_t *p, size_t n) {
     c->rlen += take;
     p += take;
     n -= take;
+    got += take;
   }
-  return 0;
+  return got > (size_t)INT_MAX ? INT_MAX : (int)got;
 }
 
 size_t ws_conn_rbuf_cap(const WsConn *c) { return c ? c->rcap : 0; }
@@ -435,6 +438,8 @@ static const char *reason_of(unsigned status) {
     return "Not Found";
   case 426:
     return "Upgrade Required";
+  case 431:
+    return "Request Header Fields Too Large";
   case 501:
     return "Not Implemented";
   default:
@@ -532,6 +537,13 @@ static int answer_request(WsConn *c, muro__slice req) {
   return put_http(c, status, NULL, why_of(v), head);
 }
 
+/* An incomplete or oversize request at the cap: 431 (RFC 6585). */
+static int refuse_too_large(WsConn *c) {
+  c->state = WS_CLOSED;
+  drop_input(c);
+  return put_http(c, 431, NULL, "request too large\n", 0);
+}
+
 /* 0 more bytes are needed or the request was answered. */
 static int handshake(WsConn *c) {
   muro__slice s = sl(c->rbuf + c->rpos, c->rlen - c->rpos);
@@ -540,10 +552,9 @@ static int handshake(WsConn *c) {
   if (s.n == 0) return 0;
   st = statusOf(s);
   if (st == muro__tag_Status_statuszdneedzdmore) {
-    if (s.n > c->cfg.max_request) {
-      c->state = WS_CLOSED;
-      drop_input(c);
-    }
+    /* Same bound as ingress_room: a need-more request that has
+       reached max_request can never complete. */
+    if (s.n >= c->cfg.max_request) return refuse_too_large(c);
     return 0;
   }
   if (st == muro__tag_Status_statuszdmalformed) {
@@ -558,11 +569,7 @@ static int handshake(WsConn *c) {
   }
   end = framedEnd(s);
   if (end > s.n) end = s.n;
-  if (end > c->cfg.max_request) {
-    c->state = WS_CLOSED;
-    drop_input(c);
-    return 0;
-  }
+  if (end > c->cfg.max_request) return refuse_too_large(c);
   if (answer_request(c, sl(s.p, (size_t)end)) < 0) return -1;
   if (c->state != WS_OPEN) {
     drop_input(c);
