@@ -48,3 +48,6 @@ fuzz/step_fuzz_ref
 fuzz/work/
 
 .muro-books-ok/
+c/autobahn-out/
+c/test_ws
+c/muro-ws-echo

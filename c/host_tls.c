@@ -32,29 +32,48 @@ typedef struct TlsConn {
 static SSL_CTX *tls_ctx;
 static char tls_name[32];
 
-/* ALPN ids in wire form, in server preference order. "h2" is first.
-   A client that offers only "http/1.1" stays on HTTP/1.1. A client
-   that offers no ALPN never reaches the select callback. */
-static const unsigned char alpn_server[] = {
+/* ALPN ids in wire form, in server preference order. "h2" is first
+   for the HTTP/2-capable host. A client that offers only "http/1.1"
+   stays on HTTP/1.1. A client that offers no ALPN never reaches the
+   select callback. */
+static const unsigned char alpn_h2_and_http11[] = {
     2, 'h', '2',
+    8, 'h', 't', 't', 'p', '/', '1', '.', '1',
+};
+
+/* Echo and other HTTP/1.1-only servers: never advertise "h2". */
+static const unsigned char alpn_http11_only[] = {
     8, 'h', 't', 't', 'p', '/', '1', '.', '1',
 };
 
 /* RFC 7301: a client that offers ALPN with no protocol in common
    gets no_application_protocol. A client that offers no ALPN at all
    never reaches this callback and is served HTTP/1.1. */
-static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
-                       const unsigned char *in, unsigned int inlen, void *arg) {
+static int alpn_pick(const unsigned char *have, unsigned int have_n,
+                     const unsigned char *in, unsigned int inlen,
+                     const unsigned char **out, unsigned char *outlen) {
   unsigned char *sel = NULL;
   unsigned char sel_len = 0;
-  (void)ssl;
-  (void)arg;
-  if (SSL_select_next_proto(&sel, &sel_len, alpn_server, sizeof alpn_server, in, inlen) !=
+  if (SSL_select_next_proto(&sel, &sel_len, have, have_n, in, inlen) !=
       OPENSSL_NPN_NEGOTIATED)
     return SSL_TLSEXT_ERR_ALERT_FATAL;
   *out = sel;
   *outlen = sel_len;
   return SSL_TLSEXT_ERR_OK;
+}
+
+static int alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                       const unsigned char *in, unsigned int inlen, void *arg) {
+  (void)ssl;
+  (void)arg;
+  return alpn_pick(alpn_h2_and_http11, sizeof alpn_h2_and_http11, in, inlen, out, outlen);
+}
+
+static int alpn_select_http11(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                              const unsigned char *in, unsigned int inlen, void *arg) {
+  (void)ssl;
+  (void)arg;
+  return alpn_pick(alpn_http11_only, sizeof alpn_http11_only, in, inlen, out, outlen);
 }
 
 static void log_ssl(const char *what, const char *path) {
@@ -227,7 +246,7 @@ static const MuroHttpTransport tls_transport = {
     tls_handshake,      tls_alpn_h2,
 };
 
-int muro_http_tls_attach(MuroHttpConfig *cfg) {
+static int tls_attach(MuroHttpConfig *cfg, SSL_CTX_alpn_select_cb_func alpn) {
   SSL_CTX *ctx;
   const char *name;
   if (!cfg) return -1;
@@ -272,9 +291,15 @@ int muro_http_tls_attach(MuroHttpConfig *cfg) {
     SSL_CTX_free(ctx);
     return -1;
   }
-  SSL_CTX_set_alpn_select_cb(ctx, alpn_select, NULL);
+  SSL_CTX_set_alpn_select_cb(ctx, alpn, NULL);
   if (tls_ctx) SSL_CTX_free(tls_ctx);
   tls_ctx = ctx;
   cfg->transport = &tls_transport;
   return 0;
+}
+
+int muro_http_tls_attach(MuroHttpConfig *cfg) { return tls_attach(cfg, alpn_select); }
+
+int muro_http_tls_attach_http11(MuroHttpConfig *cfg) {
+  return tls_attach(cfg, alpn_select_http11);
 }

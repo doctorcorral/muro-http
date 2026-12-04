@@ -170,6 +170,9 @@ make c-check          # C drivers, and c/test_h2_tls.py (needs OpenSSL)
 make c-conformance
 make c-tls-check      # needs OpenSSL and the openssl CLI
 make c-h2spec         # h2spec 2.6.0 on PATH and the openssl CLI
+make c-ws-check       # C WebSocket host and c/muro-ws-echo (in c-check)
+make c-ws-sanitize    # the same under ASan and UBSan
+make c-ws-autobahn    # Autobahn fuzzingclient: docker, or WSTEST=path/to/wstest
 ```
 
 `make c-check` compiles with `-Wall -Wextra -Werror -std=c11 -O2`
@@ -306,7 +309,7 @@ and the wait. The backend contract is
 | [docs/http2.md](docs/http2.md) | HTTP/2 framing and stream-state book (RFC 9113) |
 | [docs/hpack.md](docs/hpack.md) | HPACK header compression book (RFC 7541) |
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
-| [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455) |
+| [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455), and the C WebSocket host and echo server (`c/muro-ws-echo`) |
 | [docs/host.md](docs/host.md) | Host loop, reply order, writing a backend, limits |
 | [docs/examples.md](docs/examples.md) | Hello, stream, and challenge servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |

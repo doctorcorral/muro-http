@@ -5,7 +5,7 @@ CFLAGS ?= -Wall -Wextra -Werror -std=c11 $(OPT) -D_GNU_SOURCE -I c -I c/generate
 LDFLAGS ?=
 CHALLENGE_INC = -I examples/challenge
 
-.PHONY: all c-check c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
+.PHONY: all c-check c-ws-check c-ws-sanitize c-ws-autobahn c-sanitize c-conformance c-conformance-ref clean fuzz fuzz-ref fuzz-smoke fuzz-smoke-ref books-check c-tls c-tls-check c-conformance-tls c-sanitize-tls c-h2-check c-hpack-check c-h2sem-check c-h2spec
 
 # HTTPS is opt-in for the link: only the -tls targets compile
 # c/host_tls.c and link OpenSSL. Plain binaries do not. c-check builds
@@ -182,6 +182,58 @@ c/test_h2sem: c/test_h2sem.o c/h2sem.o c/shim.o
 c-h2sem-check: c/test_h2sem
 	./c/test_h2sem
 
+# WebSocket (priv/muro/ws/*.muro). The books decide the handshake,
+# every frame header, fragmentation, Close, and UTF-8. c/host_ws.c
+# keeps the buffers and computes Sec-WebSocket-Accept with OpenSSL
+# libcrypto. examples/ws/echo.c is the poll(2) echo server Autobahn
+# runs against; TLS comes from c/host_tls.o when --tls-cert is set.
+WSBOOKS = c/ws_frame.o c/ws_utf8.o c/ws_upgrade.o
+WSHOST = c/host_ws.o $(WSBOOKS) c/request.o c/host_date.o c/shim.o
+
+c/ws_frame.o: c/generated/ws_frame.c c/shim.h
+	$(CC) $(CFLAGS) -c -o $@ c/generated/ws_frame.c
+
+c/ws_utf8.o: c/generated/ws_utf8.c c/shim.h
+	$(CC) $(CFLAGS) -c -o $@ c/generated/ws_utf8.c
+
+c/ws_upgrade.o: c/generated/ws_upgrade.c c/shim.h
+	$(CC) $(CFLAGS) -c -o $@ c/generated/ws_upgrade.c
+
+c/host_ws.o: c/host_ws.c c/host_ws.h c/host_date.h c/generated/ws_frame.h c/generated/ws_utf8.h c/generated/ws_upgrade.h c/generated/request.h
+	$(CC) $(CFLAGS) $(OPENSSL_CFLAGS) -c -o $@ c/host_ws.c
+
+c/test_ws.o: c/test_ws.c c/host_ws.h
+	$(CC) $(CFLAGS) -c -o $@ c/test_ws.c
+
+c/test_ws: c/test_ws.o $(WSHOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_ws.o $(WSHOST) $(OPENSSL_LIBS)
+
+c/ws_echo.o: examples/ws/echo.c c/host_ws.h c/host_tls.h c/muro_http.h
+	$(CC) $(CFLAGS) -c -o $@ examples/ws/echo.c
+
+c/muro-ws-echo: c/ws_echo.o c/host_tls.o $(WSHOST)
+	$(CC) $(LDFLAGS) -o $@ c/ws_echo.o c/host_tls.o $(WSHOST) $(OPENSSL_LIBS)
+
+# Scripted engine cases, then a socket client against the echo
+# server (plain and TLS). The generated WebSocket books must not call
+# the operating system.
+c-ws-check: c/test_ws c/muro-ws-echo
+	if grep -nE "\\<(read|write|accept|accept4|kqueue|kevent|epoll_wait|epoll_ctl|poll|ppoll|fork|sendmsg|recvmsg|socket|connect|listen|bind|close|send|recv|clock_gettime|gmtime|gettimeofday|malloc|realloc|calloc)[[:space:]]*\\([^0-9]" c/generated/ws_frame.c c/generated/ws_utf8.c c/generated/ws_upgrade.c; then \
+	  echo "a generated WebSocket book calls the OS or allocates" >&2; exit 1; \
+	fi
+	./c/test_ws
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_ws.py c/muro-ws-echo
+
+c-ws-sanitize:
+	rm -f c/test_ws c/muro-ws-echo c/test_ws.o c/ws_echo.o c/host_ws.o c/host_tls.o $(WSHOST)
+	$(MAKE) c-ws-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
+
+# Autobahn|Testsuite fuzzingclient against c/muro-ws-echo. Not part
+# of c-check: it needs a user who can run docker, or WSTEST pointing
+# at a local wstest. Report under c/autobahn-out/.
+c-ws-autobahn: c/muro-ws-echo
+	bash c/ws_autobahn.sh c/muro-ws-echo
+
 # Same host as c/host_h2.o, plus allocation-failure hooks. The macro
 # is not defined on the server objects.
 c/host_h2_test.o: c/host_h2.c c/host_h2.h
@@ -333,7 +385,7 @@ c-conformance: c/muro-hello c/muro-hello-ref
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_ref c/test_step_slice c/test_book_host
+c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_ws c/muro-ws-echo
 	./c/test_classify
 	./c/test_h2
 	./c/test_hpack
@@ -367,6 +419,7 @@ c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test
 	./c/test_book_host
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-ref-tls c/muro-hello-ref
+	$(MAKE) c-ws-check
 
 c-sanitize:
 	$(MAKE) clean
@@ -374,7 +427,7 @@ c-sanitize:
 
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.

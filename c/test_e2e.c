@@ -31,6 +31,29 @@ static const char *env_muro_db = NULL;
 static const char *env_fail_admit = NULL;
 static int last_json;
 
+
+/* A mkstemp template in TMPDIR when that is set and non-empty,
+   otherwise in /tmp. Returns 0, or -1 if dst is too small. */
+static int temp_template(char *dst, size_t cap, const char *name) {
+  const char *dir = getenv("TMPDIR");
+  size_t dlen, nlen, need;
+  if (!dir || !dir[0]) dir = "/tmp";
+  dlen = strlen(dir);
+  while (dlen > 0 && dir[dlen - 1] == '/') dlen--;
+  if (dlen == 0) {
+    dir = "/tmp";
+    dlen = 4;
+  }
+  nlen = strlen(name);
+  need = dlen + 1 + nlen + 6 + 1;
+  if (need > cap) return -1;
+  memcpy(dst, dir, dlen);
+  dst[dlen] = '/';
+  memcpy(dst + dlen + 1, name, nlen);
+  memcpy(dst + dlen + 1 + nlen, "XXXXXX", 7);
+  return 0;
+}
+
 static void fail(const char *name, const char *what) {
   fprintf(stderr, "FAIL %s: %s\n", name, what);
   failures += 1;
@@ -689,7 +712,7 @@ static void check_partial_send(void) {
   pid_t pid;
   int port = -1;
   int fd;
-  char tmpl[] = "/tmp/muro-httpd-wlog-XXXXXX";
+  char tmpl[1024];
   int tfd;
   char buf[4096];
   char body[64];
@@ -704,6 +727,10 @@ static void check_partial_send(void) {
   int tries;
   int bad_line = 0;
   size_t want;
+  if (temp_template(tmpl, sizeof tmpl, "muro-httpd-wlog-") < 0) {
+    fail("write-log", "temp path");
+    return;
+  }
   tfd = mkstemp(tmpl);
   if (tfd < 0) {
     fail("partial-send", "log");
@@ -1043,12 +1070,17 @@ static void check_memory(void) {
 }
 
 static void check_reopen(void) {
-  char path[] = "/tmp/muro-http-reopen-XXXXXX";
+  char path[1024];
   char req[1024];
   const char *saved = srv_db;
   pid_t pid;
   int port = -1;
-  int fd = mkstemp(path);
+  int fd;
+  if (temp_template(path, sizeof path, "muro-http-reopen-") < 0) {
+    fail("reopen", "temp path");
+    return;
+  }
+  fd = mkstemp(path);
   if (fd < 0) {
     fail("reopen", "mkstemp");
     return;
@@ -1082,14 +1114,20 @@ static void check_reopen(void) {
 }
 
 static void check_precedence(void) {
-  char file_a[] = "/tmp/muro-http-dba-XXXXXX";
-  char file_b[] = "/tmp/muro-http-dbb-XXXXXX";
+  char file_a[1024];
+  char file_b[1024];
   char req[1024];
   const char *saved = srv_db;
   pid_t pid;
   int port = -1;
-  int fd_a = mkstemp(file_a);
-  int fd_b = mkstemp(file_b);
+  int fd_a, fd_b;
+  if (temp_template(file_a, sizeof file_a, "muro-http-dba-") < 0 ||
+      temp_template(file_b, sizeof file_b, "muro-http-dbb-") < 0) {
+    fail("precedence", "temp path");
+    return;
+  }
+  fd_a = mkstemp(file_a);
+  fd_b = mkstemp(file_b);
   if (fd_a < 0 || fd_b < 0) {
     fail("precedence", "mkstemp");
     if (fd_a >= 0) {
@@ -1264,12 +1302,17 @@ static void check_empty_db(void) {
    commit. The client still gets 500 with Connection: close, and the
    row is still there. */
 static void check_commit_status(void) {
-  char path[] = "/tmp/muro-http-admit-XXXXXX";
+  char path[1024];
   char req[1024];
   const char *saved = srv_db;
   pid_t pid;
   int port = -1;
-  int fd = mkstemp(path);
+  int fd;
+  if (temp_template(path, sizeof path, "muro-http-admit-") < 0) {
+    fail("commit-status", "temp path");
+    return;
+  }
+  fd = mkstemp(path);
   if (fd < 0) {
     fail("commit-status", "mkstemp");
     return;
@@ -1385,7 +1428,7 @@ static int expect_silent(int fd, const char *name) {
    serve health, feed, create, and like. The partial header is then
    finished on the same connection. */
 static void check_interleaved(void) {
-  char path[] = "/tmp/muro-http-interleave-XXXXXX";
+  char path[1024];
   char req[2048];
   char feed_req[1600];
   const char *saved = srv_db;
@@ -1404,6 +1447,10 @@ static void check_interleaved(void) {
   int feed2 = -1;
   int dbfd;
   size_t i;
+  if (temp_template(path, sizeof path, "muro-http-interleave-") < 0) {
+    fail("interleave", "temp path");
+    return;
+  }
   dbfd = mkstemp(path);
   if (dbfd < 0) {
     fail("interleave", "mkstemp");
@@ -1613,12 +1660,16 @@ static void check_signal(int sig, const char *name) {
 int main(int argc, char **argv) {
   pid_t pid;
   int port = -1;
-  char dbpath[] = "/tmp/muro-http-e2e-XXXXXX";
+  char dbpath[1024];
   int dbfd;
   if (argc > 1) bin_path = argv[1];
   signal(SIGPIPE, SIG_IGN);
   alarm(180);
   srv_jwt = "muro-http-test-key";
+  if (temp_template(dbpath, sizeof dbpath, "muro-http-e2e-") < 0) {
+    fail("main-db", "temp path");
+    return 1;
+  }
   dbfd = mkstemp(dbpath);
   if (dbfd < 0) {
     fail("main-db", "mkstemp");
