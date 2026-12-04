@@ -21,8 +21,21 @@ enum {
   H2_OUT_PAUSE = 1 << 20,
   H2_TABLE = 4096,
   H2_CONN_WU = 1048576,
-  H2_IN_MAX = 256 * 1024
+  H2_IN_MAX = 256 * 1024,
+  /* Stream table bound: 2 * HOST_H2_MAX_STREAMS slots. */
+  H2_MAX_SLOTS = 2 * HOST_H2_MAX_STREAMS,
+  H2_SLOT_WORDS = H2_MAX_SLOTS / 64,
+  /* Id index size, a power of two at least twice H2_MAX_SLOTS, and the
+     mark of a deleted entry. */
+  H2_IX = 4 * H2_MAX_SLOTS,
+  H2_IX_DEAD = 0xffff,
+  /* A stream buffer larger than this is freed with the stream rather
+     than kept for the next stream on the slot. */
+  H2_KEEP_MAX = 16384
 };
+
+_Static_assert(H2_MAX_SLOTS % 64 == 0 && H2_MIN_SLOTS <= H2_MAX_SLOTS, "slot bitmap words");
+_Static_assert(H2_IX >= 2 * H2_MAX_SLOTS && (H2_IX & (H2_IX - 1)) == 0, "id index size");
 
 typedef struct H2Ent {
   uint8_t *name;
@@ -64,32 +77,41 @@ typedef struct H2Stream {
   int block_drop;
   int len_fault;
   uint64_t has_len, length, got;
-  uint8_t *hdr;
-  size_t hdr_len, hdr_cap;
+  int hdr_open;
+  size_t hdr_len;
   int nfields;
   uint8_t *req_body;
   size_t req_len, req_cap;
-  uint8_t *h1;
   size_t h1_n;
   size_t method_off, method_n, target_off, target_n;
   size_t path_off, path_n, query_off, query_n, ver_off, ver_n;
   int resp_ready, resp_hdr_sent, resp_no_body;
-  uint8_t *resp_block;
   size_t resp_block_len, resp_block_off;
-  uint8_t *resp_body;
   size_t resp_body_len, resp_body_off;
-  /* Kept when the slot is reused, freed with the connection. fstr
-     holds the decoded names and values fields[] points into. */
+  /* Kept when the slot is reused (up to H2_KEEP_MAX), freed with the
+     connection. fstr holds the decoded names and values fields[]
+     points into; hdr the open header block; h1 the request image;
+     resp_block and resp_body the queued response. slot is this
+     stream's index in streams[]. */
   uint8_t *fstr;
   size_t fstr_cap;
-  /* Last, and never zeroed: only fields[0..nfields) is read. */
-  H2Field fields[H2_FIELDS];
+  uint8_t *hdr;
+  size_t hdr_cap;
+  uint8_t *h1;
+  size_t h1_cap;
+  uint8_t *resp_block;
+  size_t resp_block_cap;
+  uint8_t *resp_body;
+  size_t resp_body_cap;
+  /* fields[0..nfields) are the decoded request fields. */
+  H2Field *fields;
+  int fields_cap;
+  int slot;
 } H2Stream;
 
 /* The part of H2Stream a new or released stream resets: everything
-   before fstr. fstr is kept for the next stream on the slot, and fields
-   is not cleared: clearing 128 entries per stream cost more than the
-   request. */
+   before fstr. The buffers from fstr on are kept for the next stream
+   on the slot. */
 #define H2_STREAM_HEAD offsetof(H2Stream, fstr)
 
 struct HostH2 {
@@ -110,11 +132,19 @@ struct HostH2 {
   H2Dyn dec, enc;
   /* Stream slots fill in order and stay allocated until the connection
      is freed: streams[0..nslots) are never NULL. cap is the table
-     size, max_streams the advertised and enforced concurrent limit. */
+     size, max_streams the advertised and enforced concurrent limit.
+     Bit i of busy is streams[i]->used, nbusy the number of those.
+     ix maps a used stream's id to its slot + 1 (0 empty, H2_IX_DEAD
+     deleted), linear probing from (id >> 1). ix_dead counts deleted
+     entries; past a quarter of the table it is rebuilt. */
   H2Stream **streams;
   int nslots;
   int cap;
   int max_streams;
+  uint64_t busy[H2_SLOT_WORDS];
+  int nbusy;
+  uint16_t ix[H2_IX];
+  int ix_dead;
   uint8_t *inb;
   size_t in_len, in_cap;
   uint8_t *outb;
@@ -123,6 +153,12 @@ struct HostH2 {
   /* Decoded strings of the block being decoded. */
   uint8_t *scr;
   size_t scr_len, scr_cap;
+  /* The handler's header lines and body, copied before its arena is
+     reset. */
+  uint8_t *xh;
+  size_t xh_cap;
+  uint8_t *xb;
+  size_t xb_cap;
   /* Request block memo. The last request block that left the decoder
      table as it was: its octets, the table gen, and what decode_block
      produced. The same octets on the same table decode to the same
@@ -363,13 +399,33 @@ static int take_index(HostH2 *c, uint64_t idx, H2Span *f) {
   return 0;
 }
 
+static void keep_or_free(uint8_t **b, size_t *cap) {
+  if (*cap > H2_KEEP_MAX) {
+    free(*b);
+    *b = NULL;
+    *cap = 0;
+  }
+}
+
 static void stream_release(H2Stream *s) {
-  free(s->hdr);
   free(s->req_body);
+  keep_or_free(&s->fstr, &s->fstr_cap);
+  keep_or_free(&s->hdr, &s->hdr_cap);
+  keep_or_free(&s->h1, &s->h1_cap);
+  keep_or_free(&s->resp_block, &s->resp_block_cap);
+  keep_or_free(&s->resp_body, &s->resp_body_cap);
+  memset(s, 0, H2_STREAM_HEAD);
+}
+
+static void stream_drop(H2Stream *s) {
+  free(s->req_body);
+  free(s->fstr);
+  free(s->hdr);
   free(s->h1);
   free(s->resp_block);
   free(s->resp_body);
-  memset(s, 0, H2_STREAM_HEAD);
+  free(s->fields);
+  free(s);
 }
 
 static int out_add(HostH2 *c, const void *p, size_t n) {
@@ -441,16 +497,97 @@ static int apply_event(H2Stream *s, h2_Event ev) {
   return 2;
 }
 
+static unsigned ix_home(uint64_t id) {
+  return (unsigned)(id >> 1) & (H2_IX - 1);
+}
+
 static H2Stream *find_stream(HostH2 *c, uint64_t id) {
-  int i;
-  for (i = 0; i < c->nslots; i++) {
-    if (c->streams[i]->used && c->streams[i]->id == id) return c->streams[i];
+  unsigned k = ix_home(id);
+  while (c->ix[k]) {
+    if (c->ix[k] != H2_IX_DEAD) {
+      H2Stream *s = c->streams[c->ix[k] - 1];
+      if (s->id == id) return s;
+    }
+    k = (k + 1) & (H2_IX - 1);
   }
   return NULL;
 }
 
+static void ix_rebuild(HostH2 *c);
+
+/* Ids are unique among used streams, so the first empty or dead entry
+   from the home takes the new one. */
+static void ix_put(HostH2 *c, const H2Stream *s) {
+  unsigned k = ix_home(s->id);
+  while (c->ix[k] && c->ix[k] != H2_IX_DEAD) k = (k + 1) & (H2_IX - 1);
+  if (c->ix[k] == H2_IX_DEAD) c->ix_dead--;
+  c->ix[k] = (uint16_t)(s->slot + 1);
+}
+
+static void ix_del(HostH2 *c, const H2Stream *s) {
+  unsigned k = ix_home(s->id);
+  while (c->ix[k] && c->ix[k] != (uint16_t)(s->slot + 1)) k = (k + 1) & (H2_IX - 1);
+  if (!c->ix[k]) return;
+  if (!c->ix[(k + 1) & (H2_IX - 1)]) {
+    /* Nothing probes past an entry followed by an empty one. */
+    c->ix[k] = 0;
+    while (c->ix[k = (k - 1) & (H2_IX - 1)] == H2_IX_DEAD) {
+      c->ix[k] = 0;
+      c->ix_dead--;
+    }
+    return;
+  }
+  c->ix[k] = H2_IX_DEAD;
+  if (++c->ix_dead > H2_IX / 4) ix_rebuild(c);
+}
+
+static void ix_rebuild(HostH2 *c) {
+  int w;
+  memset(c->ix, 0, sizeof c->ix);
+  c->ix_dead = 0;
+  for (w = 0; w < H2_SLOT_WORDS; w++) {
+    uint64_t m = c->busy[w];
+    while (m) {
+      ix_put(c, c->streams[w * 64 + __builtin_ctzll(m)]);
+      m &= m - 1;
+    }
+  }
+}
+
+static void slot_busy(HostH2 *c, int i, int on) {
+  uint64_t bit = (uint64_t)1 << (i & 63);
+  if (on) {
+    c->busy[i >> 6] |= bit;
+    c->nbusy++;
+  } else {
+    c->busy[i >> 6] &= ~bit;
+    c->nbusy--;
+  }
+}
+
+/* Release a used stream and free its slot. */
+static void slot_release(HostH2 *c, H2Stream *s) {
+  slot_busy(c, s->slot, 0);
+  ix_del(c, s);
+  stream_release(s);
+}
+
+/* Lowest free slot below nslots, or -1. */
+static int slot_free_low(const HostH2 *c) {
+  int w;
+  for (w = 0; w * 64 < c->nslots; w++) {
+    uint64_t f = ~c->busy[w];
+    int left = c->nslots - w * 64;
+    if (left < 64) f &= ((uint64_t)1 << left) - 1;
+    if (f) return w * 64 + __builtin_ctzll(f);
+  }
+  return -1;
+}
+
 static int count_active(const HostH2 *c) {
   int i, n = 0;
+  /* Only used streams can be active. */
+  if (c->nbusy < c->max_streams) return c->nbusy;
   for (i = 0; i < c->nslots; i++) {
     const H2Stream *s = c->streams[i];
     if (!s->used) continue;
@@ -465,27 +602,33 @@ static int count_active(const HostH2 *c) {
 }
 
 static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
-  int i;
+  int i = slot_free_low(c);
   H2Stream *s = NULL;
-  for (i = 0; i < c->nslots; i++) {
-    if (!c->streams[i]->used) {
-      s = c->streams[i];
-      break;
-    }
-  }
+  if (i >= 0) s = c->streams[i];
   if (!s && c->nslots < c->cap) {
     s = malloc(sizeof *s);
     if (!s) return NULL;
     s->fstr = NULL;
     s->fstr_cap = 0;
+    s->hdr = NULL;
+    s->hdr_cap = 0;
+    s->h1 = NULL;
+    s->h1_cap = 0;
+    s->resp_block = NULL;
+    s->resp_block_cap = 0;
+    s->resp_body = NULL;
+    s->resp_body_cap = 0;
+    s->fields = NULL;
+    s->fields_cap = 0;
+    s->slot = c->nslots;
     c->streams[c->nslots++] = s;
   }
   if (!s) {
     for (i = 0; i < c->nslots; i++) {
       if (c->streams[i]->used && c->streams[i]->st == h2_muro__tag_StreamState_ssClosed &&
           !c->streams[i]->resp_ready) {
-        stream_release(c->streams[i]);
         s = c->streams[i];
+        slot_release(c, s);
         break;
       }
     }
@@ -497,6 +640,8 @@ static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
   s->st = h2_muro__tag_StreamState_ssIdle;
   s->send_win = (int64_t)c->peer_init_window;
   s->recv_win = h2sem_defaultWindow();
+  slot_busy(c, s->slot, 1);
+  ix_put(c, s);
   return s;
 }
 
@@ -682,13 +827,13 @@ static void maybe_respond(HostH2 *c, H2Stream *s);
 static int append_hdr(H2Stream *s, const uint8_t *p, size_t n) {
   if (n > H2_HDR_MAX || s->hdr_len > H2_HDR_MAX - n) return -1;
   if (grow(&s->hdr, &s->hdr_len, &s->hdr_cap, p, n) < 0) return -2;
+  s->hdr_open = 1;
   return 0;
 }
 
 static void clear_hdr(H2Stream *s) {
-  free(s->hdr);
-  s->hdr = NULL;
-  s->hdr_len = s->hdr_cap = 0;
+  s->hdr_open = 0;
+  s->hdr_len = 0;
 }
 
 static int frag_range(uint64_t flags, const uint8_t *p, uint64_t len, size_t *off, size_t *n) {
@@ -713,6 +858,13 @@ static int fields_set(H2Stream *s, const uint8_t *str, size_t str_len, const H2S
   size_t used = 0;
   if (!s->fstr || s->fstr_cap < str_len) {
     if (grow(&s->fstr, &used, &s->fstr_cap, NULL, str_len ? str_len : 1) < 0) return -1;
+  }
+  if (s->fields_cap < nt || !s->fields) {
+    int want = nt < 16 ? 16 : nt;
+    H2Field *f = realloc(s->fields, (size_t)want * sizeof *f);
+    if (!f) return -1;
+    s->fields = f;
+    s->fields_cap = want;
   }
   if (str_len) memcpy(s->fstr, str, str_len);
   for (i = 0; i < nt; i++) {
@@ -872,7 +1024,7 @@ static int finish_block(HostH2 *c, H2Stream *s) {
   /* A second block is trailers. RFC 9113 §8.1 requires END_STREAM on
      that HEADERS frame. The flag is recorded from HEADERS only. */
   trailer = s->headers_done && !drop;
-  blk = s->hdr ? s->hdr : (const uint8_t *)"";
+  blk = s->hdr_len ? s->hdr : (const uint8_t *)"";
   n = s->hdr_len;
   if (trailer && !s->hdr_es) {
     rc = decode_block(c, s, blk, n, 1, 1);
@@ -914,10 +1066,8 @@ static int build_h1(H2Stream *s) {
   size_t method_n = 0, path_n = 0, auth_n = 0;
   int have_host = 0;
   int i;
-  size_t cap = 0;
+  size_t *cap = &s->h1_cap;
   size_t q;
-  free(s->h1);
-  s->h1 = NULL;
   s->h1_n = 0;
   for (i = 0; i < s->nfields; i++) {
     H2Field *f = &s->fields[i];
@@ -938,12 +1088,12 @@ static int build_h1(H2Stream *s) {
   }
   if (!method || !path) return -1;
   if (has_crlf(method, method_n) || has_crlf(path, path_n) || has_crlf(auth, auth_n)) return -1;
-  if (h1_grow(s, &cap, method, method_n) < 0) return -2;
+  if (h1_grow(s, cap, method, method_n) < 0) return -2;
   s->method_off = 0;
   s->method_n = method_n;
-  if (h1_grow(s, &cap, " ", 1) < 0) return -2;
+  if (h1_grow(s, cap, " ", 1) < 0) return -2;
   s->target_off = s->h1_n;
-  if (h1_grow(s, &cap, path, path_n) < 0) return -2;
+  if (h1_grow(s, cap, path, path_n) < 0) return -2;
   s->target_n = path_n;
   q = path_n;
   for (i = 0; i < (int)path_n; i++) {
@@ -961,30 +1111,30 @@ static int build_h1(H2Stream *s) {
     s->query_off = s->target_off + q;
     s->query_n = 0;
   }
-  if (h1_grow(s, &cap, " HTTP/1.1\r\n", 11) < 0) return -2;
+  if (h1_grow(s, cap, " HTTP/1.1\r\n", 11) < 0) return -2;
   s->ver_off = s->target_off + s->target_n + 1;
   s->ver_n = 8;
   if (!have_host && auth && auth_n) {
-    if (h1_grow(s, &cap, "Host: ", 6) < 0) return -2;
-    if (h1_grow(s, &cap, auth, auth_n) < 0) return -2;
-    if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
+    if (h1_grow(s, cap, "Host: ", 6) < 0) return -2;
+    if (h1_grow(s, cap, auth, auth_n) < 0) return -2;
+    if (h1_grow(s, cap, "\r\n", 2) < 0) return -2;
   }
   for (i = 0; i < s->nfields; i++) {
     H2Field *f = &s->fields[i];
     if (!f->nl || f->name[0] == ':') continue;
     if (has_crlf(f->name, f->nl) || has_crlf(f->value, f->vl)) return -1;
-    if (h1_grow(s, &cap, f->name, f->nl) < 0) return -2;
-    if (h1_grow(s, &cap, ": ", 2) < 0) return -2;
-    if (f->vl && h1_grow(s, &cap, f->value, f->vl) < 0) return -2;
-    if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
+    if (h1_grow(s, cap, f->name, f->nl) < 0) return -2;
+    if (h1_grow(s, cap, ": ", 2) < 0) return -2;
+    if (f->vl && h1_grow(s, cap, f->value, f->vl) < 0) return -2;
+    if (h1_grow(s, cap, "\r\n", 2) < 0) return -2;
   }
-  if (h1_grow(s, &cap, "\r\n", 2) < 0) return -2;
+  if (h1_grow(s, cap, "\r\n", 2) < 0) return -2;
   return 0;
 }
 
 static int method_is(const H2Stream *s, const char *m) {
   size_t n = strlen(m);
-  return s->method_n == n && s->h1 && memcmp(s->h1 + s->method_off, m, n) == 0;
+  return s->method_n == n && s->h1_n && memcmp(s->h1 + s->method_off, m, n) == 0;
 }
 
 static int read_pull(MuroHttpPull pull, void *user, uint64_t max_body, uint8_t **out, size_t *out_n) {
@@ -1017,6 +1167,16 @@ static int read_pull(MuroHttpPull pull, void *user, uint64_t max_body, uint8_t *
   return 0;
 }
 
+/* Copy n octets and a NUL into a buffer the connection keeps. NULL if
+   it could not grow. */
+static uint8_t *keep_copy(uint8_t **b, size_t *cap, const void *p, size_t n) {
+  size_t used = 0;
+  if (n == (size_t)-1 || grow(b, &used, cap, NULL, n + 1) < 0) return NULL;
+  memcpy(*b, p, n);
+  (*b)[n] = 0;
+  return *b;
+}
+
 static void maybe_respond(HostH2 *c, H2Stream *s) {
   MuroHttpRequest req;
   MuroHttpResponse resp;
@@ -1026,6 +1186,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   int send_len = 1;
   size_t clen;
   uint8_t *body = NULL;
+  uint8_t *pulled = NULL;
   size_t body_n = 0;
   char *extra = NULL;
   size_t extra_n = 0;
@@ -1070,14 +1231,12 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       extra = NULL;
     else
 #endif
-    extra = malloc(resp.headers_len + 1);
+    extra = (char *)keep_copy(&c->xh, &c->xh_cap, resp.headers, resp.headers_len);
     if (!extra) {
       muro_http_reset();
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
-    memcpy(extra, resp.headers, resp.headers_len);
-    extra[resp.headers_len] = 0;
     extra_n = resp.headers_len;
   }
   if (rc >= 0 && !pull && resp.body && resp.body_len) {
@@ -1086,10 +1245,9 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       body = NULL;
     else
 #endif
-    body = dup_bytes(resp.body, resp.body_len);
+    body = keep_copy(&c->xb, &c->xb_cap, resp.body, resp.body_len);
     body_n = resp.body_len;
     if (!body) {
-      free(extra);
       muro_http_reset();
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
@@ -1097,8 +1255,6 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   }
   muro_http_reset();
   if (rc < 0) {
-    free(extra);
-    free(body);
     if (owe) {
       if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1107,11 +1263,9 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     return;
   }
   if (pull) {
-    free(body);
     body = NULL;
     body_n = 0;
-    if (read_pull(pull, pull_user, c->max_body, &body, &body_n) < 0) {
-      free(extra);
+    if (read_pull(pull, pull_user, c->max_body, &pulled, &body_n) < 0) {
       if (owe) {
         if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
           goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1119,20 +1273,21 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
         stream_rst(c, s, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
+    body = pulled;
   }
   head = method_is(s, "HEAD");
   no_body = head || status == 204 || status == 304;
   clen = body_n;
   if (status == 204 || status == 304) send_len = 0;
   if (no_body) {
-    free(body);
     body = NULL;
     body_n = 0;
   }
   if (queue_response(c, s, status, no_body, send_len, clen, body, body_n, extra, extra_n) < 0 && !c->goaway)
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-  free(body);
-  free(extra);
+  free(pulled);
+  keep_or_free(&c->xh, &c->xh_cap);
+  keep_or_free(&c->xb, &c->xb_cap);
 }
 
 struct H2OutField {
@@ -1194,8 +1349,8 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   size_t i = 0;
   int failed = 0;
   int k;
-  uint8_t *copy;
-  uint8_t *body_copy = NULL;
+  size_t block_n = 0;
+  size_t body_n = 0;
   if (!s || s->responded || s->rst_sent || c->goaway) return 0;
   if (status < 100 || status > 999) status = 500;
   snprintf(status_txt, sizeof status_txt, "%03d", status);
@@ -1300,15 +1455,13 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     no_body = 1;
     body_len = 0;
   }
-  copy = dup_bytes(final, fu);
-  if (!copy) {
+  /* The stream has not responded, so its kept buffers are free. */
+  if (grow(&s->resp_block, &block_n, &s->resp_block_cap, final, fu) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
   if (!no_body && body_len && body) {
-    body_copy = dup_bytes(body, body_len);
-    if (!body_copy) {
-      free(copy);
+    if (grow(&s->resp_body, &body_n, &s->resp_body_cap, body, body_len) < 0) {
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
@@ -1319,22 +1472,16 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   if (!failed) {
     for (k = 0; k < nf; k++) {
       if (insert[k] && dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl) < 0) {
-        free(copy);
-        free(body_copy);
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
         return -1;
       }
     }
   }
-  free(s->resp_block);
-  free(s->resp_body);
-  s->resp_block = copy;
-  s->resp_block_len = fu;
+  s->resp_block_len = block_n;
   s->resp_block_off = 0;
   s->resp_hdr_sent = 0;
   s->resp_no_body = no_body;
-  s->resp_body = body_copy;
-  s->resp_body_len = body_copy ? body_len : 0;
+  s->resp_body_len = body_n;
   s->resp_body_off = 0;
   s->resp_ready = 1;
   s->responded = 1;
@@ -1410,26 +1557,39 @@ static int send_one(HostH2 *c, H2Stream *s) {
    CONTINUATION (expect != 0) keeps every slot: the block may still
    arrive and must update the HPACK table. */
 static void release_done(HostH2 *c) {
-  int i;
+  int w;
   if (c->expect) return;
-  for (i = 0; i < c->nslots; i++) {
-    H2Stream *s = c->streams[i];
-    if (!s->used) continue;
-    if (s->st != h2_muro__tag_StreamState_ssClosed) continue;
-    if (s->resp_ready || s->block_drop || s->hdr) continue;
-    stream_release(s);
+  for (w = 0; w < H2_SLOT_WORDS; w++) {
+    uint64_t m = c->busy[w];
+    while (m) {
+      H2Stream *s = c->streams[w * 64 + __builtin_ctzll(m)];
+      m &= m - 1;
+      if (s->st != h2_muro__tag_StreamState_ssClosed) continue;
+      if (s->resp_ready || s->block_drop || s->hdr_open) continue;
+      slot_release(c, s);
+    }
   }
 }
 
+/* One frame per used stream per pass, in slot order. */
 static void pump(HostH2 *c) {
   int guard = 0;
   int progress = 1;
   while (progress && !c->goaway && c->out_len < H2_OUT_PAUSE && guard++ < 100000) {
-    int i;
+    int w;
+    int stop = 0;
     progress = 0;
-    for (i = 0; i < c->nslots; i++) {
-      if (c->out_len >= H2_OUT_PAUSE || c->goaway) break;
-      if (send_one(c, c->streams[i])) progress = 1;
+    for (w = 0; w < H2_SLOT_WORDS && !stop; w++) {
+      uint64_t m = c->busy[w];
+      while (m) {
+        int i = w * 64 + __builtin_ctzll(m);
+        m &= m - 1;
+        if (c->out_len >= H2_OUT_PAUSE || c->goaway) {
+          stop = 1;
+          break;
+        }
+        if (send_one(c, c->streams[i])) progress = 1;
+      }
     }
   }
   if (!c->goaway) release_done(c);
@@ -1928,9 +2088,7 @@ void host_h2_free(HostH2 *c) {
   int i;
   if (!c) return;
   for (i = 0; i < c->nslots; i++) {
-    if (c->streams[i]->used) stream_release(c->streams[i]);
-    free(c->streams[i]->fstr);
-    free(c->streams[i]);
+    stream_drop(c->streams[i]);
   }
   free(c->streams);
   dyn_free(&c->dec);
@@ -1938,6 +2096,8 @@ void host_h2_free(HostH2 *c) {
   free(c->inb);
   free(c->outb);
   free(c->scr);
+  free(c->xh);
+  free(c->xb);
   free(c->rq_blk);
   free(c->rq_str);
   free(c->rs_extra);
