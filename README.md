@@ -200,7 +200,9 @@ The tool is `h2load` (`nghttp2/1.71.0`) with `-c 64 -t 4 -D 10`.
 The body is `hello\n` (6 bytes). TLS 1.3 `TLS_AES_128_GCM_SHA256`
 and X25519 are pinned on every server. Each cell is a discarded
 3-second warmup and the median of three 10-second rotated
-interleaved trials. The server is pinned to 4 cores, and `h2load`
+interleaved trials, except the h2o row, which is a 4 December
+solo re-measurement (median of five 10-second trials; see
+[BENCH.md](BENCH.md)). The server is pinned to 4 cores, and `h2load`
 to 4 cores. muro-http uses 4 workers (`reuseport`). Every cell had
 0 failed, errored, timeout, or non-2xx requests.
 
@@ -211,9 +213,9 @@ Headline, TLS h2 `-m 100`. p50 and p99 are from the median run:
 | muro-http `book-tls` | 709,590 | 8.42 ms | 20.71 ms | 2.85× |
 | muro-http `hello-tls` | 702,410 | 7.72 ms | 23.42 ms | 2.82× |
 | nginx 1.30.7 | 249,017 | 23.04 ms | 59.54 ms | 1.00× |
-| h2o 2.3.0-DEV | 262,650 | 24.08 ms | 32.11 ms | 1.05× |
+| h2o 2.3.0-DEV (re-measured, see [BENCH.md](BENCH.md)) | 994,700 | 6.23 ms | 8.14 ms | 3.99× |
 
-The checked book path is 2.85× nginx and 2.70× h2o at this
+The checked book path is 2.85× nginx and 0.71× h2o at this
 multiplexed load, and within 1% of handwritten C. These tables
 were recorded before the book step became the default: `book-tls`
 is what `c/muro-hello-tls` builds now, and `hello-tls` is what
