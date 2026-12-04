@@ -88,6 +88,11 @@ typedef struct H2Stream {
   int resp_ready, resp_hdr_sent, resp_no_body;
   size_t resp_block_len, resp_block_off;
   size_t resp_body_len, resp_body_off;
+  /* The queued response. Its header block is encoded when HEADERS is
+     written, so table inserts reach the wire in the order they were
+     made; resp_enc is 1 once resp_block holds the block. */
+  int resp_status, resp_send_len, resp_enc;
+  size_t resp_clen, resp_extra_len;
   /* Kept when the slot is reused (up to H2_KEEP_MAX), freed with the
      connection. fstr holds the decoded names and values fields[]
      points into; hdr the open header block; h1 the request image;
@@ -103,6 +108,8 @@ typedef struct H2Stream {
   size_t resp_block_cap;
   uint8_t *resp_body;
   size_t resp_body_cap;
+  uint8_t *resp_extra;
+  size_t resp_extra_cap;
   /* fields[0..nfields) are the decoded request fields. */
   H2Field *fields;
   int fields_cap;
@@ -424,6 +431,7 @@ static void stream_release(H2Stream *s) {
   keep_or_free(&s->h1, &s->h1_cap);
   keep_or_free(&s->resp_block, &s->resp_block_cap);
   keep_or_free(&s->resp_body, &s->resp_body_cap);
+  keep_or_free(&s->resp_extra, &s->resp_extra_cap);
   memset(s, 0, H2_STREAM_HEAD);
 }
 
@@ -434,6 +442,7 @@ static void stream_drop(H2Stream *s) {
   free(s->h1);
   free(s->resp_block);
   free(s->resp_body);
+  free(s->resp_extra);
   free(s->fields);
   free(s);
 }
@@ -628,6 +637,8 @@ static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
     s->resp_block_cap = 0;
     s->resp_body = NULL;
     s->resp_body_cap = 0;
+    s->resp_extra = NULL;
+    s->resp_extra_cap = 0;
     s->fields = NULL;
     s->fields_cap = 0;
     s->slot = c->nslots;
@@ -1362,8 +1373,12 @@ static void rs_store(HostH2 *c, int status, const char *len_txt, const char *dat
   c->rs_ok = 1;
 }
 
-static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len, size_t clen,
-                          const uint8_t *body, size_t body_len, const char *extra, size_t extra_len) {
+/* Encodes the queued response into resp_block, in the same call that
+   writes it. HPACK is stateful: the peer applies blocks in the order
+   they arrive, so the encoder's table inserts, size updates and memo
+   hits must be made in that same order. A stream that is reset or
+   faults before this point never touches the table. */
+static int encode_response(HostH2 *c, H2Stream *s) {
   struct H2OutField fs[48];
   int nf = 0;
   int insert[48];
@@ -1374,14 +1389,16 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
   char len_txt[32];
   char date[30];
   int len_n = 0;
+  int status = s->resp_status;
+  int send_len = s->resp_send_len;
+  size_t clen = s->resp_clen;
+  size_t extra_len = s->resp_extra_len;
+  const char *extra = extra_len ? (const char *)s->resp_extra : NULL;
   size_t i = 0;
   int failed = 0;
   int k;
   size_t block_n = 0;
-  size_t body_n = 0;
   size_t prefix = 0;
-  if (!s || s->responded || s->rst_sent || c->goaway) return 0;
-  if (status < 100 || status > 999) status = 500;
   snprintf(status_txt, sizeof status_txt, "%03d", status);
   host_date_fill(date);
   if (send_len) {
@@ -1495,24 +1512,15 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return -1;
     }
-    no_body = 1;
-    body_len = 0;
+    s->resp_no_body = 1;
+    s->resp_body_len = 0;
   }
-  /* The stream has not responded, so its kept buffers are free. */
+  /* The stream has not sent its block, so resp_block is free. */
   if (grow(&s->resp_block, &block_n, &s->resp_block_cap, final, fu) < 0) {
     goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
     return -1;
   }
   enc_ack_updates(c);
-  if (!no_body && body_len && body) {
-    if (grow(&s->resp_body, &body_n, &s->resp_body_cap, body, body_len) < 0) {
-      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-      return -1;
-    }
-  } else {
-    no_body = 1;
-    body_len = 0;
-  }
   if (!failed) {
     for (k = 0; k < nf; k++) {
       if (insert[k] && dyn_add(&c->enc, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl) < 0) {
@@ -1522,6 +1530,36 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     }
   }
   s->resp_block_len = block_n;
+  s->resp_block_off = 0;
+  s->resp_enc = 1;
+  return 0;
+}
+
+static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len, size_t clen,
+                          const uint8_t *body, size_t body_len, const char *extra, size_t extra_len) {
+  size_t body_n = 0;
+  size_t extra_n = 0;
+  if (!s || s->responded || s->rst_sent || c->goaway) return 0;
+  if (status < 100 || status > 999) status = 500;
+  /* The handler's header lines are only valid for this call. */
+  if (extra && extra_len && grow(&s->resp_extra, &extra_n, &s->resp_extra_cap, extra, extra_len) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
+  }
+  if (!no_body && body_len && body) {
+    if (grow(&s->resp_body, &body_n, &s->resp_body_cap, body, body_len) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+  } else {
+    no_body = 1;
+  }
+  s->resp_status = status;
+  s->resp_send_len = send_len;
+  s->resp_clen = clen;
+  s->resp_extra_len = extra_n;
+  s->resp_enc = 0;
+  s->resp_block_len = 0;
   s->resp_block_off = 0;
   s->resp_hdr_sent = 0;
   s->resp_no_body = no_body;
@@ -1539,10 +1577,25 @@ static int send_one(HostH2 *c, H2Stream *s) {
        CONTINUATION frames, with no other frame between them (RFC 9113
        4.3). END_STREAM is set on HEADERS only; CONTINUATION defines
        END_HEADERS alone (6.10). */
-    int es = s->resp_no_body;
-    h2_Event ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
+    int es;
+    h2_Event ev;
+    if (!s->resp_enc) {
+      /* Encode only a block that will be written: the check covers
+         both events, since a failed encoding falls back to a bodiless
+         500 that ends the stream. */
+      if (h2_fault(s->st, h2_muro__tag_Event_evSendHeaders) != h2_muro__tag_Fault_fNone ||
+          h2_fault(s->st, h2_muro__tag_Event_evSendHeadersEnd) != h2_muro__tag_Fault_fNone) {
+        s->resp_ready = 0;
+        return 0;
+      }
+      if (encode_response(c, s) < 0) return 0;
+    }
+    es = s->resp_no_body;
+    ev = es ? h2_muro__tag_Event_evSendHeadersEnd : h2_muro__tag_Event_evSendHeaders;
     if (apply_event(s, ev) != 0) {
+      /* Checked above; the block is already in the table. */
       s->resp_ready = 0;
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return 0;
     }
     do {
