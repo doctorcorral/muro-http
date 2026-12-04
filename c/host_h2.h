@@ -57,6 +57,8 @@ void host_h2_test_fail_copy(int n);
 void host_h2_test_fail_h1(int n);
 void host_h2_test_fail_resp(int n);
 int host_h2_test_fail_resp_left(void);
+void host_h2_test_reset_hits(void);
+unsigned host_h2_test_rs_hits(void);
 #endif
 
 #endif

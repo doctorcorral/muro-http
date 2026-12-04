@@ -192,14 +192,18 @@ static ssize_t tls_write(void *conn, const uint8_t *src, size_t n) {
    Read-ahead lets libssl read several records per read(2), so a
    record can sit in its buffer with the socket drained:
    SSL_has_pending reports it. That includes a partial record, which
-   the next read cannot return; once a read has said WANT_READ the
-   buffered bytes are not a whole record, so they count only after
-   the socket brings more (the wait reports that). */
+   the next read cannot return. Once a read has said WANT_READ
+   (starved) the buffered bytes are not a whole record; once it has
+   said WANT_WRITE (a KeyUpdate, for example) they cannot be
+   decrypted until the socket is writable. In both cases only the
+   wait helps, and pending must stay 0 or the host busy-spins.
+   SSL_pending is decrypted leftover and is always readable. */
 static int tls_pending(void *conn) {
   TlsConn *c = conn;
   if (c->fatal) return 0;
   if (SSL_pending(c->ssl) > 0) return 1;
-  return !c->starved && SSL_has_pending(c->ssl);
+  if (c->starved || c->read_wants_write) return 0;
+  return SSL_has_pending(c->ssl);
 }
 
 static int tls_read_wants_write(void *conn) {

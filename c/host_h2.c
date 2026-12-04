@@ -202,6 +202,7 @@ static int h2_fail_body;
 static int h2_fail_copy;
 static int h2_fail_h1;
 static int h2_fail_resp;
+static unsigned h2_rs_hits;
 
 void host_h2_test_fail_dyn(int n) { h2_fail_dyn = n < 0 ? 0 : n; }
 void host_h2_test_fail_body(int n) { h2_fail_body = n < 0 ? 0 : n; }
@@ -209,6 +210,8 @@ void host_h2_test_fail_copy(int n) { h2_fail_copy = n < 0 ? 0 : n; }
 void host_h2_test_fail_h1(int n) { h2_fail_h1 = n < 0 ? 0 : n; }
 void host_h2_test_fail_resp(int n) { h2_fail_resp = n < 0 ? 0 : n; }
 int host_h2_test_fail_resp_left(void) { return h2_fail_resp; }
+void host_h2_test_reset_hits(void) { h2_rs_hits = 0; }
+unsigned host_h2_test_rs_hits(void) { return h2_rs_hits; }
 
 /* 1 when this is the nth armed call, which must fail. Earlier calls
    decrement the counter and succeed. */
@@ -1389,6 +1392,9 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
      field encoding on the current table. enc.gen already changed
      when the cap changed, so this is a miss when an update is due. */
   if (!c->enc_sync && rs_hit(c, status, send_len ? len_txt : "", date, extra, extra_len)) {
+#ifdef MURO_H2_TEST_HOOKS
+    h2_rs_hits++;
+#endif
     memcpy(final, c->rs_blk, c->rs_blk_len);
     fu = c->rs_blk_len;
   } else {

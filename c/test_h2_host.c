@@ -578,11 +578,14 @@ static void test_response_memo(void) {
   }
   memcpy(first, h, hn);
   first_n = hn;
+  host_h2_test_reset_hits();
   CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "third");
   h = resp_block(p, n, 5, &hn);
   host_date_fill(d0);
-  CHECK(h && (memcmp(d0, d1, 29) != 0 || (hn == first_n && memcmp(h, first, hn) == 0)),
-        "same inputs, different block");
+  CHECK(h && memcmp(d0, d1, 29) == 0, "date rolled during the memo check");
+  CHECK(host_h2_test_rs_hits() == 1, "third response was not a memo hit (%u)",
+        host_h2_test_rs_hits());
+  CHECK(h && hn == first_n && memcmp(h, first, hn) == 0, "same inputs, different block");
   /* Status. */
   memo_status = 404;
   CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "404");
