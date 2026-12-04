@@ -4,6 +4,7 @@
    leave nothing allocated after free. */
 
 #include "host_h2.h"
+#include "host_date.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -380,6 +381,796 @@ static void test_streams_cap(int max) {
   host_h2_free(c);
 }
 
+/* Header block memos. A repeated block is only taken from the memo
+   on the same HPACK table, and a response block only for the same
+   status, content-length, date, and header lines. */
+
+static int memo_status = 200;
+static const char *memo_body = "hello\n";
+
+/* Answers with the request path as the body, or memo_body when the
+   path is "/". */
+static int memo_handle(const MuroHttpRequest *req, MuroHttpResponse *resp, void *user) {
+  (void)user;
+  resp->status = memo_status;
+  resp->headers = "content-type: text/plain\r\n";
+  resp->headers_len = strlen(resp->headers);
+  if (req->path.n == 1) {
+    resp->body = (const uint8_t *)memo_body;
+    resp->body_len = strlen(memo_body);
+  } else {
+    resp->body = req->path.p;
+    resp->body_len = req->path.n;
+  }
+  return 0;
+}
+
+/* Payload of the first frame of type ty on sid, or NULL. */
+static const uint8_t *frame_on(const uint8_t *p, size_t n, uint8_t ty, uint32_t sid, size_t *len_out) {
+  size_t i = 0;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint32_t id;
+    if (i + 9 + len > n) return NULL;
+    id = ((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) | ((uint32_t)p[i + 7] << 8) |
+         (uint32_t)p[i + 8];
+    if (p[i + 3] == ty && (id & 0x7fffffffu) == sid) {
+      *len_out = len;
+      return p + i + 9;
+    }
+    i += 9 + len;
+  }
+  return NULL;
+}
+
+static int body_is(const uint8_t *p, size_t n, uint32_t sid, const char *want) {
+  size_t len = 0;
+  const uint8_t *d = frame_on(p, n, 0, sid, &len);
+  return d && len == strlen(want) && memcmp(d, want, len) == 0;
+}
+
+/* Send one END_STREAM HEADERS block on sid and leave its output in
+   out and out_n. The previous output is consumed first. */
+static int send_block(HostH2 *c, uint32_t sid, const uint8_t *blk, size_t bn, const uint8_t **out,
+                      size_t *out_n) {
+  static uint8_t b[4096];
+  size_t n = 0;
+  int rc;
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  n = put_frame(b, sizeof b, 1, 0x05, sid, blk, bn);
+  rc = host_h2_input(c, b, n);
+  *out = host_h2_pending(c, out_n);
+  return rc;
+}
+
+static HostH2 *memo_conn(void) {
+  uint8_t b[256];
+  size_t n;
+  HostH2 *c = host_h2_new(memo_handle, NULL, 1024, 0);
+  if (!c) return NULL;
+  n = preface_settings(b, sizeof b);
+  if (host_h2_input(c, b, n) < 0) {
+    host_h2_free(c);
+    return NULL;
+  }
+  return c;
+}
+
+/* GET https authority, then :path with incremental indexing. */
+#define REQ_HEAD 0x82, 0x87, 0x01, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1'
+static const uint8_t INS_A[] = {REQ_HEAD, 0x44, 0x02, '/', 'a'};
+static const uint8_t INS_B[] = {REQ_HEAD, 0x44, 0x02, '/', 'b'};
+/* :path is dynamic index 62, the newest entry, or 63. */
+static const uint8_t DYN_PATH[] = {REQ_HEAD, 0xbe};
+static const uint8_t DYN_PATH2[] = {REQ_HEAD, 0xbf};
+/* Size update to 0 (empties the table), back to 4096, then GET /. */
+static const uint8_t EMPTY_TABLE[] = {0x20, 0x3f, 0xe1, 0x1f, REQ_HEAD, 0x84};
+/* An uppercase field name, a stream error (RFC 9113 8.2.1). */
+static const uint8_t UPPER[] = {REQ_HEAD, 0x84, 0x00, 0x01, 'X', 0x01, 'y'};
+
+static void test_request_memo_insert(void) {
+  const uint8_t *p;
+  size_t n;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, INS_A, sizeof INS_A, &p, &n) == 0 && body_is(p, n, 1, "/a"), "insert /a");
+  CHECK(send_block(c, 3, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 3, "/a"),
+        "index 62 is /a");
+  CHECK(send_block(c, 5, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 5, "/a"),
+        "repeat on the same table is /a");
+  /* The same octets after an insert name a different entry. */
+  CHECK(send_block(c, 7, INS_B, sizeof INS_B, &p, &n) == 0 && body_is(p, n, 7, "/b"), "insert /b");
+  CHECK(send_block(c, 9, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 9, "/b"),
+        "after an insert index 62 is /b, not the memo's /a");
+  host_h2_free(c);
+  /* A block that inserts is decoded, and inserts, every time. */
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, INS_A, sizeof INS_A, &p, &n) == 0, "insert /a");
+  CHECK(send_block(c, 3, INS_A, sizeof INS_A, &p, &n) == 0, "insert /a again");
+  CHECK(send_block(c, 5, DYN_PATH2, sizeof DYN_PATH2, &p, &n) == 0 && body_is(p, n, 5, "/a"),
+        "the repeated insert did not reach the table");
+  host_h2_free(c);
+}
+
+static void test_request_memo_evict(void) {
+  const uint8_t *p;
+  size_t n;
+  uint32_t code = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, INS_A, sizeof INS_A, &p, &n) == 0, "insert /a");
+  CHECK(send_block(c, 3, DYN_PATH, sizeof DYN_PATH, &p, &n) == 0 && body_is(p, n, 3, "/a"),
+        "index 62 is /a");
+  /* A size update evicts every entry. Index 62 no longer exists, so
+     the repeated block is a COMPRESSION_ERROR, not the memo's /a. */
+  CHECK(send_block(c, 5, EMPTY_TABLE, sizeof EMPTY_TABLE, &p, &n) == 0 && body_is(p, n, 5, "hello\n"),
+        "size update block served");
+  CHECK(send_block(c, 7, DYN_PATH, sizeof DYN_PATH, &p, &n) < 0, "evicted index accepted");
+  CHECK(p && goaway_code(p, n, &code) && code == 9, "evicted index goaway %u", (unsigned)code);
+  CHECK(!body_is(p, n, 7, "/a"), "evicted index served from the memo");
+  host_h2_free(c);
+}
+
+static void test_request_memo_invalid(void) {
+  const uint8_t *p;
+  size_t n;
+  uint32_t code = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, UPPER, sizeof UPPER, &p, &n) == 0 && rst_code(p, n, 1) == 1,
+        "uppercase name rst %ld", p ? rst_code(p, n, 1) : -2);
+  CHECK(send_block(c, 3, UPPER, sizeof UPPER, &p, &n) == 0 && rst_code(p, n, 3) == 1 &&
+            !headers_on(p, n, 3),
+        "repeated uppercase name rst %ld", p ? rst_code(p, n, 3) : -2);
+  /* A valid block between two invalid ones does not make the second
+     one valid. */
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0 && headers_on(p, n, 5), "valid GET");
+  CHECK(send_block(c, 7, UPPER, sizeof UPPER, &p, &n) == 0 && rst_code(p, n, 7) == 1,
+        "uppercase name after a valid block rst %ld", p ? rst_code(p, n, 7) : -2);
+  host_h2_free(c);
+  /* Index 62 on a fresh table is a decode error every time. */
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  CHECK(send_block(c, 1, DYN_PATH, sizeof DYN_PATH, &p, &n) < 0 && p && goaway_code(p, n, &code) &&
+            code == 9,
+        "index 62 on an empty table goaway %u", (unsigned)code);
+  host_h2_free(c);
+}
+
+static const uint8_t *resp_block(const uint8_t *p, size_t n, uint32_t sid, size_t *bn) {
+  return frame_on(p, n, 1, sid, bn);
+}
+
+static void test_response_memo(void) {
+  const uint8_t *p, *h;
+  size_t n, hn = 0;
+  uint8_t first[256];
+  size_t first_n;
+  char d0[30], d1[30];
+  static const uint8_t len8[] = {0x0f, 0x0d, 0x01, '8'};
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  /* Start right after a second boundary so the next responses share
+     a date. */
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  h = resp_block(p, n, 1, &hn);
+  CHECK(h && contains(h, hn, "text/plain") && contains(h, hn, d1), "first response has literals");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "second");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && !contains(h, hn, "text/plain") && !contains(h, hn, d1) && hn < sizeof first,
+        "second response indexes content-type and date");
+  if (!h || hn >= sizeof first) {
+    host_h2_free(c);
+    return;
+  }
+  memcpy(first, h, hn);
+  first_n = hn;
+  host_h2_test_reset_hits();
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "third");
+  h = resp_block(p, n, 5, &hn);
+  host_date_fill(d0);
+  CHECK(h && memcmp(d0, d1, 29) == 0, "date rolled during the memo check");
+  CHECK(host_h2_test_rs_hits() == 1, "third response was not a memo hit (%u)",
+        host_h2_test_rs_hits());
+  CHECK(h && hn == first_n && memcmp(h, first, hn) == 0, "same inputs, different block");
+  /* Status. */
+  memo_status = 404;
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "404");
+  h = resp_block(p, n, 7, &hn);
+  CHECK(h && hn && h[0] == 0x8d, "404 block starts 0x%02x", h && hn ? h[0] : 0);
+  memo_status = 200;
+  CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "200 again");
+  h = resp_block(p, n, 9, &hn);
+  CHECK(h && hn && h[0] == 0x88, "200 block starts 0x%02x", h && hn ? h[0] : 0);
+  /* Date: with everything else equal, the next second's date must be
+     sent, not the memo's index to the previous one. */
+  CHECK(send_block(c, 21, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "same response again");
+  host_date_fill(d0);
+  do host_date_fill(d1);
+  while (memcmp(d0, d1, 29) == 0);
+  CHECK(send_block(c, 23, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "next second");
+  h = resp_block(p, n, 23, &hn);
+  CHECK(h && contains(h, hn, d1), "new date not sent");
+  /* Content-length: the same response once more, then a longer body. */
+  CHECK(send_block(c, 25, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "same response again");
+  memo_body = "hello!!\n";
+  CHECK(send_block(c, 27, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "length 8");
+  h = resp_block(p, n, 27, &hn);
+  CHECK(h && hn >= sizeof len8, "length 8 block");
+  if (h) {
+    size_t i;
+    int saw = 0;
+    for (i = 0; i + sizeof len8 <= hn; i++)
+      if (memcmp(h + i, len8, sizeof len8) == 0) saw = 1;
+    CHECK(saw, "content-length 8 not encoded");
+  }
+  CHECK(body_is(p, n, 27, "hello!!\n"), "length 8 body");
+  memo_body = "hello\n";
+  host_h2_free(c);
+}
+
+/* SETTINGS_HEADER_TABLE_SIZE 0 empties the encoder table. The next
+   response cannot use the memo's indexes into it. */
+static void test_response_memo_table_size(void) {
+  static const uint8_t zero[] = {0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+  uint8_t b[64];
+  const uint8_t *p, *h;
+  size_t n, hn = 0, len;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "second");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && !contains(h, hn, "text/plain"), "second indexes content-type");
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 4, 0, 0, zero, sizeof zero);
+  CHECK(host_h2_input(c, b, len) == 0, "settings");
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after settings");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && contains(h, hn, "text/plain"), "content-type indexed into an empty table");
+  {
+    size_t i;
+    int dyn = 0;
+    /* A one-octet indexed field 0xbe..0xff names a dynamic entry. */
+    for (i = 0; h && i < hn; i++)
+      if (h[i] >= 0xbe) dyn = 1;
+    CHECK(!dyn, "dynamic index after the table was emptied");
+  }
+  host_h2_free(c);
+}
+
+/* SETTINGS_HEADER_TABLE_SIZE payload, sent as a non-ACK SETTINGS frame. */
+static int send_table_size(HostH2 *c, uint32_t cap) {
+  uint8_t b[32], pl[6];
+  size_t n = 0, len;
+  pl[0] = 0;
+  pl[1] = 1;
+  pl[2] = (uint8_t)(cap >> 24);
+  pl[3] = (uint8_t)(cap >> 16);
+  pl[4] = (uint8_t)(cap >> 8);
+  pl[5] = (uint8_t)cap;
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 4, 0, 0, pl, sizeof pl);
+  return host_h2_input(c, b, len);
+}
+
+/* RFC 7541 §6.3: a Dynamic Table Size Update is 001 plus a 5-bit prefix
+   integer. 0 if one was read into *val, -1 if the next octet is not an
+   update or the integer is truncated. */
+static int take_size_update(const uint8_t *h, size_t hn, size_t *i, uint64_t *val) {
+  uint64_t v, m;
+  if (*i >= hn || (h[*i] & 0xe0) != 0x20) return -1;
+  v = (uint64_t)(h[*i] & 0x1f);
+  (*i)++;
+  if (v < 31) {
+    *val = v;
+    return 0;
+  }
+  m = 1;
+  while (*i < hn) {
+    uint8_t b = h[(*i)++];
+    if (m > (UINT64_MAX - (uint64_t)(b & 0x7f)) / 1) return -1;
+    v += (uint64_t)(b & 0x7f) * m;
+    if (!(b & 0x80)) {
+      *val = v;
+      return 0;
+    }
+    if (m > UINT64_MAX / 128) return -1;
+    m *= 128;
+  }
+  return -1;
+}
+
+/* The peer lowered, then raised, SETTINGS_HEADER_TABLE_SIZE. The next
+   header block must start with a size update for the minimum, then one
+   for the final cap (RFC 7541 §4.2). An unchanged setting, or a later
+   block after the update was sent, must not start with one. A change
+   also invalidates the response memo, so a warmed block is not reused
+   without the update. */
+static void test_encoder_table_size_update(void) {
+  const uint8_t *p, *h;
+  size_t n, hn = 0, i;
+  uint8_t warm[256];
+  size_t warm_n;
+  uint64_t v = 0, v2 = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  CHECK(send_block(c, 1, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "first");
+  CHECK(send_block(c, 3, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "warm");
+  h = resp_block(p, n, 3, &hn);
+  CHECK(h && hn && (h[0] & 0xe0) != 0x20 && hn < sizeof warm, "warm starts with a size update");
+  if (!h || hn >= sizeof warm) {
+    host_h2_free(c);
+    return;
+  }
+  memcpy(warm, h, hn);
+  warm_n = hn;
+
+  /* The same advertised size is not a change. */
+  CHECK(send_table_size(c, 4096) == 0, "settings 4096");
+  CHECK(send_block(c, 5, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after unchanged");
+  h = resp_block(p, n, 5, &hn);
+  CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0, "unchanged settings rewrote the block");
+
+  /* A lower cap: one size update, then the same field octets (256
+     still holds the date and content-type entries). The memo must
+     not send the warmed block as-is. */
+  CHECK(send_table_size(c, 256) == 0, "settings 256");
+  CHECK(send_block(c, 7, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower");
+  h = resp_block(p, n, 7, &hn);
+  i = 0;
+  CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 256, "lower update is %llu",
+        (unsigned long long)v);
+  CHECK(h && take_size_update(h, hn, &i, &v2) < 0, "lower emitted a second update %llu",
+        (unsigned long long)v2);
+  CHECK(h && i < hn && hn - i == warm_n && memcmp(h + i, warm, warm_n) == 0,
+        "lower did not keep the field encoding");
+  CHECK(h && (hn != warm_n || memcmp(h, warm, hn) != 0), "lower reused the memo block");
+
+  /* Once the update has been sent, the next block is the memo again. */
+  CHECK(send_block(c, 9, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower ack");
+  h = resp_block(p, n, 9, &hn);
+  CHECK(h && hn == warm_n && memcmp(h, warm, hn) == 0, "block after the lower update was prefixed");
+
+  /* Lower then raise between two blocks: emit 64, then 4096. */
+  CHECK(send_table_size(c, 64) == 0, "settings 64");
+  CHECK(send_table_size(c, 4096) == 0, "settings 4096 after 64");
+  CHECK(send_block(c, 11, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after lower-then-raise");
+  h = resp_block(p, n, 11, &hn);
+  i = 0;
+  v = v2 = 0;
+  CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 64, "min update is %llu",
+        (unsigned long long)v);
+  CHECK(h && take_size_update(h, hn, &i, &v2) == 0 && v2 == 4096, "final update is %llu",
+        (unsigned long long)v2);
+  CHECK(h && i < hn && (h[i] & 0xe0) != 0x20, "a third size update after min-then-final");
+  CHECK(h && (hn < i || hn - i != warm_n || memcmp(h, warm, warm_n) != 0),
+        "lower-then-raise reused the memo block");
+
+  /* SETTINGS 0 empties the table: a size update of 0, and content-type
+     is a literal again. */
+  CHECK(send_table_size(c, 0) == 0, "settings 0");
+  CHECK(send_block(c, 13, GET_BLOCK, sizeof GET_BLOCK, &p, &n) == 0, "after zero");
+  h = resp_block(p, n, 13, &hn);
+  i = 0;
+  v = 0;
+  CHECK(h && take_size_update(h, hn, &i, &v) == 0 && v == 0, "zero update is %llu",
+        (unsigned long long)v);
+  CHECK(h && contains(h + i, hn - i, "text/plain"), "content-type still indexed after a zero cap");
+  host_h2_free(c);
+}
+
+/* Header block order on the wire. An independent HPACK decoder (RFC
+   7541) reads the server's HEADERS in the order they are written. A
+   block that names a dynamic entry before the block that inserted it,
+   or that skips a pending size update, fails to decode there. */
+
+typedef struct {
+  char n[48];
+  char v[48];
+} TFld;
+
+typedef struct {
+  TFld e[128];
+  int ne;
+  size_t size, cap, limit;
+  int must;
+} TDec;
+
+static const char *const T_STATIC[62][2] = {
+    {"", ""}, {":authority", ""}, {":method", "GET"}, {":method", "POST"}, {":path", "/"},
+    {":path", "/index.html"}, {":scheme", "http"}, {":scheme", "https"}, {":status", "200"},
+    {":status", "204"}, {":status", "206"}, {":status", "304"}, {":status", "400"},
+    {":status", "404"}, {":status", "500"}, {"accept-charset", ""},
+    {"accept-encoding", "gzip, deflate"}, {"accept-language", ""}, {"accept-ranges", ""},
+    {"accept", ""}, {"access-control-allow-origin", ""}, {"age", ""}, {"allow", ""},
+    {"authorization", ""}, {"cache-control", ""}, {"content-disposition", ""},
+    {"content-encoding", ""}, {"content-language", ""}, {"content-length", ""},
+    {"content-location", ""}, {"content-range", ""}, {"content-type", ""}, {"cookie", ""},
+    {"date", ""}, {"etag", ""}, {"expect", ""}, {"expires", ""}, {"from", ""}, {"host", ""},
+    {"if-match", ""}, {"if-modified-since", ""}, {"if-none-match", ""}, {"if-range", ""},
+    {"if-unmodified-since", ""}, {"last-modified", ""}, {"link", ""}, {"location", ""},
+    {"max-forwards", ""}, {"proxy-authenticate", ""}, {"proxy-authorization", ""}, {"range", ""},
+    {"referer", ""}, {"refresh", ""}, {"retry-after", ""}, {"server", ""}, {"set-cookie", ""},
+    {"strict-transport-security", ""}, {"transfer-encoding", ""}, {"user-agent", ""},
+    {"vary", ""}, {"via", ""}, {"www-authenticate", ""}};
+
+static void t_init(TDec *d) {
+  memset(d, 0, sizeof *d);
+  d->cap = d->limit = 4096;
+}
+
+/* The peer's SETTINGS_HEADER_TABLE_SIZE. Lowering it below the table
+   in use obliges the server to open its next block with an update. */
+static void t_setting(TDec *d, size_t limit) {
+  d->limit = limit;
+  if (limit < d->cap) d->must = 1;
+}
+
+static int t_int(const uint8_t *p, size_t n, size_t *i, int bits, uint64_t *out) {
+  uint64_t mask = ((uint64_t)1 << bits) - 1, v, m = 1;
+  if (*i >= n) return -1;
+  v = p[(*i)++] & mask;
+  if (v < mask) {
+    *out = v;
+    return 0;
+  }
+  while (*i < n && m < ((uint64_t)1 << 40)) {
+    uint8_t b = p[(*i)++];
+    v += (uint64_t)(b & 0x7f) * m;
+    if (!(b & 0x80)) {
+      *out = v;
+      return 0;
+    }
+    m <<= 7;
+  }
+  return -1;
+}
+
+/* No Huffman: the server writes raw octets. */
+static int t_str(const uint8_t *p, size_t n, size_t *i, char *dst, size_t cap) {
+  uint64_t len;
+  if (*i >= n || (p[*i] & 0x80)) return -1;
+  if (t_int(p, n, i, 7, &len) < 0 || len >= cap || *i + len > n) return -1;
+  memcpy(dst, p + *i, (size_t)len);
+  dst[len] = 0;
+  *i += (size_t)len;
+  return 0;
+}
+
+static void t_evict(TDec *d, size_t room) {
+  while (d->ne && d->size + room > d->cap) {
+    d->ne--;
+    d->size -= strlen(d->e[d->ne].n) + strlen(d->e[d->ne].v) + 32;
+  }
+}
+
+static void t_add(TDec *d, const TFld *f) {
+  size_t sz = strlen(f->n) + strlen(f->v) + 32;
+  t_evict(d, sz);
+  if (sz > d->cap || d->ne >= 128) return;
+  memmove(d->e + 1, d->e, (size_t)d->ne * sizeof d->e[0]);
+  d->e[0] = *f;
+  d->ne++;
+  d->size += sz;
+}
+
+static int t_lookup(const TDec *d, uint64_t ix, TFld *f) {
+  if (ix >= 1 && ix <= 61) {
+    snprintf(f->n, sizeof f->n, "%s", T_STATIC[ix][0]);
+    snprintf(f->v, sizeof f->v, "%s", T_STATIC[ix][1]);
+    return 0;
+  }
+  if (ix >= 62 && ix - 62 < (uint64_t)d->ne) {
+    *f = d->e[ix - 62];
+    return 0;
+  }
+  return -1;
+}
+
+/* 0 on success. -1: a bad index (a dynamic entry that is not there) or
+   malformed octets. -2: a size update that is late or above the
+   peer's limit. -3: the block did not open with the update the peer's
+   lowered setting requires. */
+static int t_decode(TDec *d, const uint8_t *p, size_t n, TFld *out, int max, int *nout) {
+  size_t i = 0;
+  int nf = 0;
+  int head = 1;
+  *nout = 0;
+  while (i < n) {
+    uint8_t b = p[i];
+    TFld f;
+    uint64_t ix;
+    if (b & 0x80) {
+      if (d->must) return -3;
+      if (t_int(p, n, &i, 7, &ix) < 0 || t_lookup(d, ix, &f) < 0) return -1;
+      head = 0;
+    } else if ((b & 0xe0) == 0x20) {
+      uint64_t cap;
+      if (!head) return -2;
+      if (t_int(p, n, &i, 5, &cap) < 0) return -1;
+      if (cap > d->limit) return -2;
+      d->cap = cap;
+      t_evict(d, 0);
+      d->must = 0;
+      continue;
+    } else {
+      int inc = (b & 0xc0) == 0x40;
+      if (d->must) return -3;
+      if (t_int(p, n, &i, inc ? 6 : 4, &ix) < 0) return -1;
+      if (ix) {
+        if (t_lookup(d, ix, &f) < 0) return -1;
+      } else if (t_str(p, n, &i, f.n, sizeof f.n) < 0) {
+        return -1;
+      }
+      if (t_str(p, n, &i, f.v, sizeof f.v) < 0) return -1;
+      if (inc) t_add(d, &f);
+      head = 0;
+    }
+    if (nf < max) out[nf++] = f;
+  }
+  if (d->must) return -3;
+  *nout = nf;
+  return 0;
+}
+
+static int t_find(const TFld *f, int nf, const char *name, const char *value) {
+  int k;
+  for (k = 0; k < nf; k++)
+    if (strcmp(f[k].n, name) == 0 && (!value || strcmp(f[k].v, value) == 0)) return 1;
+  return 0;
+}
+
+/* Decodes every HEADERS block in p, in the order written, on td.
+   Returns how many decoded to a 200 text/plain response with a date.
+   *bad is the first failure code, 0 if none, and *order the stream ids
+   in wire order. */
+static int wire_blocks(TDec *td, const uint8_t *p, size_t n, int *bad, uint32_t *order, int max_order,
+                       int *nblocks) {
+  static uint8_t blk[8192];
+  size_t i = 0, bl = 0;
+  uint32_t cur = 0;
+  int good = 0;
+  *bad = 0;
+  *nblocks = 0;
+  while (i + 9 <= n) {
+    size_t len = ((size_t)p[i] << 16) | ((size_t)p[i + 1] << 8) | (size_t)p[i + 2];
+    uint8_t ty = p[i + 3], fl = p[i + 4];
+    uint32_t id = (((uint32_t)p[i + 5] << 24) | ((uint32_t)p[i + 6] << 16) |
+                   ((uint32_t)p[i + 7] << 8) | (uint32_t)p[i + 8]) & 0x7fffffffu;
+    if (i + 9 + len > n) break;
+    if (ty == 1 || ty == 9) {
+      if (ty == 1) {
+        bl = 0;
+        cur = id;
+      }
+      if (bl + len <= sizeof blk) {
+        memcpy(blk + bl, p + i + 9, len);
+        bl += len;
+      }
+      if (fl & 0x04) {
+        TFld f[16];
+        int nf = 0;
+        int rc = t_decode(td, blk, bl, f, 16, &nf);
+        if (*nblocks < max_order) order[*nblocks] = cur;
+        (*nblocks)++;
+        if (rc != 0) {
+          if (!*bad) *bad = rc;
+        } else if (t_find(f, nf, ":status", "200") && t_find(f, nf, "content-type", "text/plain") &&
+                   t_find(f, nf, "date", NULL)) {
+          good++;
+        } else if (!*bad) {
+          *bad = -4;
+        }
+      }
+    }
+    i += 9 + len;
+  }
+  return good;
+}
+
+/* Frames for an input: HEADERS (no END_STREAM) on each id, then the
+   id's closing DATA, in the orders given. */
+static size_t put_open(uint8_t *b, size_t cap, uint32_t sid) {
+  return put_frame(b, cap, 1, 0x04, sid, GET_BLOCK, sizeof GET_BLOCK);
+}
+static size_t put_close(uint8_t *b, size_t cap, uint32_t sid) {
+  return put_frame(b, cap, 0, 0x01, sid, NULL, 0);
+}
+
+static int feed_wire(HostH2 *c, TDec *td, const uint8_t *in, size_t in_n, int want, const char *what,
+                     uint32_t *order, int *nblocks) {
+  const uint8_t *p;
+  size_t n = 0;
+  int bad, good;
+  uint32_t dummy[64];
+  int nb = 0;
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  CHECK(host_h2_input(c, in, in_n) == 0, "%s: input", what);
+  p = host_h2_pending(c, &n);
+  good = wire_blocks(td, p ? p : (const uint8_t *)"", p ? n : 0, &bad, order ? order : dummy,
+                     order ? 64 : 64, &nb);
+  if (nblocks) *nblocks = nb;
+  CHECK(nb == want && good == want && bad == 0,
+        "%s: %d blocks, %d decoded in wire order, first failure %d (want %d)", what, nb, good, bad,
+        want);
+  return bad;
+}
+
+/* The case a reviewer raised: stream 1 stays open, stream 3 finishes
+   and inserts date and content-type, then stream 1 finishes and
+   refers to those entries. Stream 1 sits in the lower slot. */
+static void test_header_order(void) {
+  static uint8_t b[8192];
+  size_t n;
+  uint32_t order[64];
+  int nb = 0;
+  int k;
+  TDec td;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  t_init(&td);
+  n = put_open(b, sizeof b, 1);
+  CHECK(host_h2_input(c, b, n) == 0, "open stream 1");
+  n = put_frame(b, sizeof b, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+  n += put_close(b + n, sizeof b - n, 1);
+  feed_wire(c, &td, b, n, 2, "stream 3 then stream 1", order, &nb);
+  /* Stream 1 is in the lower slot, so its block is written first,
+     and the peer must be able to decode it first. */
+  CHECK(nb == 2 && order[0] == 1 && order[1] == 3, "wire order %u %u", (unsigned)order[0],
+        (unsigned)order[1]);
+  host_h2_free(c);
+
+  /* Eight streams open, closed highest id first, in one input. */
+  c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  t_init(&td);
+  n = 0;
+  for (k = 0; k < 8; k++) n += put_open(b + n, sizeof b - n, (uint32_t)(1 + 2 * k));
+  CHECK(host_h2_input(c, b, n) == 0, "open eight");
+  n = 0;
+  for (k = 7; k >= 0; k--) n += put_close(b + n, sizeof b - n, (uint32_t)(1 + 2 * k));
+  feed_wire(c, &td, b, n, 8, "eight streams closed in reverse", order, &nb);
+  for (k = 0; k < 8 && nb == 8; k++)
+    CHECK(order[k] == (uint32_t)(1 + 2 * k), "slot wire order at %d is %u", k, (unsigned)order[k]);
+  /* The next input, in slot order, still decodes on the same table. */
+  n = 0;
+  for (k = 0; k < 8; k++) n += put_open(b + n, sizeof b - n, (uint32_t)(17 + 2 * k));
+  CHECK(host_h2_input(c, b, n) == 0, "open eight more");
+  n = 0;
+  for (k = 0; k < 8; k++) n += put_close(b + n, sizeof b - n, (uint32_t)(17 + 2 * ((k * 3) % 8)));
+  /* Ids 17.. close in the order 0,3,6,1,4,7,2,5. The table is stable
+     now, so these are memo hits and must decode in wire order too. */
+  host_h2_test_reset_hits();
+  feed_wire(c, &td, b, n, 8, "eight more, permuted", NULL, NULL);
+  CHECK(host_h2_test_rs_hits() >= 1, "permuted batch had no memo hit (%u)", host_h2_test_rs_hits());
+  host_h2_free(c);
+}
+
+/* A size update must open the first block on the wire, whichever
+   stream's response was queued first. */
+static void test_header_order_size_update(void) {
+  static uint8_t b[8192];
+  size_t n;
+  uint32_t order[64];
+  int nb = 0;
+  TDec td;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  t_init(&td);
+  /* Warm both sides, then open stream 5 and 7. */
+  n = put_frame(b, sizeof b, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+  feed_wire(c, &td, b, n, 1, "warm", NULL, NULL);
+  n = put_open(b, sizeof b, 5);
+  CHECK(host_h2_input(c, b, n) == 0, "open stream 5");
+  CHECK(send_table_size(c, 256) == 0, "lower the table size");
+  t_setting(&td, 256);
+  n = put_frame(b, sizeof b, 1, 0x05, 7, GET_BLOCK, sizeof GET_BLOCK);
+  n += put_close(b + n, sizeof b - n, 5);
+  feed_wire(c, &td, b, n, 2, "update with reversed close order", order, &nb);
+  CHECK(nb == 2 && order[0] == 5 && order[1] == 7, "update wire order %u %u", (unsigned)order[0],
+        (unsigned)order[1]);
+  host_h2_free(c);
+}
+
+/* A response that was queued and then never sent must not leave the
+   server's table ahead of the peer's. */
+static void test_header_order_reset(void) {
+  static uint8_t b[8192];
+  uint8_t rst[4] = {0, 0, 0, 8};
+  size_t n;
+  TDec td;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_status = 200;
+  memo_body = "hello\n";
+  t_init(&td);
+  /* Stream 1 is asked and cancelled in the same input. */
+  n = put_frame(b, sizeof b, 1, 0x05, 1, GET_BLOCK, sizeof GET_BLOCK);
+  n += put_frame(b + n, sizeof b - n, 3, 0, 1, rst, sizeof rst);
+  {
+    const uint8_t *p;
+    size_t pn = 0;
+    int bad, nb = 0;
+    uint32_t order[8];
+    (void)host_h2_pending(c, &pn);
+    host_h2_consume(c, pn);
+    CHECK(host_h2_input(c, b, n) == 0, "ask and cancel");
+    p = host_h2_pending(c, &pn);
+    /* Whatever was written for stream 1 is read by the peer too. */
+    (void)wire_blocks(&td, p ? p : (const uint8_t *)"", p ? pn : 0, &bad, order, 8, &nb);
+    CHECK(bad == 0, "cancelled stream block failed to decode (%d)", bad);
+  }
+  n = put_frame(b, sizeof b, 1, 0x05, 3, GET_BLOCK, sizeof GET_BLOCK);
+  feed_wire(c, &td, b, n, 1, "next stream after a cancelled one", NULL, NULL);
+  host_h2_free(c);
+}
+
+/* One stream stays open while thousands of later ids pass through the
+   id index, including ids whose home position collides with it. */
+static void test_stream_index(void) {
+  static uint8_t b[65536];
+  static const uint8_t post_hdr[] = {0x83, 0x87, 0x01, 0x09, '1', '2', '7', '.', '0', '.',
+                                     '0', '.', '1', 0x84};
+  const uint8_t *p;
+  size_t n = 0, len;
+  uint32_t sid, i;
+  int served = 0;
+  HostH2 *c = memo_conn();
+  CHECK(c != NULL, "alloc");
+  if (!c) return;
+  memo_body = "hello\n";
+  len = put_frame(b, sizeof b, 1, 0x04, 1, post_hdr, sizeof post_hdr);
+  CHECK(host_h2_input(c, b, len) == 0, "open stream 1");
+  for (sid = 3; sid < 3 + 2 * 9000; sid += 2 * 50) {
+    (void)host_h2_pending(c, &n);
+    host_h2_consume(c, n);
+    len = 0;
+    for (i = 0; i < 50; i++)
+      len += put_frame(b + len, sizeof b - len, 1, 0x05, sid + 2 * i, GET_BLOCK, sizeof GET_BLOCK);
+    CHECK(host_h2_input(c, b, len) == 0, "batch at %u", (unsigned)sid);
+    p = host_h2_pending(c, &n);
+    for (i = 0; p && i < 50; i++) served += headers_on(p, n, sid + 2 * i);
+  }
+  CHECK(served == 9000, "served %d of 9000", served);
+  (void)host_h2_pending(c, &n);
+  host_h2_consume(c, n);
+  len = put_frame(b, sizeof b, 0, 0x01, 1, (const uint8_t *)"x", 1);
+  CHECK(host_h2_input(c, b, len) == 0, "end stream 1");
+  p = host_h2_pending(c, &n);
+  CHECK(p && headers_on(p, n, 1) && rst_code(p, n, 1) < 0, "stream 1 not found after 9000 ids");
+  host_h2_free(c);
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
@@ -397,6 +1188,16 @@ int main(void) {
   test_streams_cap(32);
   test_streams_cap(100);
   test_streams_cap(256);
+  test_request_memo_insert();
+  test_request_memo_evict();
+  test_request_memo_invalid();
+  test_response_memo();
+  test_response_memo_table_size();
+  test_encoder_table_size_update();
+  test_header_order();
+  test_header_order_size_update();
+  test_header_order_reset();
+  test_stream_index();
   if (failures) {
     fprintf(stderr, "%d failed, %lu checks\n", failures, checks);
     return 1;

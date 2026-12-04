@@ -1,6 +1,6 @@
 /* The host against a mock transport. No OpenSSL: the mock stands in
-   for the two ways TLS leaves a socket waiting on the opposite
-   readiness, and the server runs in a forked child.
+   for the ways TLS leaves a socket waiting, and for read-ahead, and
+   the server runs in a forked child.
 
    READ: a read takes the bytes off the socket, keeps them, and
    returns EAGAIN with read_wants_write set; the next read hands
@@ -12,7 +12,21 @@
    WRITE: until the client sends more bytes, a write returns EAGAIN
    with write_wants_read set. A host that arms writable retries at
    once and spins; the mock aborts after 50 such retries. One that
-   arms readable waits, and resumes when the client sends. */
+   arms readable waits, and resumes when the client sends.
+
+   PARTIAL: the first socket read is a partial record (has_pending,
+   not yet decryptable, WANT_READ). pending stays 0. A second socket
+   read completes it. If pending were 1, read_pending would busy-spin
+   and the mock aborts after 50 retries.
+
+   LIE: like READ, but pending reports the buffered ciphertext even
+   during WANT_WRITE, the way SSL_has_pending does after a KeyUpdate.
+   The host must not spin: it skips a slot whose read wants write.
+   The mock aborts after 50 pending-driven retries.
+
+   PLAIN: one socket read decrypts two records. The first short read
+   leaves the rest pending; the host must finish the request without
+   waiting for the socket. */
 
 #include "muro_http.h"
 
@@ -30,7 +44,14 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MODE_READ = 1, MODE_WRITE = 2, STASH = 65536 };
+enum {
+  MODE_READ = 1,
+  MODE_WRITE = 2,
+  MODE_PARTIAL = 4,
+  MODE_PLAIN = 8,
+  MODE_LIE = 16,
+  STASH = 65536
+};
 
 static int mode;
 
@@ -41,9 +62,15 @@ typedef struct Mock {
   size_t st_off;
   int rwr;
   int wwr;
+  int starved; /* last read was WANT_READ on a partial record */
   int released; /* WRITE: the client has sent its release bytes */
   int spins;
+  int read_spins; /* tight EAGAIN reads driven by pending */
 } Mock;
+
+/* Set by m_pending, cleared by m_read. read_pending calls pending and
+   then read; a wait on the socket does not. */
+static int just_pending;
 
 static void *m_open(const MuroHttpTransport *t, int fd) {
   Mock *m = calloc(1, sizeof *m);
@@ -52,29 +79,110 @@ static void *m_open(const MuroHttpTransport *t, int fd) {
   return m;
 }
 
+static ssize_t m_give_stash(Mock *m, uint8_t *dst, size_t cap) {
+  size_t left = m->st_len - m->st_off;
+  if (left > cap) left = cap;
+  memcpy(dst, m->st + m->st_off, left);
+  m->st_off += left;
+  if (m->st_off == m->st_len) {
+    m->st_off = 0;
+    m->st_len = 0;
+  }
+  m->rwr = 0;
+  m->starved = 0;
+  return (ssize_t)left;
+}
+
+static int m_spin(Mock *m) {
+  if (++m->read_spins > 50) {
+    fprintf(stderr, "FAIL pending read retried %d times: the host spins\n", m->read_spins);
+    abort();
+  }
+  errno = EAGAIN;
+  return -1;
+}
+
 static ssize_t m_read(void *conn, uint8_t *dst, size_t cap) {
   Mock *m = conn;
+  int from_pending = just_pending;
   ssize_t n;
+  just_pending = 0;
   if (m->st_off < m->st_len) {
-    size_t left = m->st_len - m->st_off;
-    if (left > cap) left = cap;
-    memcpy(dst, m->st + m->st_off, left);
-    m->st_off += left;
-    m->rwr = 0;
-    return (ssize_t)left;
+    /* Buffered ciphertext that a WANT_WRITE or WANT_READ has not
+       finished cannot be returned. A pending-driven retry is a spin;
+       a retry after the host waited on the socket is not. */
+    if ((m->rwr || m->starved) && from_pending) return m_spin(m);
+    if (m->rwr || m->starved) {
+      if (mode & MODE_PARTIAL) {
+        /* A later socket read completes the record. Fall through. */
+      } else {
+        return m_give_stash(m, dst, cap);
+      }
+    } else {
+      return m_give_stash(m, dst, cap);
+    }
   }
   if (cap > STASH) cap = STASH;
-  if (!(mode & MODE_READ)) return read(m->fd, dst, cap);
-  n = read(m->fd, m->st, cap);
+  if (!(mode & (MODE_READ | MODE_PARTIAL | MODE_PLAIN))) return read(m->fd, dst, cap);
+  if (m->st_off == m->st_len) {
+    m->st_off = 0;
+    m->st_len = 0;
+  }
+  n = read(m->fd, (mode & MODE_PARTIAL) ? m->st + m->st_len : m->st,
+           (mode & MODE_PARTIAL) ? (cap > 64 ? 64 : cap) : cap);
   if (n <= 0) {
     int saved = errno;
-    m->rwr = 0;
+    if ((m->rwr || m->starved) && from_pending && (errno == EAGAIN || errno == EWOULDBLOCK || n == 0))
+      return m_spin(m);
+    if (!(mode & MODE_PARTIAL) || n < 0) {
+      m->rwr = 0;
+      m->starved = 0;
+    }
     errno = saved;
     return n;
   }
-  m->st_len = (size_t)n;
+  if (mode & MODE_PARTIAL) {
+    if (m->st_len + (size_t)n > STASH) {
+      errno = EOVERFLOW;
+      return -1;
+    }
+    m->st_len += (size_t)n;
+  } else {
+    m->st_len = (size_t)n;
+    m->st_off = 0;
+  }
+  if (mode & MODE_PARTIAL) {
+    if (m->starved) {
+      /* Second socket read: the record can be decrypted. */
+      m->st_off = 0;
+      m->starved = 0;
+      m->rwr = 0;
+      return m_give_stash(m, dst, cap);
+    }
+    m->st_off = 0;
+    m->starved = 1;
+    m->rwr = 0;
+    errno = EAGAIN;
+    return -1;
+  }
+  if (mode & MODE_PLAIN) {
+    /* One socket read holds two records: return the first, leave
+       the rest pending. */
+    m->st_off = 0;
+    m->rwr = 0;
+    m->starved = 0;
+    if (m->st_len > 16) {
+      size_t first = 16;
+      memcpy(dst, m->st, first);
+      m->st_off = first;
+      return (ssize_t)first;
+    }
+    return m_give_stash(m, dst, cap);
+  }
+  /* MODE_READ / MODE_LIE: stash and wait for a writable socket. */
   m->st_off = 0;
   m->rwr = 1;
+  m->starved = 0;
   errno = EAGAIN;
   return -1;
 }
@@ -101,11 +209,26 @@ static ssize_t m_write(void *conn, const uint8_t *src, size_t n) {
   return write(m->fd, src, n);
 }
 
-/* Bytes returned in part stay pending, like SSL_pending. The bytes
-   behind a read_wants_write EAGAIN are not decrypted yet: not pending. */
+/* Same contract as tls_pending. Leftover decrypted bytes (SSL_pending)
+   are readable. Ciphertext that has_pending would report is not, once
+   a read has said WANT_READ (starved, a partial record) or WANT_WRITE
+   (MODE_LIE models the pre-fix bug: it still reports that ciphertext). */
 static int m_pending(void *conn) {
   Mock *m = conn;
-  return m->st_off < m->st_len && !m->rwr;
+  int leftover = m->st_off < m->st_len;
+  /* just_pending tracks a true pending result, so a later m_read can
+     tell a tight read_pending retry from a wait (which calls pending
+     only when it is 0, or not at all). */
+  if (leftover && !m->rwr && !m->starved) {
+    just_pending = 1;
+    return 1;
+  }
+  if ((m->starved || m->rwr) && (mode & MODE_LIE) && leftover) {
+    just_pending = 1;
+    return 1;
+  }
+  just_pending = 0;
+  return 0;
 }
 
 static int m_rwr(void *conn) { return ((Mock *)conn)->rwr; }
@@ -425,9 +548,87 @@ static int write_waits_for_read(void) {
   return rc;
 }
 
+/* A partial record: the first write is taken off the socket and is
+   not yet a full TLS record. The host must wait for more socket input,
+   not spin in read_pending. A second write completes the request. */
+static int partial_record(void) {
+  int port;
+  pid_t pid = spawn(MODE_PARTIAL, &port);
+  const char *a = "GET / HTTP/1.1\r\n";
+  const char *b = "Host: t\r\n\r\n";
+  char got[128];
+  Carry cr = {{0}, 0};
+  int fd;
+  double t0;
+  int rc = 0;
+  if (pid < 0) return fail("spawn");
+  fd = dial(port);
+  send_all(fd, a, strlen(a));
+  usleep(100000);
+  t0 = now();
+  send_all(fd, b, strlen(b));
+  if (read_resp(fd, &cr, got, sizeof got, 1.0) < 0 || strcmp(got, "hello\n") != 0)
+    rc = fail("partial record stalled or bad body");
+  else if (now() - t0 > 0.9) rc = fail("partial record waited on the idle deadline");
+  close(fd);
+  if (stop(pid) < 0) rc = fail("server exit (abort means a spin)");
+  return rc;
+}
+
+/* WANT_WRITE with buffered ciphertext that has_pending still reports
+   (MODE_LIE). The host must skip the slot in read_pending; otherwise
+   the mock aborts after 50 tight retries. A writable wake then
+   finishes the request. */
+static int want_write_cipher(void) {
+  int port;
+  pid_t pid = spawn(MODE_READ | MODE_LIE, &port);
+  const char *get = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+  char got[128];
+  Carry cr = {{0}, 0};
+  int fd;
+  double t0;
+  int rc = 0;
+  if (pid < 0) return fail("spawn");
+  fd = dial(port);
+  t0 = now();
+  send_all(fd, get, strlen(get));
+  if (read_resp(fd, &cr, got, sizeof got, 1.0) < 0 || strcmp(got, "hello\n") != 0)
+    rc = fail("want-write cipher stalled or bad body");
+  else if (now() - t0 > 0.9) rc = fail("want-write cipher waited on the idle deadline");
+  close(fd);
+  if (stop(pid) < 0) rc = fail("server exit (abort means a spin)");
+  return rc;
+}
+
+/* Two decrypted records from one socket read. After the short first
+   record the rest stay pending, and the host must finish without
+   waiting for the socket. */
+static int leftover_plain(void) {
+  int port;
+  pid_t pid = spawn(MODE_PLAIN, &port);
+  const char *get = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+  char got[128];
+  Carry cr = {{0}, 0};
+  int fd;
+  double t0;
+  int rc = 0;
+  if (pid < 0) return fail("spawn");
+  fd = dial(port);
+  t0 = now();
+  send_all(fd, get, strlen(get));
+  if (read_resp(fd, &cr, got, sizeof got, 1.0) < 0 || strcmp(got, "hello\n") != 0)
+    rc = fail("leftover plaintext stalled or bad body");
+  else if (now() - t0 > 0.9) rc = fail("leftover plaintext waited on the idle deadline");
+  close(fd);
+  if (stop(pid) < 0) rc = fail("server exit");
+  return rc;
+}
+
 int main(void) {
   signal(SIGPIPE, SIG_IGN);
-  if (streamed(0) || streamed(1) || nested() || write_waits_for_read()) return 1;
+  if (streamed(0) || streamed(1) || nested() || write_waits_for_read() || partial_record() ||
+      want_write_cipher() || leftover_plain())
+    return 1;
   printf("OK\n");
   return 0;
 }
