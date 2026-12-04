@@ -31,9 +31,12 @@ typedef struct H2Ent {
   uint64_t size;
 } H2Ent;
 
+/* gen changes whenever an entry or the size cap changes, so equal gen
+   means the same table. The block memos below key on it. */
 typedef struct H2Dyn {
   H2Ent ent[128];
   uint64_t slots, top, count, used, cap, limit;
+  uint64_t gen;
 } H2Dyn;
 
 typedef struct H2Field {
@@ -41,6 +44,11 @@ typedef struct H2Field {
   uint8_t *value;
   size_t nl, vl;
 } H2Field;
+
+/* A decoded field as offsets into the connection's string buffer. */
+typedef struct H2Span {
+  size_t no, nl, vo, vl;
+} H2Span;
 
 typedef struct H2Stream {
   uint64_t id;
@@ -70,13 +78,19 @@ typedef struct H2Stream {
   size_t resp_block_len, resp_block_off;
   uint8_t *resp_body;
   size_t resp_body_len, resp_body_off;
+  /* Kept when the slot is reused, freed with the connection. fstr
+     holds the decoded names and values fields[] points into. */
+  uint8_t *fstr;
+  size_t fstr_cap;
   /* Last, and never zeroed: only fields[0..nfields) is read. */
   H2Field fields[H2_FIELDS];
 } H2Stream;
 
-/* The part of H2Stream a new or released stream resets. fields is past
-   it: clearing 128 entries per stream cost more than the request. */
-#define H2_STREAM_HEAD offsetof(H2Stream, fields)
+/* The part of H2Stream a new or released stream resets: everything
+   before fstr. fstr is kept for the next stream on the slot, and fields
+   is not cleared: clearing 128 entries per stream cost more than the
+   request. */
+#define H2_STREAM_HEAD offsetof(H2Stream, fstr)
 
 struct HostH2 {
   MuroHttpHandler handler;
@@ -106,6 +120,33 @@ struct HostH2 {
   uint8_t *outb;
   size_t out_len, out_cap;
   size_t skip;
+  /* Decoded strings of the block being decoded. */
+  uint8_t *scr;
+  size_t scr_len, scr_cap;
+  /* Request block memo. The last request block that left the decoder
+     table as it was: its octets, the table gen, and what decode_block
+     produced. The same octets on the same table decode to the same
+     fields, so they are not parsed or checked again. */
+  int rq_ok;
+  uint64_t rq_gen;
+  uint8_t *rq_blk;
+  size_t rq_blk_len, rq_blk_cap;
+  uint8_t *rq_str;
+  size_t rq_str_len, rq_str_cap;
+  H2Span rq_span[H2_FIELDS];
+  int rq_n;
+  uint64_t rq_has_len, rq_length;
+  /* Response block memo. The last response header block that did not
+     insert into the encoder table, with its inputs. */
+  int rs_ok;
+  uint64_t rs_gen;
+  int rs_status;
+  char rs_len[32];
+  char rs_date[30];
+  char *rs_extra;
+  size_t rs_extra_len, rs_extra_cap;
+  uint8_t *rs_blk;
+  size_t rs_blk_len, rs_blk_cap;
 };
 
 static muro__slice S(const uint8_t *p, size_t n) {
@@ -183,6 +224,7 @@ static void dyn_evict(H2Dyn *d) {
   free(d->ent[o].value);
   memset(&d->ent[o], 0, sizeof d->ent[o]);
   d->count--;
+  d->gen++;
 }
 
 /* 0: inserted, or the entry does not fit and the table was only evicted.
@@ -192,6 +234,7 @@ static int dyn_add(H2Dyn *d, const uint8_t *n, size_t nl, const uint8_t *v, size
   uint64_t e = hpack_entryOctets((uint64_t)nl, (uint64_t)vl);
   uint8_t *nn, *vv;
   H2Ent *x;
+  d->gen++;
   if (!d->slots || !hpack_entryFits(e, d->cap)) {
     while (d->count > 0 && (hpack_mustEvict(d->used, e, d->cap) || !d->slots || d->count >= d->slots))
       dyn_evict(d);
@@ -226,6 +269,7 @@ static int dyn_add(H2Dyn *d, const uint8_t *n, size_t nl, const uint8_t *v, size
 }
 
 static void dyn_set_cap(H2Dyn *d, uint64_t cap) {
+  d->gen++;
   d->cap = cap;
   while (d->count > 0 && hpack_overCap(d->used, d->cap)) dyn_evict(d);
 }
@@ -239,105 +283,92 @@ static void dyn_free(H2Dyn *d) {
   memset(d, 0, sizeof *d);
 }
 
-/* 0 copied, -2 the bytes could not be allocated. */
-static int copy_str(uint8_t **out, size_t *out_n, const uint8_t *p, size_t n) {
+/* Append n octets to the block's string buffer at *off. 0 copied, -2
+   the buffer could not grow (or a test hook failed this copy). */
+static int scr_put(HostH2 *c, const uint8_t *p, size_t n, size_t *off) {
 #ifdef MURO_H2_TEST_HOOKS
   if (fail_nth(&h2_fail_copy)) return -2;
 #endif
-  uint8_t *d = dup_bytes(p, n);
-  if (!d) return -2;
-  *out = d;
-  *out_n = n;
+  *off = c->scr_len;
+  if (grow(&c->scr, &c->scr_len, &c->scr_cap, n ? p : NULL, n) < 0) return -2;
   return 0;
 }
 
 /* Huffman octets are already accepted by parseField. huffOctet yields
    the symbols; huffEnd is the padding check. 0 decoded, -1 a Huffman
    or length error, -2 allocation failure. */
-static int dec_str(const uint8_t *b, uint64_t off, uint64_t len, uint64_t huff, uint8_t **out,
-                   size_t *out_n) {
-  uint8_t *p;
+static int dec_str(HostH2 *c, const uint8_t *b, uint64_t off, uint64_t len, uint64_t huff,
+                   size_t *out, size_t *out_n) {
   size_t t = 0;
-  if (!huff) return copy_str(out, out_n, len ? b + off : (const uint8_t *)"", (size_t)len);
+  size_t at;
+  if (!huff) {
+    *out_n = (size_t)len;
+    return scr_put(c, b + off, (size_t)len, out);
+  }
   if (len > (H2_HDR_MAX / 2)) return -1;
 #ifdef MURO_H2_TEST_HOOKS
   if (fail_nth(&h2_fail_copy)) return -2;
 #endif
-  p = malloc((size_t)len * 2 + 1);
-  if (!p) return -2;
+  at = c->scr_len;
+  if (grow(&c->scr, &c->scr_len, &c->scr_cap, NULL, (size_t)len * 2 + 1) < 0) return -2;
   {
+    uint8_t *p = c->scr + at;
     hpack_Hd st = hpack_hdStart();
     uint64_t i;
     for (i = 0; i < len; i++) {
-      uint64_t c;
+      uint64_t k;
       st = hpack_huffOctet(st, b[off + i]);
-      c = hpack_hdCount(st);
-      if (c >= 1) p[t++] = (uint8_t)hpack_hdSym1(st);
-      if (c >= 2) p[t++] = (uint8_t)hpack_hdSym2(st);
+      k = hpack_hdCount(st);
+      if (k >= 1) p[t++] = (uint8_t)hpack_hdSym1(st);
+      if (k >= 2) p[t++] = (uint8_t)hpack_hdSym2(st);
     }
     if (hpack_huffEnd(st) != 0) {
-      free(p);
+      c->scr_len = at;
       return -1;
     }
   }
-  *out = p;
+  c->scr_len = at + t;
+  *out = at;
   *out_n = t;
   return 0;
 }
 
 /* 0 filled, -1 a bad index, -2 a copy could not be allocated. */
-static int take_index(H2Dyn *d, uint64_t idx, uint8_t **n, size_t *nl, uint8_t **v, size_t *vl) {
-  int rc;
+static int take_index(HostH2 *c, uint64_t idx, H2Span *f) {
+  const H2Dyn *d = &c->dec;
+  const uint8_t *np, *vp;
+  size_t nl, vl;
   if (hpack_staticValid(idx)) {
     muro__slice sn = hpack_staticName(idx);
     muro__slice sv = hpack_staticValue(idx);
-    rc = copy_str(n, nl, sn.p, sn.n);
-    if (rc < 0) return rc;
-    rc = copy_str(v, vl, sv.p, sv.n);
-    if (rc < 0) {
-      free(*n);
-      *n = NULL;
-      return rc;
-    }
-    return 0;
-  }
-  if (idx < 62 || !d->slots) return -1;
-  {
-    uint64_t pos = hpack_dynPos(idx);
-    uint64_t slot;
+    np = sn.p;
+    nl = sn.n;
+    vp = sv.p;
+    vl = sv.n;
+  } else {
+    uint64_t pos, slot;
+    if (idx < 62 || !d->slots) return -1;
+    pos = hpack_dynPos(idx);
     if (pos >= d->count) return -1;
     slot = hpack_ringSlot(d->top, pos, d->slots);
-    rc = copy_str(n, nl, d->ent[slot].name, d->ent[slot].nl);
-    if (rc < 0) return rc;
-    rc = copy_str(v, vl, d->ent[slot].value, d->ent[slot].vl);
-    if (rc < 0) {
-      free(*n);
-      *n = NULL;
-      return rc;
-    }
+    np = d->ent[slot].name;
+    nl = d->ent[slot].nl;
+    vp = d->ent[slot].value;
+    vl = d->ent[slot].vl;
   }
+  if (scr_put(c, np, nl, &f->no) < 0) return -2;
+  f->nl = nl;
+  if (scr_put(c, vp, vl, &f->vo) < 0) return -2;
+  f->vl = vl;
   return 0;
 }
 
-static void fields_free(H2Field *f, int n) {
-  int i;
-  for (i = 0; i < n; i++) {
-    free(f[i].name);
-    free(f[i].value);
-  }
-}
-
 static void stream_release(H2Stream *s) {
-  int i;
   free(s->hdr);
   free(s->req_body);
   free(s->h1);
   free(s->resp_block);
   free(s->resp_body);
-  for (i = 0; i < s->nfields; i++) {
-    free(s->fields[i].name);
-    free(s->fields[i].value);
-  }
   memset(s, 0, H2_STREAM_HEAD);
 }
 
@@ -445,6 +476,8 @@ static H2Stream *alloc_stream(HostH2 *c, uint64_t id) {
   if (!s && c->nslots < c->cap) {
     s = malloc(sizeof *s);
     if (!s) return NULL;
+    s->fstr = NULL;
+    s->fstr_cap = 0;
     c->streams[c->nslots++] = s;
   }
   if (!s) {
@@ -673,43 +706,98 @@ static int frag_range(uint64_t flags, const uint8_t *p, uint64_t len, size_t *of
   return 0;
 }
 
+/* Point fields[0..nt) of s at a copy of the strings in str. 0 ok, -1
+   the stream buffer could not grow. */
+static int fields_set(H2Stream *s, const uint8_t *str, size_t str_len, const H2Span *sp, int nt) {
+  int i;
+  size_t used = 0;
+  if (!s->fstr || s->fstr_cap < str_len) {
+    if (grow(&s->fstr, &used, &s->fstr_cap, NULL, str_len ? str_len : 1) < 0) return -1;
+  }
+  if (str_len) memcpy(s->fstr, str, str_len);
+  for (i = 0; i < nt; i++) {
+    s->fields[i].name = s->fstr + sp[i].no;
+    s->fields[i].nl = sp[i].nl;
+    s->fields[i].value = s->fstr + sp[i].vo;
+    s->fields[i].vl = sp[i].vl;
+  }
+  s->nfields = nt;
+  return 0;
+}
+
+/* Remember a request block that did not move the decoder table. A copy
+   that cannot be made only drops the memo. */
+static void rq_store(HostH2 *c, const uint8_t *blk, size_t n, const H2Span *sp, int nt,
+                     uint64_t has_len, uint64_t length) {
+  c->rq_ok = 0;
+  c->rq_blk_len = 0;
+  c->rq_str_len = 0;
+  if (grow(&c->rq_blk, &c->rq_blk_len, &c->rq_blk_cap, blk, n) < 0) return;
+  if (grow(&c->rq_str, &c->rq_str_len, &c->rq_str_cap, c->scr, c->scr_len) < 0) return;
+  memcpy(c->rq_span, sp, (size_t)nt * sizeof sp[0]);
+  c->rq_n = nt;
+  c->rq_has_len = has_len;
+  c->rq_length = length;
+  c->rq_gen = c->dec.gen;
+  c->rq_ok = 1;
+}
+
+static int rq_hit(const HostH2 *c, const uint8_t *blk, size_t n) {
+  return c->rq_ok && c->rq_gen == c->dec.gen && c->rq_blk_len == n &&
+         (n == 0 || memcmp(c->rq_blk, blk, n) == 0);
+}
+
 /* keep is 0 when the block is discarded (reset, refused, or a stream
    error). The dynamic table still moves. A decode failure is a
-   connection error. Semantic checks run only when keep is 1. */
+   connection error. Semantic checks run only when keep is 1.
+
+   A request block with the octets of the memo, on the same decoder
+   table, takes the memo's fields: parseField, the copies, and
+   fieldStep/blockEnd are functions of those octets and that table, so
+   they give the same fields and the same verdict. */
 static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, int trailer, int keep) {
-  H2Field tmp[H2_FIELDS];
+  H2Span tmp[H2_FIELDS];
   int nt = 0;
   uint64_t off = 0;
   uint8_t seen = 0;
+  int same_table = 1;
   h2sem_Hs hs = h2sem_hsInit();
   h2sem_Mode mode =
       trailer ? h2sem_muro__tag_Mode_mTrailer : h2sem_muro__tag_Mode_mRequest;
   muro__slice sl = S(blk, n);
+  if (keep && !trailer && rq_hit(c, blk, n)) {
+    if (fields_set(s, c->rq_str, c->rq_str_len, c->rq_span, c->rq_n) < 0) {
+      goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+      return -1;
+    }
+    s->has_len = c->rq_has_len;
+    s->length = c->rq_length;
+    s->headers_done = 1;
+    return 0;
+  }
+  c->scr_len = 0;
   while (off < n) {
     hpack_Fld f = hpack_parseField(sl, off, c->dec.count, c->dec.limit, seen);
     uint64_t st = hpack_fldSt(f);
     uint64_t rep, idx, next;
-    uint8_t *nm = NULL, *vl = NULL;
-    size_t nl = 0, vl_n = 0;
+    H2Span fs = {0, 0, 0, 0};
     if (st) {
-      fields_free(tmp, nt);
       goaway(c, hpack_h2Code(st));
       return -1;
     }
     rep = hpack_fldRep(f);
     idx = hpack_fldIdx(f);
     if (rep == 2) {
+      same_table = 0;
       dyn_set_cap(&c->dec, idx);
     } else {
       if (keep && nt >= H2_FIELDS) {
-        fields_free(tmp, nt);
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_enhanceYourCalm);
         return -1;
       }
       if (rep == 0 || idx != 0) {
-        int trc = take_index(&c->dec, idx, &nm, &nl, &vl, &vl_n);
+        int trc = take_index(c, idx, &fs);
         if (trc < 0) {
-          fields_free(tmp, nt);
           goaway(c, (uint64_t)(trc == -2 ? h2_muro__tag_ErrCode_internalError
                                          : h2_muro__tag_ErrCode_compressionError));
           return -1;
@@ -717,81 +805,59 @@ static int decode_block(HostH2 *c, H2Stream *s, const uint8_t *blk, size_t n, in
       }
       if (rep != 0) {
         if (idx == 0) {
-          int nrc;
-          free(nm);
-          nm = NULL;
-          nrc = dec_str(blk, hpack_fldNameOff(f), hpack_fldNameLen(f), hpack_fldNameHuff(f), &nm,
-                        &nl);
+          int nrc = dec_str(c, blk, hpack_fldNameOff(f), hpack_fldNameLen(f), hpack_fldNameHuff(f),
+                            &fs.no, &fs.nl);
           if (nrc < 0) {
-            free(vl);
-            fields_free(tmp, nt);
             goaway(c, (uint64_t)(nrc == -2 ? h2_muro__tag_ErrCode_internalError
                                            : h2_muro__tag_ErrCode_compressionError));
             return -1;
           }
         }
-        free(vl);
-        vl = NULL;
         {
-          int vrc = dec_str(blk, hpack_fldValueOff(f), hpack_fldValueLen(f), hpack_fldValueHuff(f),
-                            &vl, &vl_n);
+          int vrc = dec_str(c, blk, hpack_fldValueOff(f), hpack_fldValueLen(f),
+                            hpack_fldValueHuff(f), &fs.vo, &fs.vl);
           if (vrc < 0) {
-            free(nm);
-            fields_free(tmp, nt);
             goaway(c, (uint64_t)(vrc == -2 ? h2_muro__tag_ErrCode_internalError
                                            : h2_muro__tag_ErrCode_compressionError));
             return -1;
           }
         }
-        if (rep == 1 && dyn_add(&c->dec, nm, nl, vl, vl_n) < 0) {
-          free(nm);
-          free(vl);
-          fields_free(tmp, nt);
-          goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
-          return -1;
+        if (rep == 1) {
+          same_table = 0;
+          if (dyn_add(&c->dec, c->scr + fs.no, fs.nl, c->scr + fs.vo, fs.vl) < 0) {
+            goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+            return -1;
+          }
         }
       }
-      if (!keep) {
-        free(nm);
-        free(vl);
-      } else {
-        tmp[nt].name = nm;
-        tmp[nt].value = vl;
-        tmp[nt].nl = nl;
-        tmp[nt].vl = vl_n;
-        nt++;
-        hs = h2sem_fieldStep(mode, hs, S(nm, nl), S(vl, vl_n));
+      if (keep) {
+        tmp[nt++] = fs;
+        hs = h2sem_fieldStep(mode, hs, S(c->scr + fs.no, fs.nl), S(c->scr + fs.vo, fs.vl));
       }
     }
     seen = hpack_seenAfter(seen, f);
     next = hpack_fldNext(f);
     if (next <= off || next > n) {
-      fields_free(tmp, nt);
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_compressionError);
       return -1;
     }
     off = next;
   }
-  if (!keep) {
-    fields_free(tmp, nt);
-    return 0;
-  }
+  if (!keep) return 0;
   hs = h2sem_blockEnd(mode, hs);
   if (h2sem_hsFault(hs)) {
-    fields_free(tmp, nt);
     stream_rst(c, s, h2sem_hsCode(hs));
     return 0;
   }
-  if (trailer) {
-    fields_free(tmp, nt);
-    return 0;
+  if (trailer) return 0;
+  if (fields_set(s, c->scr, c->scr_len, tmp, nt) < 0) {
+    goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
+    return -1;
   }
-  fields_free(s->fields, s->nfields);
-  memcpy(s->fields, tmp, (size_t)nt * sizeof tmp[0]);
-  s->nfields = nt;
   s->has_len = h2sem_hsHasLength(hs);
   s->length = h2sem_hsLength(hs);
   s->headers_done = 1;
+  if (same_table) rq_store(c, blk, n, tmp, nt, s->has_len, s->length);
   return 0;
 }
 
@@ -1081,6 +1147,38 @@ static const uint8_t *out_name(const struct H2OutField *f) {
   return f->np ? f->np : f->name;
 }
 
+/* The response block is a function of the status, the content-length
+   text, the date, the handler's header lines, and the encoder table.
+   A response with the same inputs on the same table reuses the
+   memo's octets; a block that inserted into the table is not kept. */
+static int rs_hit(const HostH2 *c, int status, const char *len_txt, const char *date,
+                  const char *extra, size_t extra_len) {
+  if (!extra) extra_len = 0;
+  return c->rs_ok && c->rs_gen == c->enc.gen && c->rs_status == status &&
+         strcmp(c->rs_len, len_txt) == 0 && memcmp(c->rs_date, date, 29) == 0 &&
+         c->rs_extra_len == extra_len && (extra_len == 0 || memcmp(c->rs_extra, extra, extra_len) == 0);
+}
+
+static void rs_store(HostH2 *c, int status, const char *len_txt, const char *date, const char *extra,
+                     size_t extra_len, const uint8_t *blk, size_t n, const int *insert, int nf) {
+  int k;
+  size_t ln = strlen(len_txt);
+  c->rs_ok = 0;
+  for (k = 0; k < nf; k++)
+    if (insert[k]) return;
+  if (!extra) extra_len = 0;
+  if (ln >= sizeof c->rs_len) return;
+  c->rs_extra_len = 0;
+  c->rs_blk_len = 0;
+  if (grow((uint8_t **)&c->rs_extra, &c->rs_extra_len, &c->rs_extra_cap, extra, extra_len) < 0) return;
+  if (grow(&c->rs_blk, &c->rs_blk_len, &c->rs_blk_cap, blk, n) < 0) return;
+  memcpy(c->rs_len, len_txt, ln + 1);
+  memcpy(c->rs_date, date, 29);
+  c->rs_status = status;
+  c->rs_gen = c->enc.gen;
+  c->rs_ok = 1;
+}
+
 static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int send_len, size_t clen,
                           const uint8_t *body, size_t body_len, const char *extra, size_t extra_len) {
   struct H2OutField fs[48];
@@ -1106,84 +1204,90 @@ static int queue_response(HostH2 *c, H2Stream *s, int status, int no_body, int s
     len_n = snprintf(len_txt, sizeof len_txt, "%zu", clen);
     if (len_n < 0 || (size_t)len_n >= sizeof len_txt) send_len = 0;
   }
-  fs[nf].np = (const uint8_t *)":status";
-  fs[nf].nl = 7;
-  fs[nf].vp = (const uint8_t *)status_txt;
-  fs[nf].vl = 3;
-  fs[nf].add = 0;
-  nf++;
-  while (extra && i < extra_len && !failed) {
-    size_t eol = i, colon = 0, ns, ne, vs, ve, nl;
-    int saw = 0;
-    while (eol + 1 < extra_len && !(extra[eol] == '\r' && extra[eol + 1] == '\n')) eol++;
-    for (colon = i; colon < eol; colon++) {
-      if (extra[colon] == ':') {
-        saw = 1;
-        break;
-      }
-    }
-    if (saw) {
-      ns = i;
-      ne = colon;
-      vs = colon + 1;
-      while (vs < eol && (extra[vs] == ' ' || extra[vs] == '\t')) vs++;
-      ve = eol;
-      nl = ne - ns;
-      if (nl > 0 && nl < sizeof fs[0].name && nf < 48) {
-        for (k = 0; k < (int)nl; k++) {
-          uint8_t ch = (uint8_t)extra[ns + (size_t)k];
-          if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch - 'A' + 'a');
-          fs[nf].name[k] = ch;
-        }
-        if (!skip_extra(fs[nf].name, nl) && !has_crlf((const uint8_t *)extra + vs, ve - vs)) {
-          fs[nf].np = NULL;
-          fs[nf].nl = nl;
-          fs[nf].vp = (const uint8_t *)extra + vs;
-          fs[nf].vl = ve - vs;
-          fs[nf].add = name_is(fs[nf].name, nl, "content-type");
-          nf++;
-        }
-      }
-    }
-    if (eol + 1 >= extra_len) break;
-    i = eol + 2;
-  }
-  if (send_len && len_n > 0 && nf < 48) {
-    fs[nf].np = (const uint8_t *)"content-length";
-    fs[nf].nl = 14;
-    fs[nf].vp = (const uint8_t *)len_txt;
-    fs[nf].vl = (size_t)len_n;
-    fs[nf].add = 0;
-    nf++;
-  }
-  if (nf < 48) {
-    fs[nf].np = (const uint8_t *)"date";
-    fs[nf].nl = 4;
-    fs[nf].vp = (const uint8_t *)date;
-    fs[nf].vl = 29;
-    fs[nf].add = 0;
-    nf++;
+  if (rs_hit(c, status, send_len ? len_txt : "", date, extra, extra_len)) {
+    memcpy(final, c->rs_blk, c->rs_blk_len);
+    fu = c->rs_blk_len;
   } else {
-    failed = 1;
-  }
-  if (!failed) {
-    for (k = 0; k < nf; k++) {
-      hs = h2sem_fieldStep(h2sem_muro__tag_Mode_mResponse, hs, S(out_name(&fs[k]), fs[k].nl),
-                           S(fs[k].vp, fs[k].vl));
-    }
-    hs = h2sem_blockEnd(h2sem_muro__tag_Mode_mResponse, hs);
-    if (h2sem_hsFault(hs)) failed = 1;
-  }
-  if (!failed) {
-    for (k = 0; k < nf; k++) {
-      int er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
-                         fs[k].add);
-      if (er < 0) {
-        failed = 1;
-        break;
+    fs[nf].np = (const uint8_t *)":status";
+    fs[nf].nl = 7;
+    fs[nf].vp = (const uint8_t *)status_txt;
+    fs[nf].vl = 3;
+    fs[nf].add = 0;
+    nf++;
+    while (extra && i < extra_len && !failed) {
+      size_t eol = i, colon = 0, ns, ne, vs, ve, nl;
+      int saw = 0;
+      while (eol + 1 < extra_len && !(extra[eol] == '\r' && extra[eol + 1] == '\n')) eol++;
+      for (colon = i; colon < eol; colon++) {
+        if (extra[colon] == ':') {
+          saw = 1;
+          break;
+        }
       }
-      insert[k] = er == 1;
+      if (saw) {
+        ns = i;
+        ne = colon;
+        vs = colon + 1;
+        while (vs < eol && (extra[vs] == ' ' || extra[vs] == '\t')) vs++;
+        ve = eol;
+        nl = ne - ns;
+        if (nl > 0 && nl < sizeof fs[0].name && nf < 48) {
+          for (k = 0; k < (int)nl; k++) {
+            uint8_t ch = (uint8_t)extra[ns + (size_t)k];
+            if (ch >= 'A' && ch <= 'Z') ch = (uint8_t)(ch - 'A' + 'a');
+            fs[nf].name[k] = ch;
+          }
+          if (!skip_extra(fs[nf].name, nl) && !has_crlf((const uint8_t *)extra + vs, ve - vs)) {
+            fs[nf].np = NULL;
+            fs[nf].nl = nl;
+            fs[nf].vp = (const uint8_t *)extra + vs;
+            fs[nf].vl = ve - vs;
+            fs[nf].add = name_is(fs[nf].name, nl, "content-type");
+            nf++;
+          }
+        }
+      }
+      if (eol + 1 >= extra_len) break;
+      i = eol + 2;
     }
+    if (send_len && len_n > 0 && nf < 48) {
+      fs[nf].np = (const uint8_t *)"content-length";
+      fs[nf].nl = 14;
+      fs[nf].vp = (const uint8_t *)len_txt;
+      fs[nf].vl = (size_t)len_n;
+      fs[nf].add = 0;
+      nf++;
+    }
+    if (nf < 48) {
+      fs[nf].np = (const uint8_t *)"date";
+      fs[nf].nl = 4;
+      fs[nf].vp = (const uint8_t *)date;
+      fs[nf].vl = 29;
+      fs[nf].add = 0;
+      nf++;
+    } else {
+      failed = 1;
+    }
+    if (!failed) {
+      for (k = 0; k < nf; k++) {
+        hs = h2sem_fieldStep(h2sem_muro__tag_Mode_mResponse, hs, S(out_name(&fs[k]), fs[k].nl),
+                             S(fs[k].vp, fs[k].vl));
+      }
+      hs = h2sem_blockEnd(h2sem_muro__tag_Mode_mResponse, hs);
+      if (h2sem_hsFault(hs)) failed = 1;
+    }
+    if (!failed) {
+      for (k = 0; k < nf; k++) {
+        int er = enc_field(c, final, sizeof final, &fu, out_name(&fs[k]), fs[k].nl, fs[k].vp, fs[k].vl,
+                           fs[k].add);
+        if (er < 0) {
+          failed = 1;
+          break;
+        }
+        insert[k] = er == 1;
+      }
+    }
+    if (!failed) rs_store(c, status, send_len ? len_txt : "", date, extra, extra_len, final, fu, insert, nf);
   }
   if (failed) {
     fu = 0;
@@ -1825,6 +1929,7 @@ void host_h2_free(HostH2 *c) {
   if (!c) return;
   for (i = 0; i < c->nslots; i++) {
     if (c->streams[i]->used) stream_release(c->streams[i]);
+    free(c->streams[i]->fstr);
     free(c->streams[i]);
   }
   free(c->streams);
@@ -1832,6 +1937,11 @@ void host_h2_free(HostH2 *c) {
   dyn_free(&c->enc);
   free(c->inb);
   free(c->outb);
+  free(c->scr);
+  free(c->rq_blk);
+  free(c->rq_str);
+  free(c->rs_extra);
+  free(c->rs_blk);
   free(c);
 }
 
