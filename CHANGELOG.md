@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `examples/json` also serves `GET /baseline2?a=&b=`. The body is the
+  decimal sum of `a` and `b` as `text/plain`, with no trailing
+  newline. `a` and `b` use the same integer rules as `m`. The query
+  must contain exactly one of each. A missing or malformed parameter,
+  any other key, a duplicate, an empty pair, or a sum that does not
+  fit in 64 bits is 400 `bad\n`. Any other method is 405 `method\n`.
+
 - `examples/json` serves `GET /json/{count}?m={multiplier}` as
   `c/muro-json` and `c/muro-json-tls`. The 50-item dataset is loaded
   at startup from `/data/dataset.json`, or from `--dataset` /
