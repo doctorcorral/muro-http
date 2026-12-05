@@ -3713,6 +3713,34 @@ static int cont_cases(void) {
   }
   box_free(&b);
 
+  /* A hard write failure on the interim after the peer closed. The
+     image is a write, so the step closes, and neither the book nor the
+     host hands the interim out again from a closed step. */
+  if (open_acc(&b, 10, 1000, 0) < 0) return -1;
+  st = http_step_readSt();
+  if (park_cont_case(&b, &st, CONT, &seen, "cont-peer-fail-owed") < 0 ||
+      feed_kept(&b, &st, MURO_STEP_PEER_CLOSED, CONT, 0, &o, &bk, "cont-peer-fail-peer") < 0 ||
+      check_interim(&o, bk, &b, 8, 0, 1, 0, MURO_STEP_PH_WRITE, slice_hend(CONT), slice_te(CONT), slice_sawCL(CONT), slice_cl(CONT), "cont-peer-fail-peer") < 0) {
+    box_free(&b);
+    return -1;
+  }
+  seen = o;
+  st = http_step_take(bk);
+  if (step_both(&b, &st, MURO_STEP_WRITE_FAILED, NULL, 0, (uint64_t)seen.len, &o, &bk,
+                "cont-peer-fail") < 0 ||
+      check_shape(DEC_QUIET, &o, bk, &b, 0, NULL, 0, 0, 0, 0, 0, 0, 0, "cont-peer-fail") < 0) {
+    box_free(&b);
+    return -1;
+  }
+  st = http_step_take(bk);
+  if (step_both(&b, &st, MURO_STEP_WRITE_FAILED, NULL, 0, 0, &o, &bk, "cont-peer-fail-again") < 0 ||
+      (o.bytes && o.len) || (o.status && o.status_len) ||
+      phase_is(&b, MURO_STEP_PH_CLOSED, "cont-peer-fail-again") < 0) {
+    box_free(&b);
+    return fail("cont-peer-fail-again");
+  }
+  box_free(&b);
+
   if (open_acc(&b, 10, 1000, 0) < 0) return -1;
   st = http_step_readSt();
   if (park_cont_case(&b, &st, CONT, &seen, "cont-accept-owed") < 0 ||
