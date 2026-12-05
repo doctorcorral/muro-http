@@ -1,6 +1,6 @@
 # Examples
 
-The hello, stream, JSON, and challenge servers on `c/muro_http.h`.
+The hello, stream, JSON, challenge, and static servers on `c/muro_http.h`.
 These sections used to live in the root README.
 
 ## The challenge example
@@ -320,4 +320,213 @@ connection ends. On a half-close the peer chooses a piece or a bare
 FIN. A piece is answered and the connection ends, so this end does
 not read again. Conforms and meets in the book check keep, close,
 timeout, a bad request, half-close, bare FIN, and a chunk.
+
+## The static example
+
+`examples/static/static.c` serves files for `GET` and `HEAD /static/<name>`.
+`make` builds `c/muro-static` and `c/muro-static-tls`. The directory is
+`--static-dir`, then `MURO_HTTP_STATIC_DIR`, then `/data/static`. The
+process opens that directory once at startup and exits 2 if the open
+fails. `--http1-only` on the TLS binary advertises ALPN `http/1.1`
+only. On the plain binary the flag does nothing. The other flags are
+the usual host flags (`--bind`, `--port`, `--tls-cert`, `--tls-key`,
+and the rest of `--help`).
+
+The plain server is HTTP/1.1. HTTP/2 is only the TLS server, and only
+when ALPN selects `h2`. A cleartext connection preface is not HTTP/2.
+
+HttpArena `static-tls` (HTTP/1.1, port 8081, ALPN `http/1.1`):
+
+```sh
+./c/muro-static-tls --port 8081 --http1-only \
+  --tls-cert /certs/server.crt --tls-key /certs/server.key \
+  --static-dir /data/static
+```
+
+HttpArena `static-h2` (HTTP/2 over TLS, port 8443) is the same binary
+without `--http1-only`.
+
+| Status | When |
+| --- | --- |
+| 200 | GET or HEAD of a regular file, or a range the server ignores |
+| 204 | OPTIONS for a well-formed `/static/<name>`, including a missing name |
+| 206 | one satisfiable `bytes` range |
+| 304 | `If-None-Match` or `If-Modified-Since` matches |
+| 400 | bad percent-encoding, a NUL, or a path that does not fit |
+| 404 | missing, unsafe, a directory, not a regular file, unreadable, a dotfile segment, or a direct `.br` or `.gz` name |
+| 405 | any other method on a well-formed name. Body `method\n`. `Allow: GET, HEAD, OPTIONS` |
+| 406 | identity is forbidden and no acceptable precompressed sibling exists |
+| 412 | `If-Match` or `If-Unmodified-Since` fails |
+| 416 | a well-formed range that is not satisfiable. Body `range not satisfiable\n` |
+| 503 | the 1024 pull slots are all in use. Body `busy\n` |
+
+Path checks run before the method table, so `POST /static/../x` is 404
+and `POST /static/%` is 400. A 4xx or 5xx response closes the
+connection. `OPTIONS` does not open the file, so a 204 does not reveal
+whether the name exists. `/static` and `/static/` are 404 for every
+method, including OPTIONS. Nothing lists a directory.
+
+On HTTP/1.1 a 204 and a 304 carry `Content-Length: 0` and no body,
+because the response book always writes `Content-Length`. HTTP/2 sends
+no content-length and no DATA for those two statuses. Error bodies are
+`bad request\n`, `not found\n`, `method\n`, `not acceptable\n`,
+`precondition failed\n`, `range not satisfiable\n`, and `busy\n`, with
+`Content-Type: text/plain; charset=utf-8`. A rare header-build failure
+is 500 with body `busy\n`.
+
+`Content-Type` comes from the extension of the requested name, not
+from a symlink target. The comparison is case-insensitive. `js` is
+`text/javascript`. HttpArena's HTTP/2 note shows
+`application/javascript`; that profile accepts either. Every response
+also sends `X-Content-Type-Options: nosniff`.
+
+| Extension | Content-Type |
+| --- | --- |
+| css | text/css |
+| js | text/javascript |
+| html, htm | text/html; charset=utf-8 |
+| json, map | application/json |
+| svg | image/svg+xml |
+| webp | image/webp |
+| woff2 | font/woff2 |
+| png | image/png |
+| jpg, jpeg | image/jpeg |
+| gif | image/gif |
+| ico | image/x-icon |
+| txt | text/plain; charset=utf-8 |
+| xml | application/xml |
+| woff | font/woff |
+| wasm | application/wasm |
+| pdf | application/pdf |
+| other | application/octet-stream |
+
+`Content-Length` is the size of the file that is actually sent. A
+precompressed response uses the sibling's size and adds
+`Content-Encoding: br` or `Content-Encoding: gzip`. `Vary:
+Accept-Encoding` is sent whenever a `.br` or `.gz` sibling of the
+original exists, including when the bytes are the original.
+`Last-Modified` is an IMF-fixdate from the served file's mtime, in
+whole seconds (the sibling's mtime when a sibling is sent). The
+strong ETag is `"<16 hex>-<hex size>-<16 hex>"`, and a variant adds
+`-br` or `-gz` before the closing quote. The first field is a fixed
+splitmix64 mix of the device and inode, so the raw inode is not on
+the wire. The other two fields are the size and the mtime in
+nanoseconds. Identity, br, and gzip tags differ. `Accept-Ranges:
+bytes` is sent on 200, 206, and an identity 304. It is not sent for
+an encoded body.
+
+`Accept-Encoding` is one field, parsed as a token list with q-values
+(RFC 9110 section 12.5.3). `q=0` is not acceptable. `*` and `identity`
+are handled. Tokens are case-insensitive. An explicit coding beats
+`*`. The highest q wins, and a tie prefers br, then gzip, then the
+original. Unlisted identity has implicit q=1 unless `*` supplies a
+q, so `br;q=0.8, gzip;q=0.8` is the original. A malformed field is
+ignored and the original is served.
+With no `Accept-Encoding` header the original is served even if a
+sibling exists. If identity is forbidden (`identity;q=0` or `*;q=0`)
+and no acceptable sibling exists, the status is 406. The bytes are
+the sibling file on disk. This server does not compress.
+
+A `.br` or `.gz` file is only a variant of the name without that
+suffix. `GET /static/app.js.br` and `GET /static/app.js.gz` are 404,
+so a client cannot fetch the sibling under a mismatched type or
+encode it twice. The five font and webp names in the HttpArena set
+have no siblings. They are always the original, and they have no
+`Vary` and no `Content-Encoding`.
+
+The path is split on `/`, and each segment is percent-decoded once
+(RFC 3986). `%`, `%4`, and `%zz` are 400. `%00` and a raw NUL are
+400. After decoding, a segment that is empty, `.`, or `..`, that
+starts with `.`, or that contains `/`, `\`, or NUL is 404. This is
+decided before any filesystem call. `%252e%252e` decodes to the
+literal name `%2e%2e` and is not `..`. A raw path longer than 8192
+bytes, a decoded path that does not fit in 4096 bytes, or a segment
+longer than 255 bytes is 400 and is not truncated into a different
+name. The host still answers 414 or 431 when the request line passes
+its own cap (16384). The query string is not part of the lookup.
+
+On Linux the file is opened with `openat2` and `RESOLVE_BENEATH |
+RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`, relative to the startup
+directory fd. A symlink whose target stays inside the tree and on
+the same filesystem is followed. A symlink that leaves the tree, or
+a path that crosses a mount point, is rejected, so a bind mount
+planted under the directory is not served. Files must live on the
+same filesystem as the static directory itself. If `openat2` returns
+`ENOSYS` or `ENOTSUP`, or `MURO_HTTP_STATIC_OPENAT2` is `0`, each
+component is opened with `openat` and `O_NOFOLLOW`, which rejects
+every symlink. The fd is `fstat`ed. Only a regular
+file is served. A directory, a FIFO, a device, or any other node is
+404. The open uses `O_RDONLY`, `O_CLOEXEC`, `O_NONBLOCK`, and
+`O_NOCTTY`, so a FIFO cannot stall the worker. `EACCES` is 404, the
+same as a missing file, so the status does not say that the name
+exists. The size and the body come from that fd, not from a path
+stat.
+
+A request that carries a `Range` header is always the original file,
+including a range that is malformed or that `If-Range` rejects.
+`Accept-Encoding` does not choose a sibling for that request, and a
+forbidden identity does not become 406, because the offsets name the
+original representation. `Vary` is still sent when a sibling exists.
+One range is `bytes=a-b`, `bytes=a-`, or `bytes=-n`. A last byte past
+the end is clamped. `bytes=5-3` is ignored. Several ranges
+(`bytes=0-1,5-6`) are ignored and the whole file is 200. There is no
+multipart body. A unit other than `bytes` is ignored. An
+unsatisfiable range is 416 with `Content-Range: bytes */<len>`. A
+zero-length file is 200 with an empty body. Any well-formed range on
+it is 416, including `bytes=0-` and a suffix, because a 206 of zero
+bytes has no valid byte span. `HEAD` with a range sends the same
+206 or 416 headers and no body.
+
+`If-None-Match` uses weak comparison for GET and HEAD, so `W/"tag"`
+matches `"tag"`. It is checked before `If-Modified-Since`, and a
+field that is present and does not match still suppresses
+`If-Modified-Since`. A match is 304 with the validators, `Vary` when
+a sibling exists, and no body. That 304 is chosen before the range
+is parsed, so it is not turned into 416. `If-Match` and `If-Range`
+use strong comparison, so a weak tag does not match. `*` matches
+only when it is the only list member. A malformed list is ignored
+(`If-None-Match` does not 304, `If-Match` does not 412).
+`If-Modified-Since` ignores a malformed date and a date later than
+the current time. The comparison is in whole seconds, and a file
+mtime at or before that second is 304. `If-Match` failure is 412.
+`If-Unmodified-Since` applies only when `If-Match` is absent. A
+malformed date is ignored. A future date is not special for
+`If-Unmodified-Since`: a file mtime after that date is 412.
+`If-Range` must be the strong ETag or the `Last-Modified` second, or
+the range is ignored and the whole original is sent.
+
+The handler opens the file once, takes the length from `fstat` on
+that fd, and streams with `pread` through `pull`. It does not read
+the file into its own buffer, and it does not keep a cache of bytes.
+Replacing or deleting a file is visible on the next request,
+including on a keep-alive connection. `pull_end` closes the fd when
+the host drops the pull, including a client that goes away mid-body.
+A `pread` that returns no bytes while some of the announced length
+is still unread returns -1, and the host closes instead of padding.
+`HEAD` closes the real fd in the handler. HTTP/1.1 does not call
+`pull` for `HEAD`. HTTP/2 pulls until it sees 0 and uses that count
+as the content-length, then sends no DATA, so `HEAD` supplies that
+many zero bytes from a counter.
+
+HTTP/1.1 writes each pull window as the socket accepts it. HTTP/2
+copies the whole pull into memory, up to `max_body` (default
+8388608), before the first DATA frame. A static file larger than
+that cap is reset on HTTP/2. The example does not change the cap.
+A shrink while HTTP/2 is still copying the pull resets the stream,
+because the handler does not set `owe_status`. A shrink after that
+copy does not change the buffered body. On HTTP/1.1 the headers are
+already written, so a shrink closes the connection after a short
+body. TLS writes go through OpenSSL, including a partial
+`WANT_WRITE`. There is no kernel `sendfile` and no kTLS.
+
+The host write buffer is 69632 bytes. The receive buffer is 65536.
+The request-line cap is 16384. The pull pool is 1024. One worker is
+the default. The directory fd is inherited across workers and is not
+closed.
+
+This server does not compress on the fly, does not emit a multipart
+range, does not list directories, does not use kTLS, does not cache
+file bytes, and does not use `sendfile`. `c/test_static.c` checks
+percent-decoding, path checks, `Accept-Encoding`, ranges, HTTP-date,
+and ETag matching. `c/test_static.py` drives both binaries.
 

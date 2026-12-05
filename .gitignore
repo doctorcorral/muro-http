@@ -61,3 +61,8 @@ fuzz/work/
 c/autobahn-out/
 c/test_ws
 c/muro-ws-echo
+c/test_static
+c/muro-static
+c/muro-static-tls
+c/test_pull_end
+c/test_pull_end_ref

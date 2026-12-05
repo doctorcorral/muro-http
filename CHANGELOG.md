@@ -31,6 +31,19 @@
   any other key, a duplicate, an empty pair, or a sum that does not
   fit in 64 bits is 400 `bad\n`. Any other method is 405 `method\n`.
 
+- `examples/static/static.c` serves `GET` and `HEAD /static/<name>`
+  as `c/muro-static` (plain HTTP/1.1) and `c/muro-static-tls`
+  (HTTP/1.1 and HTTP/2 over TLS). The directory is `--static-dir`,
+  then `MURO_HTTP_STATIC_DIR`, then `/data/static`. A `.br` or `.gz`
+  sibling is chosen from `Accept-Encoding` and sent with the
+  original `Content-Type`. A `Range` is always the original file.
+  The body is `pread` through `pull`. `MuroHttpResponse.pull_end`
+  runs once when the host drops a pull, which is how the file
+  descriptor is closed if the client goes away mid-body. There is
+  no `sendfile` and no on-the-fly compression. `Accept-Encoding`
+  chooses among br, gzip, and identity by q-value, including an
+  implicit q=1 for unlisted identity. Linux `openat2` also sets
+  `RESOLVE_NO_XDEV`.
 - Optional gzip for a buffered handler response. `--gzip` and
   `MURO_HTTP_GZIP` (default off; the environment value is `0` or
   `1`), `--gzip-min-bytes` and `MURO_HTTP_GZIP_MIN_BYTES` (default
