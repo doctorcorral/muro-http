@@ -12,15 +12,18 @@ timeout, the connection cap (1 through 1024 per worker), a log-name
 prefix, and a worker count (1 through 64, default 1).
 It does not carry a database path or a JWT key.
 `muro_http_config_init` sets port 8080, 5000 ms, 128 connections,
-a max body of 8388608, a drain of 1000 ms, 1 worker, and an HTTP/2
-concurrent stream limit of 100.
+a max body of 8388608, a drain of 1000 ms, 1 worker, an HTTP/2
+concurrent stream limit of 100, gzip off, a gzip minimum of 256
+bytes, and zlib level 1.
 `muro_http_config_env` reads `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 `MURO_HTTP_IDLE_MS`, `MURO_HTTP_MAX_CONNECTIONS`,
 `MURO_HTTP_MAX_BODY`, `MURO_HTTP_DRAIN_MS`, `MURO_HTTP_WORKERS`,
-`MURO_HTTP_H2_MAX_STREAMS`, and `MURO_HTTP_WAIT`.
+`MURO_HTTP_H2_MAX_STREAMS`, `MURO_HTTP_WAIT`, `MURO_HTTP_GZIP`,
+`MURO_HTTP_GZIP_MIN_BYTES`, and `MURO_HTTP_GZIP_LEVEL`.
 `muro_http_config_arg` consumes `--bind`, `--port`, `--idle-ms`,
 `--max-connections`, `--max-body`, `--drain-ms`, `--workers`,
-`--h2-max-streams`, `--wait`, and `--help`. A
+`--h2-max-streams`, `--wait`, `--gzip`, `--gzip-min-bytes`,
+`--gzip-level`, and `--help`. A
 bind host longer than 15 characters, or one `inet_pton` rejects,
 makes `muro_http_serve` return -2. A connection cap outside
 1..1024, a worker count outside 1..64, more than one worker on
@@ -436,7 +439,8 @@ OpenSSL. The handler is the same `MuroHttpHandler`: the host builds
 an HTTP/1.1 request image (`METHOD path HTTP/1.1`, `Host` from
 `:authority` when the block has no `host`, other regular fields,
 body in `req->body`) and copies the response out before
-`muro_http_reset`. `HEAD`, 204, and 304 send no `DATA`. A handler
+`muro_http_reset`. When gzip is enabled, that buffered response is
+rewritten first, the same way as HTTP/1.1. `HEAD`, 204, and 304 send no `DATA`. A handler
 `close_after` does not close the HTTP/2 connection.
 
 The server's first flight is a non-ACK `SETTINGS` (header table
@@ -491,6 +495,107 @@ cases and all 147 strict cases. The target is not part of
 `make c-check`, because it needs h2spec on `PATH` (or `H2SPEC`) and
 the openssl CLI. `H2SPEC_TIMEOUT` sets the per-case timeout in
 seconds (default 2).
+
+## Response gzip
+
+Gzip is a host feature on any handler's buffered response. It is
+off unless `--gzip` or `MURO_HTTP_GZIP=1`. `MURO_HTTP_GZIP` is only
+`0` or `1`. `--gzip-min-bytes` (`MURO_HTTP_GZIP_MIN_BYTES`, default
+256) is the smallest body. `--gzip-level` (`MURO_HTTP_GZIP_LEVEL`,
+default 1) is the zlib level, 1 through 9. A bad value fails config
+parsing. A server that does not enable gzip does not compress and
+does not add `Vary`.
+
+The rewrite runs after the handler returns and before framing. The
+books still choose the status line, `Date`, `Connection`, and
+`Content-Length`. `Content-Length` is the compressed size because
+the host writes it from the body length. `Content-Type` is left as
+the handler set it.
+
+Compression happens only when every condition holds:
+
+- gzip is enabled in the config
+- the method is not `HEAD`
+- the status can carry a body (not 1xx, 204, 205, 206, 304, or 416)
+- the handler did not set `pull`, so the body is not streamed or chunked
+- the handler header block has no `Content-Encoding` and no `Content-Range`
+- `Cache-Control` has no `no-transform` token (comma list, case-insensitive)
+- the body is at least the configured minimum
+- the uncompressed response fits in the HTTP/1.1 send buffer (69632 bytes, status line and headers included). A body that does not fit is sent on the existing too-big path, uncompressed. HTTP/2 still refuses a body above 8 MiB
+- `Content-Type`, taken before `;` and compared without regard to case, is `text/*` except `text/event-stream`, `application/json`, `application/javascript`, `application/xml`, `application/xhtml+xml`, `image/svg+xml`, or any type whose structured-syntax suffix is `+json` or `+xml`. No `Content-Type`, `text/event-stream`, or any other type, is not compressed
+- the client accepts `gzip` or its alias `x-gzip`
+- the gzip result is strictly smaller than the original, and the compressed response still fits
+
+The host then adds `Content-Encoding: gzip`. Other handler headers
+stay. A strong `ETag` (the value starts with `"`) is rewritten to
+the weak form `W/"..."`. A weak `ETag` (`W/`, case-sensitive) stays.
+The `ETag` changes only when the body bytes change.
+
+`Vary: Accept-Encoding` is also sent when the response was eligible
+but was not compressed: the client sent no `Accept-Encoding`, did
+not list gzip, or sent `q=0`, or the compressed bytes were not
+smaller, or the compressed frame would not fit. Eligible means gzip
+is on, the body is buffered, the status can carry a body, the type
+is compressible, the body is at least the minimum, there is no
+`Content-Encoding` or `Content-Range`, there is no `no-transform`,
+and (unless the method is `HEAD`) the uncompressed response fits.
+If the handler already sent `Vary`, the host appends
+`, Accept-Encoding` unless some `Vary` token is `Accept-Encoding`
+or `*`. An empty `Vary` value (`Vary:` or `Vary:` with only spaces)
+becomes `Vary: Accept-Encoding`, not `Vary: , Accept-Encoding`.
+Ineligible responses (a tiny body, a non-compressible type,
+204, 304, a pull, `no-transform`, an existing coding) do not gain
+this `Vary`. `HEAD` of an eligible response gets that `Vary` and
+the same uncompressed headers as a non-gzip server, including no
+`Content-Encoding`. `HEAD` is not compressed.
+
+`identity;q=0` or `*;q=0`, with no acceptable gzip, is not turned
+into 406. The host sends the identity body.
+
+`Accept-Encoding` lines are combined. Tokens match without regard
+to case. `*` selects gzip only when gzip is not listed itself, so
+`gzip;q=0, *` does not compress and `*;q=0, gzip` does. A qvalue of
+0 is not acceptable. A qvalue is `0`, `0.`, `0` plus up to three
+fraction digits, `1`, `1.`, or `1.000`. The parameter name `q` is
+case-insensitive. Whitespace is allowed around `;` and around `=`
+(`gzip ; q = 0.8`). RFC 9110 writes the weight as `q=` with no
+space inside that token, so this parser is looser there. An invalid
+qvalue, a second `q` on the same member (`gzip;q=0.5;q=0.8`), an
+empty list, or a malformed token drops that member and does not
+count it as an explicit gzip, so a later `*` can still match. Two
+`q` parameters are not last-wins. Parameters other than `q` are
+ignored. No header means do not compress.
+
+`br` is not implemented. A list that also offers `br` still selects
+gzip when gzip is acceptable.
+
+Each request is compressed on its own. There is no cache of
+compressed bodies. One worker process owns one `z_stream`.
+`deflateReset` runs before each request. The stream is
+`deflateInit2` with windowBits 15+16 (a gzip wrapper), memLevel 8,
+and `Z_DEFAULT_STRATEGY`, into one buffer of `deflateBound` plus 32
+bytes, finished in one `Z_FINISH`. `deflateEnd` runs when that
+worker returns from `muro_http_serve`, including after SIGINT or
+SIGTERM. The scratch stays live until the next rewrite or that
+shutdown, which is after framing has copied the bytes into the
+connection send buffer. Close, a short write, and a failed write do
+not free the scratch early and do not leak it.
+
+Responses the host writes itself (400, 413, 417, 501, 100 Continue,
+and the other literals) never pass through this rewrite. A handler
+status of 400 or above is not special: a 404 with a JSON body is
+compressible.
+
+HTTP/2, in a `-tls` build, applies the same rewrite in the one
+place that takes the handler's buffered response, before those
+bytes are copied onto the stream. `Content-Encoding` is not a
+connection-specific field. A `pull` response is not compressed.
+Flow control is unchanged.
+
+Every binary that links the host links zlib: the plain servers, the
+`-tls` servers, `muro-httpd`, and the host test binaries. Discovery
+is `pkg-config zlib`, then `-lz`. `ZLIB_CFLAGS` and `ZLIB_LIBS`
+override either one.
 
 ## The JSON endpoint
 
