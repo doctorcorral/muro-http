@@ -504,8 +504,8 @@ def isPol : run Π (+ n : U64) → Π (+ c : U64) → Bool :=
 -- (431), otherwise SP is 414, otherwise a non-tchar is 400,
 -- otherwise 501. 414 is only for the request-target. LF anywhere
 -- in the window is 431 even when a SP or a bad byte is also there.
-def capStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
-  λ (b : U8) → λ (+ acc : U64) →
+def capStep : run Π (+ b : U8) → Π (+ acc : U64) → U64 :=
+  λ (+ b : U8) → λ (+ acc : U64) →
     match (u8eq b (toU8 10)) motive (λ _ → U64)
       | true => withBit acc (toU64 1)
       | false =>
