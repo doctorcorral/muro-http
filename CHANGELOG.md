@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Optional gzip for a buffered handler response. `--gzip` and
+  `MURO_HTTP_GZIP` (default off; the environment value is `0` or
+  `1`), `--gzip-min-bytes` and `MURO_HTTP_GZIP_MIN_BYTES` (default
+  256), `--gzip-level` and `MURO_HTTP_GZIP_LEVEL` (1 through 9,
+  default 1). The host compresses after the handler returns, once
+  per request, with no cache of compressed bodies. A match sets
+  `Content-Encoding: gzip`, leaves `Content-Type` unchanged, and
+  lets `Content-Length` follow the compressed size. A strong `ETag`
+  becomes weak. `Vary: Accept-Encoding` is sent for an eligible
+  response even when the client did not ask for gzip. `HEAD` is not
+  compressed. `br` is not implemented. HTTP/2 uses the same rewrite
+  on a buffered response. The host links zlib (`pkg-config zlib`,
+  otherwise `-lz`).
 - The default C HTTP/1.1 step is now the checked book path:
   `c/step_book.c` over the generated slice from
   `priv/muro/http/step.muro`. Every server (`c/muro-hello`,

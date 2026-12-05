@@ -20,7 +20,8 @@ admit work, and render the response bytes. The HTTP/2 books cover
 framing and stream states, HPACK, and flow-control and field semantics.
 A C host owns the sockets and dispatches each accepted request to a
 handler. HTTPS is opt-in with OpenSSL; ALPN prefers `h2` and also
-offers `http/1.1`. The C host passes h2spec 2.6.0: 146/146 default
+offers `http/1.1`. Response gzip is off unless `--gzip` or
+`MURO_HTTP_GZIP=1`. The C host passes h2spec 2.6.0: 146/146 default
 cases and 147/147 `--strict`. This repository is a separate library,
 version `0.2.0`; it is not part of muro's standard library and it is
 not a book inside [murolang/muro](https://github.com/murolang/muro).
@@ -70,7 +71,12 @@ fork. `--wait poll`, `kqueue`, or `epoll` selects the wait. The
 default is kqueue on macOS, epoll on Linux, and `poll(2)` otherwise.
 The same flags are also read from `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 `MURO_HTTP_WORKERS`, `MURO_HTTP_WAIT`, and the other `MURO_HTTP_*`
-variables in `--help`.
+variables in `--help`. `--gzip` turns on gzip for a buffered
+response when the client accepts it. `--gzip-min-bytes` (default
+256) and `--gzip-level` (1 through 9, default 1) match
+`MURO_HTTP_GZIP`, `MURO_HTTP_GZIP_MIN_BYTES`, and
+`MURO_HTTP_GZIP_LEVEL`. `MURO_HTTP_GZIP` is `0` or `1`. Details are
+in [docs/host.md](docs/host.md).
 
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
 `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT), and
@@ -113,6 +119,16 @@ epoll, kqueue, or poll loop, under the same idle, header, and body
 deadlines; workers inherit the loaded context. Another server links
 `c/host_tls.o` and calls `muro_http_tls_attach(&cfg)` (`c/host_tls.h`)
 after `muro_http_config_parse`.
+
+### Response gzip
+
+zlib is linked into every binary that links the host, including the
+plain servers. OpenSSL is not: only the `-tls` targets link it.
+Discovery is `pkg-config zlib`, then `-lz`. Set `ZLIB_CFLAGS` or
+`ZLIB_LIBS` when that result is wrong. Gzip is off unless `--gzip`
+or `MURO_HTTP_GZIP=1`. `br` in `Accept-Encoding` is ignored. The
+compress conditions, `Vary`, `ETag`, and `HEAD` behavior are in
+[docs/host.md](docs/host.md).
 
 ### A handler of your own
 
