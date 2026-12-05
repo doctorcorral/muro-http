@@ -118,17 +118,14 @@ static int open_walk(int dfd, const char *rel) {
    followed, and one that leaves the tree or crosses a mount is
    rejected. MURO_HTTP_STATIC_OPENAT2=0, or ENOSYS/ENOTSUP, falls
    back to an O_NOFOLLOW walk, which rejects every symlink. The
-   caller fstats the fd. */
-static int use_openat2(void) {
-  const char *e = getenv("MURO_HTTP_STATIC_OPENAT2");
-  return !(e && e[0] == '0' && e[1] == '\0');
-}
-
+   caller fstats the fd. On platforms without openat2 the walk is
+   the only path. */
 static int open_beneath(int dfd, const char *rel) {
 #if defined(__linux__) && defined(SYS_openat2)
   struct open_how how;
   long fd;
-  if (use_openat2()) {
+  const char *e = getenv("MURO_HTTP_STATIC_OPENAT2");
+  if (!(e && e[0] == '0' && e[1] == '\0')) {
     memset(&how, 0, sizeof how);
     how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
     how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
