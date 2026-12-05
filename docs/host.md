@@ -250,8 +250,10 @@ past this response and the span is a finished buffered response.
 The host then copies that span and asks the step for the next one
 before it writes. Up to 32 spans, or 16384 bytes, leave in one
 `write(2)` on plain TCP, or one `SSL_write` under TLS. The step
-still receives one `MURO_STEP_WROTE` per span, in order, and only
-for the bytes that call accepted.
+still receives one `MURO_STEP_WROTE` per span, in order. For a
+copied span the host sends it when it takes the copy, so each
+request's handler runs once. The last span of a batch stays
+outstanding until the socket answers.
 
 A single keep-alive response has `more` 0. It is written from the
 step's pointer, with no extra copy and no extra syscall. The host
@@ -261,12 +263,16 @@ or when the 16384-byte or 32-span cap is reached.
 
 A span larger than 16384 bytes is not copied. The host writes the
 batch it has, then writes that span on its own. `100 Continue`, a
-pulled or streamed body, and HTTP/2 are not batched. A short
-write, `EAGAIN`, `EINTR`, or a TLS `WANT_READ` / `WANT_WRITE`
-restores the step to the first span the socket did not finish and
-parks the remainder of that span. Later responses are produced
-again when that span completes, so a short write does not keep the
-rest of the batch in one syscall.
+pulled or streamed body, and HTTP/2 are not batched.
+
+A short write, `EAGAIN`, or a TLS `WANT_READ` / `WANT_WRITE` does
+not rewind the step. The bytes the socket did not take stay in the
+connection's tail buffer (at most 16384 bytes plus a close
+response's status line). The host writes them first and in order,
+and it does not read from the connection or step it until they are
+out, so no later response can overtake them. A retry after a TLS
+`WANT_*` presents the same bytes. If the peer takes nothing for a
+whole idle window, or the write fails hard, the connection closes.
 
 ### Reply order per key
 

@@ -151,6 +151,12 @@ jobs:
       - name: HTTP/1.1 conformance on epoll
         run: make c-conformance
 
+      # HTTPS cases, including pipelined bursts through short and
+      # blocked TLS writes, then the HTTP/1.1 suite over TLS. Uses
+      # the openssl CLI for a throwaway certificate.
+      - name: HTTPS cases and conformance over TLS
+        run: make c-tls-check
+
   sanitize:
     name: asan
     runs-on: ubuntu-latest

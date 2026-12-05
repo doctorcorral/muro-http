@@ -10,10 +10,15 @@
   32 spans. A single keep-alive response is still written from the
   step's pointer, with no extra copy. Spans larger than the cap,
   `100 Continue`, pulled or streamed bodies, and HTTP/2 are not
-  batched. A short write resumes at the first unfinished span and
-  does not keep the rest of the batch together. `bench/loadgen
+  batched. Each request's handler runs once. A short write,
+  `EAGAIN`, or a TLS `WANT_*` keeps the unwritten bytes in a
+  per-connection tail that is written first and in order, and the
+  connection is not read or stepped until it is out. A peer that
+  takes nothing for an idle window is closed. `bench/loadgen
   --pipeline N` sends N copies of the request back to back, then
-  reads N responses.
+  reads N responses. `c/muro-count` (with `-ref` and `-tls`
+  builds) is a test server whose responses number each handler
+  run; `c/test_pipebatch` and `c/test_tls.py` use it.
 - The default C HTTP/1.1 step is now the checked book path:
   `c/step_book.c` over the generated slice from
   `priv/muro/http/step.muro`. Every server (`c/muro-hello`,
