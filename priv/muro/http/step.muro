@@ -498,69 +498,45 @@ def parkRead : run Π (+ sent : U64) → Π (+ now : U64) → Π (+ dl : U64) �
 def isPol : run Π (+ n : U64) → Π (+ c : U64) → Bool :=
   λ (+ n : U64) → λ (+ c : U64) → u64eq n c
 
--- 1 when the first 16384 bytes hold no LF. limit_which in c/step.c
--- returns the same split: 414 when that window has a SP, 501 when
--- it is all tchar, 400 when it is not, and 431 once a line fits.
-def capLfStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
+-- One pass over the first 16384 bytes. Bit 1 is LF, bit 2 is SP,
+-- bit 4 is a byte that is not SP and not tchar. limit_which in
+-- c/step.c uses the same precedence: LF means the request line fit
+-- (431), otherwise SP is 414, otherwise a non-tchar is 400,
+-- otherwise 501. 414 is only for the request-target. LF anywhere
+-- in the window is 431 even when a SP or a bad byte is also there.
+def capStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
   λ (b : U8) → λ (+ acc : U64) →
-    match (u64eq acc (toU64 0)) motive (λ _ → U64)
-      | true =>
-          (match (u8eq b (toU8 10)) motive (λ _ → U64)
-            | true => toU64 1
-            | false => toU64 0)
-      | false => acc
-
-def capSpStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
-  λ (b : U8) → λ (+ acc : U64) →
-    match (u64eq acc (toU64 0)) motive (λ _ → U64)
-      | true =>
+    match (u8eq b (toU8 10)) motive (λ _ → U64)
+      | true => withBit acc (toU64 1)
+      | false =>
           (match (u8eq b (toU8 32)) motive (λ _ → U64)
-            | true => toU64 1
-            | false => toU64 0)
-      | false => acc
+            | true => withBit acc (toU64 2)
+            | false =>
+                (match (isTchar b) motive (λ _ → U64)
+                  | true => acc
+                  | false => withBit acc (toU64 4)))
 
-def capTokStep : run Π (b : U8) → Π (+ acc : U64) → U64 :=
-  λ (b : U8) → λ (+ acc : U64) →
-    match (u64eq acc (toU64 0)) motive (λ _ → U64)
-      | true =>
-          (match (isTchar b) motive (λ _ → U64)
-            | true => toU64 0
-            | false => toU64 1)
-      | false => acc
-
-def capHit : run Π (+ s : Slice) → U64 :=
+def capScan : run Π (+ s : Slice) → U64 :=
   λ (+ s : Slice) →
     sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capLfStep b acc)
+      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capStep b acc)
       (slice s (toU64 0) (toU64 16384))
 
-def capSawSp : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capSpStep b acc)
-      (slice s (toU64 0) (toU64 16384))
-
-def capTok : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    sliceFold U64 (toU64 0)
-      (λ (b : U8) → λ (_r : Slice) → λ (acc : U64) → capTokStep b acc)
-      (slice s (toU64 0) (toU64 16384))
-
--- No LF in the window: a SP means the target ran past the cap (414).
--- No SP and every byte a tchar is a method longer than any we
--- implement (501, RFC 9110 9.1). Any other byte is a bad request
--- line (400). 414 is only for the request-target.
-def capCode : run Π (+ s : Slice) → U64 :=
-  λ (+ s : Slice) →
-    match (u64eq (capHit s) (toU64 0)) motive (λ _ → U64)
-      | true =>
-          (match (u64eq (capSawSp s) (toU64 1)) motive (λ _ → U64)
+def capOf : run Π (+ bits : U64) → U64 :=
+  λ (+ bits : U64) →
+    match (has bits (toU64 1)) motive (λ _ → U64)
+      | true => toU64 431
+      | false =>
+          (match (has bits (toU64 2)) motive (λ _ → U64)
             | true => toU64 414
             | false =>
-                (match (u64eq (capTok s) (toU64 0)) motive (λ _ → U64)
-                  | true => toU64 501
-                  | false => toU64 400))
-      | false => toU64 431
+                (match (has bits (toU64 4)) motive (λ _ → U64)
+                  | true => toU64 400
+                  | false => toU64 501))
+
+-- capOf sees the scan once. A second call would walk the window again.
+def capCode : run Π (+ s : Slice) → U64 :=
+  λ (+ s : Slice) → capOf (capScan s)
 
 def replyKeep : run Π (k : Keep) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Out :=
   λ (k : Keep) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) →
