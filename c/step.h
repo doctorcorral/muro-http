@@ -38,6 +38,23 @@
    A hard error on a cont span closes. It is not
    MURO_STEP_WRITE_FAILED.
 
+   more is 1 when the recv buffer already holds bytes past this
+   response's request, so a full accept of this span can produce
+   another span without another read. The adapter may copy those
+   spans and write them together. more is 0 for a single request,
+   for 100 Continue, for a pulled or streamed body, and when this
+   response closes the connection. The adapter must not wait for
+   more input: if more is 0, or the copy would not fit, it writes
+   what it already has. A span the adapter has copied is the
+   adapter's from then on: it reports MURO_STEP_WROTE for the whole
+   span when it takes the copy, so the step can produce the next one,
+   and it writes those bytes, in order, before it steps again or
+   reads. The step is never asked to produce a span twice, so each
+   request's handler runs once. The last span of a batch is the
+   exception: it stays outstanding until the write result is known.
+   If the connection fails with copied bytes unwritten, the adapter
+   closes. It does not report MURO_STEP_WRITE_FAILED for them.
+
    wake_at 0 disarms. Otherwise it is an absolute monotonic millisecond.
    close_conn 1 means the adapter should close. status_now 1 means
    write `status` first, without waiting out a full send buffer, then
@@ -109,6 +126,9 @@ typedef struct StepOut {
   int write_more;
   int interim;
   int cont;
+  /* 1 when the recv buffer already holds bytes past this response.
+     See the comment above. 0 unless this park says so. */
+  int more;
   int close_conn;
   int status_now;
   const uint8_t *status;

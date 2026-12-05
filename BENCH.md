@@ -243,3 +243,36 @@ verdict only when the decoder table generation is unchanged (a table
 insert, an eviction, or a `SETTINGS_HEADER_TABLE_SIZE` change bumps it),
 and a block that fails is never stored. The tests in `c/test_h2_host.c`
 check each of those cases.
+
+## Pipelined HTTP/1.1 writes (4 December 2026)
+
+Plain TCP, keep-alive `GET /`. The hello server answers every GET with `200`, `Content-Type: text/plain`, and the body `hello\n` (6 bytes). These numbers are only this server before and after the write batching. They are not a comparison with any other server.
+
+The machine is a 4-core/8-thread x86-64 laptop running Linux. The CPU governor was `schedutil` and was left as it was. The server is pinned to logical CPUs 0-3 and the load generator to 4-7. Those sets are hyperthread siblings of the same four cores, so the load generator and the server share the CPU. Build is the repo default `OPT=-O2`. `ulimit -n` was 8192. Both binaries are `c/muro-hello` with 4 workers (`reuseport`) and epoll. The before binary is `origin/main` at `fa84001`, built in a second worktree. The after binary is the tip of the pull request. The load generator is `bench/loadgen` from this branch for both, because the earlier load generator has no `--pipeline`. Every server start gets a discarded `--duration 2` warmup, then one `--duration 5` run. Before and after alternate, and the order flips each repetition. Each cell is the median of five runs. The laptop throttles under sustained load, so there was a 100 s pause between repetitions. Errors were 0 on every run.
+
+```
+taskset -c 0-3 ./c/muro-hello --bind 127.0.0.1 --port 18180 --max-connections 1024 --idle-ms 60000 --workers 4 --wait epoll
+taskset -c 4-7 ./bench/loadgen --host 127.0.0.1 --port 18180 --concurrency N --duration 5 --mode keepalive --pipeline D
+```
+
+`N` is 512 or 64. `D` is 16 or 1. `--pipeline 1` is the single-request keep-alive path.
+
+Median req/s (range of the five runs in brackets), `after / before` from the medians, and the range of the five paired ratios (each repetition's after over its before):
+
+| connections | depth | before `fa84001` | after | after / before | paired range |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 16 | 320,439 (273,158–320,888) | 936,812 (901,093–1,050,193) | 2.92× | 2.81–3.83× |
+| 64 | 16 | 226,747 (207,488–239,802) | 757,314 (706,825–810,923) | 3.34× | 3.12–3.65× |
+| 512 | 1 | 200,228 (181,079–204,339) | 190,806 (185,759–210,743) | 0.95× | 0.93–1.05× |
+| 64 | 1 | 210,583 (188,050–255,150) | 202,847 (199,468–214,851) | 0.96× | 0.80–1.08× |
+
+p50 / p99 of the median run, microseconds. For depth 16 this is the time for the whole burst, recorded once per response:
+
+| connections | depth | before p50 | before p99 | after p50 | after p99 |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 16 | 25,325 | 29,834 | 8,091 | 35,046 |
+| 64 | 16 | 3,707 | 17,911 | 1,215 | 5,686 |
+| 512 | 1 | 1,877 | 12,174 | 1,705 | 15,599 |
+| 64 | 1 | 297 | 670 | 285 | 997 |
+
+Depth 16 is one `write(2)` per batch of responses that were already in the receive buffer. At depth 1 the medians are 0.95 and 0.96 of the before binary, with paired ratios from 0.80 to 1.08 (the high before values in the 64-connection depth-1 cell, up to 255,150, are single runs on a freshly cooled machine). Earlier sittings of the same cells on this laptop, taken while it was throttled, gave 1.00 and 1.01. The one-request path does not enter the copy; its only added work is computing the `more` hint when a response is parked. TLS was not measured (`bench/loadgen` speaks plain TCP).
