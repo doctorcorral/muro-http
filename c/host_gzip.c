@@ -3,7 +3,10 @@
    parameter. q is matched without regard to case. The weight
    production in the RFC writes "q=" as one token, so a strict
    reading leaves no space there. This parser still allows that
-   space: gzip ; q = 0.8 is q=0.8.
+   space: gzip ; q = 0.8 is q=0.8. A member with more than one q
+   parameter (gzip;q=0.5;q=0.8) is malformed. That member is
+   skipped and is not an explicit gzip, the same as an invalid
+   qvalue, so a later * can still match.
 
    The stream is per worker, reset with deflateReset. windowBits
    15+16 is a gzip wrapper, memLevel 8, Z_DEFAULT_STRATEGY. The
@@ -146,8 +149,9 @@ static int ae_yes(const AeAcc *a) {
   return 0;
 }
 
-/* One field value. Members are comma-separated. A bad member is
-   skipped and does not count as an explicit gzip. */
+/* One field value. Members are comma-separated. A bad member,
+   including one with two q parameters, is skipped and does not
+   count as an explicit gzip. */
 static void ae_feed(AeAcc *a, const uint8_t *v, size_t n) {
   const uint8_t *p = v;
   const uint8_t *end = v + n;
@@ -377,7 +381,11 @@ static int compressible_type(const uint8_t *v, size_t n) {
   while (end < n && v[end] != ';') end++;
   while (end > i && is_ows(v[end - 1])) end--;
   if (end <= i) return 0;
-  if (end - i >= 6 && name_eq(v + i, 5, "text/") && v[i + 5] != ';') return 1;
+  if (end - i >= 6 && name_eq(v + i, 5, "text/") && v[i + 5] != ';') {
+    /* event-stream is a live byte stream. gzip would break it. */
+    if (name_eq(v + i, end - i, "text/event-stream")) return 0;
+    return 1;
+  }
   if (name_eq(v + i, end - i, "application/json")) return 1;
   if (name_eq(v + i, end - i, "application/javascript")) return 1;
   if (name_eq(v + i, end - i, "application/xml")) return 1;
@@ -467,6 +475,36 @@ static int hdr_add(HostGzip *g, size_t *used, const void *p, size_t n) {
   return 0;
 }
 
+/* Bytes added when a Vary line is inserted or rewritten so that it
+   covers Accept-Encoding. 0 when the first Vary line is already
+   longer than the replacement. */
+static size_t vary_grow(const uint8_t *h, size_t n, int has_vary) {
+  size_t i = 0;
+  size_t old;
+  size_t neu;
+  size_t ts;
+  size_t te;
+  if (!has_vary) return 23;
+  if (!h || n == 0) return 23;
+  while (i < n) {
+    size_t ls, le, next, vs, ve;
+    int rc = next_line(h, n, i, &ls, &le, &next);
+    if (rc <= 0) return 23;
+    if (line_name(h, ls, le, "vary", &vs, &ve)) {
+      ts = vs;
+      te = ve;
+      while (ts < te && is_ows(h[ts])) ts++;
+      while (te > ts && is_ows(h[te - 1])) te--;
+      old = (le - ls) + 2;
+      neu = (ts >= te) ? 23 : (le - ls) + 19;
+      if (neu <= old) return 0;
+      return neu - old;
+    }
+    i = next;
+  }
+  return 23;
+}
+
 /* Build the replacement header block into g->hdr. 0 and *out set.
    -1 leaves the caller on the original headers. */
 static int rebuild_headers(HostGzip *g, const uint8_t *h, size_t n, int add_vary, int add_ce,
@@ -495,7 +533,18 @@ static int rebuild_headers(HostGzip *g, const uint8_t *h, size_t n, int add_vary
         return -1;
       }
     } else if (add_vary && !vary_done && line_name(h, ls, le, "vary", &vs, &ve)) {
-      if (hdr_add(g, &used, h + ls, le - ls) < 0 || hdr_add(g, &used, ", Accept-Encoding\r\n", 19) < 0) {
+      size_t ts = vs;
+      size_t te = ve;
+      while (ts < te && is_ows(h[ts])) ts++;
+      while (te > ts && is_ows(h[te - 1])) te--;
+      if (ts >= te) {
+        /* Empty field value: do not emit "Vary: , Accept-Encoding". */
+        if (hdr_add(g, &used, "Vary: Accept-Encoding\r\n", 23) < 0) {
+          free(copy);
+          return -1;
+        }
+      } else if (hdr_add(g, &used, h + ls, le - ls) < 0 ||
+                 hdr_add(g, &used, ", Accept-Encoding\r\n", 19) < 0) {
         free(copy);
         return -1;
       }
@@ -655,14 +704,24 @@ void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_
   memset(&ae, 0, sizeof ae);
   ae_from_request(&ae, req);
   if (!is_head && body_n > 0 && ae_yes(&ae)) {
-    if (compress_body(live, body, body_n, &zn) == 0 && zn < body_n && hn <= SIZE_MAX - 64 &&
-        frame_fits(zn, hn + 64, reason_len_of(resp), out_cap, 0))
-      do_zip = 1;
+    if (compress_body(live, body, body_n, &zn) == 0 && zn < body_n) {
+      size_t grow = add_vary ? vary_grow(h, hn, has_vary) : 0;
+      size_t weaken = strong_etag(h, hn) ? 3 : 0;
+      size_t extra;
+      if (hn <= SIZE_MAX - grow && grow + 24 <= SIZE_MAX - weaken &&
+          hn <= SIZE_MAX - (grow + 24 + weaken)) {
+        extra = hn + grow + 24 + weaken;
+        if (frame_fits(zn, extra, reason_len_of(resp), out_cap, 0)) do_zip = 1;
+      }
+    }
   }
   /* Vary alone must still frame. A miss leaves the handler bytes,
-     which is the response the host would have sent with gzip off. */
+     which is the response the host would have sent with gzip off.
+     The compressed path above uses the exact header growth, so a
+     tight out_cap can still compress and add Vary when that fits,
+     even if a coarse cushion would have refused. */
   if (!do_zip && add_vary) {
-    size_t grow = has_vary ? 19 : 23;
+    size_t grow = vary_grow(h, hn, has_vary);
     if (hn > SIZE_MAX - grow ||
         !frame_fits(body_n, hn + grow, reason_len_of(resp), out_cap, is_head ? 1 : 0))
       add_vary = 0;

@@ -280,6 +280,9 @@ def suite(port):
         ("gzip;q=0, gzip;q=0.5", True),
         ("x-gzip;q=0, *", False),
         ("gzip;q=1.001, *", True),
+        ("gzip;q=0.5;q=0.8", False),
+        ("gzip;q=0.5;q=0", False),
+        ("gzip;q=0.5;q=0.8, *", True),
     ]
     for value, yes in samples:
         status, hdrs, got = request(port, "/gz/1000", ae=value)
@@ -342,7 +345,7 @@ def suite(port):
     if got != original(1000):
         raise Fail("deflate body changed")
 
-    for q in ("cc=no-transform", "cc=mixed", "ct=png", "ct=none", "ct=bin", "cr=1"):
+    for q in ("cc=no-transform", "cc=mixed", "ct=png", "ct=none", "ct=bin", "ct=sse", "cr=1"):
         path = "/gz/1000?" + q
         ctype = b"application/json"
         vary = False
@@ -350,6 +353,8 @@ def suite(port):
             ctype = b"image/png"
         elif q == "ct=bin":
             ctype = b"application/octet-stream"
+        elif q == "ct=sse":
+            ctype = b"text/event-stream"
         elif q == "ct=none":
             ctype = None
         status, hdrs, got = request(port, path, ae="gzip")
@@ -414,6 +419,14 @@ def suite(port):
     status, hdrs, got = request(port, "/gz/1000?vary=both", ae=None)
     if vary_text(hdrs) != b"Accept-Language, Accept-Encoding":
         raise Fail("both vary %r" % vary_text(hdrs))
+    for q in ("vary=empty", "vary=blank"):
+        status, hdrs, got = request(port, "/gz/1000?" + q, ae="gzip")
+        assert_gzip(status, hdrs, got, 1000)
+        text = vary_text(hdrs)
+        if text != b"Accept-Encoding":
+            raise Fail("%s vary %r" % (q, text))
+        if text.startswith(b",") or b",," in text:
+            raise Fail("%s leading comma %r" % (q, text))
 
     status, hdrs, got = request(port, "/", ae="gzip")
     if status != 200 or got != b"hello\n" or b"content-encoding" in hdrs or b"vary" in hdrs:

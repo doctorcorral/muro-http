@@ -522,7 +522,7 @@ Compression happens only when every condition holds:
 - `Cache-Control` has no `no-transform` token (comma list, case-insensitive)
 - the body is at least the configured minimum
 - the uncompressed response fits in the HTTP/1.1 send buffer (69632 bytes, status line and headers included). A body that does not fit is sent on the existing too-big path, uncompressed. HTTP/2 still refuses a body above 8 MiB
-- `Content-Type`, taken before `;` and compared without regard to case, is `text/*`, `application/json`, `application/javascript`, `application/xml`, `application/xhtml+xml`, `image/svg+xml`, or any type whose structured-syntax suffix is `+json` or `+xml`. No `Content-Type`, or any other type, is not compressed
+- `Content-Type`, taken before `;` and compared without regard to case, is `text/*` except `text/event-stream`, `application/json`, `application/javascript`, `application/xml`, `application/xhtml+xml`, `image/svg+xml`, or any type whose structured-syntax suffix is `+json` or `+xml`. No `Content-Type`, `text/event-stream`, or any other type, is not compressed
 - the client accepts `gzip` or its alias `x-gzip`
 - the gzip result is strictly smaller than the original, and the compressed response still fits
 
@@ -541,7 +541,9 @@ is compressible, the body is at least the minimum, there is no
 and (unless the method is `HEAD`) the uncompressed response fits.
 If the handler already sent `Vary`, the host appends
 `, Accept-Encoding` unless some `Vary` token is `Accept-Encoding`
-or `*`. Ineligible responses (a tiny body, a non-compressible type,
+or `*`. An empty `Vary` value (`Vary:` or `Vary:` with only spaces)
+becomes `Vary: Accept-Encoding`, not `Vary: , Accept-Encoding`.
+Ineligible responses (a tiny body, a non-compressible type,
 204, 304, a pull, `no-transform`, an existing coding) do not gain
 this `Vary`. `HEAD` of an eligible response gets that `Vary` and
 the same uncompressed headers as a non-gzip server, including no
@@ -558,10 +560,11 @@ fraction digits, `1`, `1.`, or `1.000`. The parameter name `q` is
 case-insensitive. Whitespace is allowed around `;` and around `=`
 (`gzip ; q = 0.8`). RFC 9110 writes the weight as `q=` with no
 space inside that token, so this parser is looser there. An invalid
-qvalue, an empty list, or a malformed token drops that member and
-does not count it as an explicit gzip, so a later `*` can still
-match. Parameters other than `q` are ignored. No header means do
-not compress.
+qvalue, a second `q` on the same member (`gzip;q=0.5;q=0.8`), an
+empty list, or a malformed token drops that member and does not
+count it as an explicit gzip, so a later `*` can still match. Two
+`q` parameters are not last-wins. Parameters other than `q` are
+ignored. No header means do not compress.
 
 `br` is not implemented. A list that also offers `br` still selects
 gzip when gzip is acceptable.

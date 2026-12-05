@@ -84,6 +84,10 @@ static void check_table(void) {
   expect(acc("x-gzip;q=0, *") == 0, "x-gzip zero beats star");
   expect(acc("gzip;q=1.001, *") == 1, "invalid q is not a listing");
   expect(acc("gzip;q=0.") == 0, "q=0.");
+  expect(acc("gzip;q=0.5;q=0.8") == 0, "duplicate q is malformed");
+  expect(acc("gzip;q=0.5;q=0") == 0, "duplicate q not last-wins");
+  expect(acc("gzip;q=0.5;q=0.8, *") == 1, "duplicate q is not a listing");
+  expect(acc("*;q=0, gzip;q=0.5;q=0.8") == 0, "duplicate q does not beat star zero");
   memset(junk, 'Z', sizeof junk);
   expect(host_gzip_accepts((const uint8_t *)junk, sizeof junk) == 0, "4KiB junk");
 }
@@ -279,6 +283,122 @@ static void check_apply(void) {
   host_gzip_apply(&req, &resp, 0, 69632);
   expect(header_has(&resp, "ETag: W/\"gz\"\r\n"), "weak stays");
   expect(!header_has(&resp, "ETag: W/W/"), "weak not doubled");
+  {
+    static const char emptyv[] = "Content-Type: application/json\r\nVary:\r\n";
+    static const char blankv[] = "Content-Type: application/json\r\nVary: \r\n";
+    static const char sse[] = "Content-Type: text/event-stream\r\n";
+    static const char ssec[] = "Content-Type: text/event-stream; charset=utf-8\r\n";
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = emptyv;
+    resp.headers_len = sizeof emptyv - 1;
+    resp.body = body;
+    resp.body_len = sizeof body;
+    host_gzip_apply(&req, &resp, 0, 69632);
+    expect(header_has(&resp, "Vary: Accept-Encoding\r\n"), "empty vary rewritten");
+    expect(!header_has(&resp, "Vary: ,"), "empty vary no leading comma");
+    expect(!header_has(&resp, "Vary:\r\n"), "empty vary line gone");
+    expect(header_has(&resp, "Content-Encoding: gzip\r\n"), "empty vary still gzip");
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = blankv;
+    resp.headers_len = sizeof blankv - 1;
+    resp.body = body;
+    resp.body_len = sizeof body;
+    host_gzip_apply(&req, &resp, 0, 69632);
+    expect(header_has(&resp, "Vary: Accept-Encoding\r\n"), "blank vary rewritten");
+    expect(!header_has(&resp, "Vary: ,"), "blank vary no leading comma");
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = sse;
+    resp.headers_len = sizeof sse - 1;
+    resp.body = body;
+    resp.body_len = sizeof body;
+    host_gzip_apply(&req, &resp, 0, 69632);
+    expect(resp.body == body && resp.body_len == sizeof body, "sse body");
+    expect(!header_has(&resp, "Content-Encoding:"), "sse encoding");
+    expect(!header_has(&resp, "Vary:"), "sse vary");
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = ssec;
+    resp.headers_len = sizeof ssec - 1;
+    resp.body = body;
+    resp.body_len = sizeof body;
+    host_gzip_apply(&req, &resp, 0, 69632);
+    expect(resp.body == body, "sse charset body");
+    expect(!header_has(&resp, "Content-Encoding:"), "sse charset encoding");
+    expect(!header_has(&resp, "Vary:"), "sse charset vary");
+  }
+  {
+    /* Tight out_cap: uncompressed still fits (so the response is
+       eligible), uncompressed plus Vary does not, and a coarse
+       hn+64 cushion on the compressed frame also does not. The
+       exact header growth must still compress and add Vary.
+       FRAME_FIXED 96 is the same constant as in c/host_gzip.c. */
+    static const char typ[] = "Content-Type: application/json\r\n";
+    enum { FRAME_FIXED = 96 };
+    uint8_t tight[256];
+    size_t typ_n = sizeof typ - 1;
+    size_t r;
+    int found = 0;
+    for (r = 0; r <= sizeof tight && !found; r++) {
+      size_t i, zn, cl, x, need_uncomp, need_vary, need_exact, need_cushion, cap;
+      for (i = 0; i < sizeof tight; i++)
+        tight[i] = (i < r) ? (uint8_t)'a' : (uint8_t)((i * 131u + 17u) & 255u);
+      fill_req(&req, two);
+      memset(&resp, 0, sizeof resp);
+      resp.status = 200;
+      resp.reason = "OK";
+      resp.reason_len = 2;
+      resp.headers = typ;
+      resp.headers_len = typ_n;
+      resp.body = tight;
+      resp.body_len = sizeof tight;
+      host_gzip_apply(&req, &resp, 0, 69632);
+      if (resp.body_len == 0 || resp.body_len >= sizeof tight) continue;
+      zn = resp.body_len;
+      cl = 1;
+      x = zn;
+      while (x >= 10 && cl < 20) {
+        x /= 10;
+        cl++;
+      }
+      need_uncomp = (size_t)FRAME_FIXED + 2 + 3 + typ_n + sizeof tight;
+      need_vary = need_uncomp + 23;
+      need_exact = (size_t)FRAME_FIXED + 2 + cl + typ_n + 23 + 24 + zn;
+      need_cushion = (size_t)FRAME_FIXED + 2 + cl + typ_n + 64 + zn;
+      if (!(need_exact <= need_uncomp && need_uncomp < need_cushion && need_uncomp < need_vary))
+        continue;
+      cap = need_uncomp;
+      fill_req(&req, two);
+      memset(&resp, 0, sizeof resp);
+      resp.status = 200;
+      resp.reason = "OK";
+      resp.reason_len = 2;
+      resp.headers = typ;
+      resp.headers_len = typ_n;
+      resp.body = tight;
+      resp.body_len = sizeof tight;
+      host_gzip_apply(&req, &resp, 0, cap);
+      expect(header_has(&resp, "Content-Encoding: gzip\r\n"), "tight cap gzip");
+      expect(header_has(&resp, "Vary: Accept-Encoding\r\n"), "tight cap vary");
+      expect(resp.body_len == zn, "tight cap size");
+      found = 1;
+    }
+    expect(found, "tight cap window");
+  }
   host_gzip_shutdown();
   muro_http_config_init(&cfg);
   expect(host_gzip_install(&cfg) == 0, "install off");

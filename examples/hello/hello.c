@@ -190,6 +190,7 @@ static int gz_route(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   else if (q_eq(req, "ct", "xhtml")) ct = "Content-Type: application/xhtml+xml\r\n";
   else if (q_eq(req, "ct", "axml")) ct = "Content-Type: application/xml\r\n";
   else if (q_eq(req, "ct", "bin")) ct = "Content-Type: application/octet-stream\r\n";
+  else if (q_eq(req, "ct", "sse")) ct = "Content-Type: text/event-stream\r\n";
   if (!q_eq(req, "ct", "none") && hdr_add(&u, ct) < 0) return 1;
   if (q_eq(req, "ce", "deflate") && hdr_add(&u, "Content-Encoding: deflate\r\n") < 0) return 1;
   if (q_eq(req, "cc", "no-transform") && hdr_add(&u, "Cache-Control: no-transform\r\n") < 0) return 1;
@@ -200,6 +201,8 @@ static int gz_route(const MuroHttpRequest *req, MuroHttpResponse *resp) {
   if (q_eq(req, "vary", "star") && hdr_add(&u, "Vary: *\r\n") < 0) return 1;
   if (q_eq(req, "vary", "ae") && hdr_add(&u, "Vary: Accept-Encoding\r\n") < 0) return 1;
   if (q_eq(req, "vary", "both") && hdr_add(&u, "Vary: Accept-Language, Accept-Encoding\r\n") < 0) return 1;
+  if (q_eq(req, "vary", "empty") && hdr_add(&u, "Vary:\r\n") < 0) return 1;
+  if (q_eq(req, "vary", "blank") && hdr_add(&u, "Vary: \r\n") < 0) return 1;
   if (q_eq(req, "cr", "1") && hdr_add(&u, "Content-Range: bytes 0-1/2\r\n") < 0) return 1;
   resp->headers = gz_hdr;
   resp->headers_len = u;
