@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- `examples/json` serves `GET /json/{count}?m={multiplier}` as
+  `c/muro-json` and `c/muro-json-tls`. The 50-item dataset is loaded
+  at startup from `/data/dataset.json`, or from `--dataset` /
+  `MURO_HTTP_DATASET`. Each response is serialized from that table:
+  the first `count` items (`count` is 1..50), each unchanged except
+  for `total` = `price * quantity * m`, as
+  `{"items":[...],"count":N}` with `Content-Type: application/json`.
+  A missing or unusable count or multiplier is 400. Any other method
+  on `/json` is 405. Any other path is 404. `c/muro-json-tls` offers
+  ALPN `http/1.1` only. The json-tls profile listens on port 8081.
+  `c/test_json_arena.py` checks the body, the dataset path, and
+  HTTP/1.1 over TLS.
 - The default C HTTP/1.1 step is now the checked book path:
   `c/step_book.c` over the generated slice from
   `priv/muro/http/step.muro`. Every server (`c/muro-hello`,

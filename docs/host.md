@@ -457,6 +457,19 @@ cases and all 147 strict cases. The target is not part of
 the openssl CLI. `H2SPEC_TIMEOUT` sets the per-case timeout in
 seconds (default 2).
 
+## The JSON endpoint
+
+`examples/json/json.c` is a server on this host, built as
+`c/muro-json` and `c/muro-json-tls`. `GET /json/{count}?m={multiplier}`
+reads `count` from `req->path` and `m` from `req->query`. The
+dataset is loaded before `muro_http_serve`. Each response is
+serialized into a buffer the host copies before the next handler
+call on that worker. `c/muro-json-tls` calls
+`muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
+The json-tls profile uses port 8081, `--tls-cert`, and `--tls-key`.
+The dataset path, the 400 and 405 statuses, and the response shape
+are in [examples.md](examples.md).
+
 ## Limits
 
 - The core binds one IPv4 address. The default is `127.0.0.1`.
