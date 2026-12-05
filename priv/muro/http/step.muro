@@ -854,10 +854,10 @@ def idleFact : run Π (+ fact : U64) → Π (+ s : Slice) → Π (+ max : U64) �
 -- phase 6 parks the same span again: the image is still the read.
 -- In phase 8 the image is a write, and a failed write closes it, so
 -- the book closes too (quiet), the same as a failed response write.
--- Holding the interim there would hand a span out of a closed step. Bytes keep the interim, and its read timer,
--- when the adapter has not already cleared it. A peer close keeps
--- the interim too, but the image is then a write, so the timer is
--- off and the wake is 0.
+-- Holding the interim there would hand a span out of a closed step.
+-- Bytes keep the interim, and its read timer, when the adapter has
+-- not already cleared it. A peer close keeps the interim too, but
+-- the image is then a write, so the timer is off and the wake is 0.
 def contFact : run Π (+ phase : U64) → Π (+ left : U64) → Π (+ hend : U64) → Π (+ te : U64) → Π (+ sawCL : U64) → Π (+ cl : U64) → Π (+ fact : U64) → Π (+ n : U64) → Π (+ owed : U64) → Π (+ buf : Slice) → Π (+ max : U64) → Π (+ now : U64) → Π (+ dl : U64) → Π (+ idle : U64) → Out :=
   λ (+ phase : U64) → λ (+ left : U64) → λ (+ hend : U64) → λ (+ te : U64) → λ (+ sawCL : U64) → λ (+ cl : U64) → λ (+ fact : U64) → λ (+ n : U64) → λ (+ owed : U64) → λ (+ buf : Slice) → λ (+ max : U64) → λ (+ now : U64) → λ (+ dl : U64) → λ (+ idle : U64) →
     match (u64eq fact factWrote) motive (λ _ → Out)
