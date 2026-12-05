@@ -491,6 +491,18 @@ static void park(BookStep *b, StepOut *out) {
   out->len = b->out_len - b->out_off;
   out->interim = 0;
   out->cont = 0;
+  /* Same hint as c/step.c park_out: keep-alive, not a pull, and the
+     recv buffer holds bytes past this request. The book still decides
+     the next span. This only tells the adapter it can ask. */
+  out->more = 0;
+  if (b->resp_mode == 0 && b->bkeep == 0 && b->in && b->in_len > 0 && out->len > 0) {
+    muro__slice sl = muro__slice_of(b->in, b->in_len);
+    uint64_t end;
+    muro_http_reset();
+    end = http_step_framedEndAt(b->bhend, b->bte, b->bsawcl, b->bcl, sl);
+    muro_http_reset();
+    if (end < (uint64_t)b->in_len) out->more = 1;
+  }
 }
 
 enum {

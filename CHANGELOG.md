@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- The C host writes several HTTP/1.1 responses in one `write(2)`,
+  or one `SSL_write` under TLS, when those responses were already
+  produced from bytes in hand. `StepOut.more` is 1 when the receive
+  buffer holds another request past this response and the span is a
+  finished buffered response. The batch is at most 16384 bytes and
+  32 spans. A single keep-alive response is still written from the
+  step's pointer, with no extra copy. Spans larger than the cap,
+  `100 Continue`, pulled or streamed bodies, and HTTP/2 are not
+  batched. Each request's handler runs once. A short write,
+  `EAGAIN`, or a TLS `WANT_*` keeps the unwritten bytes in a
+  per-connection tail that is written first and in order, and the
+  connection is not read or stepped until it is out. A peer that
+  takes nothing for an idle window is closed. `bench/loadgen
+  --pipeline N` sends N copies of the request back to back, then
+  reads N responses. `c/muro-count` (with `-ref` and `-tls`
+  builds) is a test server whose responses number each handler
+  run; `c/test_pipebatch` and `c/test_tls.py` use it.
 - HTTP/1.1 request validation rejects a `Host` value with userinfo, a
   path, a raw comma, or any other byte outside the host grammar, and
   rejects an empty `Host` on an HTTP/1.1 origin-form request (RFC 9112

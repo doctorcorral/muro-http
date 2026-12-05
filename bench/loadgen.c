@@ -13,8 +13,14 @@
    is counted in overflow. TCP_NODELAY is set. The request is
    GET / HTTP/1.1 unless --method POST, which sends POST / with a
    fixed 32-byte body and Content-Length. The GET bytes are
-   unchanged. errors is the sum of err_connect, err_write,
-   err_read, and err_parse. */
+   unchanged. --pipeline N (default 1) sends that same request N
+   times back to back, then reads N responses, and counts N
+   requests. Latency for N greater than 1 is the time from just
+   before the burst write until every response in the burst has
+   been read, recorded once per response. N of 1 uses the single
+   request read path, including its rejection of bytes past
+   Content-Length. Pipeline requires keepalive. errors is the sum
+   of err_connect, err_write, err_read, and err_parse. */
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -50,6 +56,7 @@ static int opt_duration = 5;
 static int opt_requests = 0;
 static int opt_close = 0;
 static int opt_post = 0;
+static int opt_pipeline = 1;
 static char opt_host[64] = "127.0.0.1";
 /* Fixed POST body. 32 bytes, no escaping, Content-Length set. */
 static const char post_body[] = "0123456789abcdef0123456789abcdef";
@@ -224,16 +231,142 @@ static int read_response(int fd, int *status) {
   return 0;
 }
 
-static int take_request(void) {
+static int take_requests(int n) {
   uint64_t cur;
+  if (n < 1) return 0;
   if (opt_requests <= 0) return 1;
   cur = __atomic_load_n(&req_left, __ATOMIC_RELAXED);
   for (;;) {
-    if (cur == 0) return 0;
-    if (__atomic_compare_exchange_n(&req_left, &cur, cur - 1, 0, __ATOMIC_RELAXED,
+    if (cur < (uint64_t)n) return 0;
+    if (__atomic_compare_exchange_n(&req_left, &cur, cur - (uint64_t)n, 0, __ATOMIC_RELAXED,
                                     __ATOMIC_RELAXED))
       return 1;
   }
+}
+
+static int take_request(void) { return take_requests(1); }
+
+/* One response, keeping any bytes already read past it. 0 ok, -1 a
+   short read, -2 a parse error. *n is the leftover length. */
+static int read_one(int fd, int *status, char *buf, size_t cap, size_t *nlen) {
+  size_t n = *nlen;
+  char *end = NULL;
+  char *line;
+  long clen;
+  int code = 0;
+  size_t header_n;
+  size_t need;
+  *status = 0;
+  for (;;) {
+    ssize_t r;
+    if (n > 0) {
+      buf[n] = 0;
+      end = strstr(buf, "\r\n\r\n");
+      if (end) break;
+    }
+    if (n + 1 >= cap) return -2;
+    r = recv(fd, buf + n, cap - 1 - n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return -1;
+    n += (size_t)r;
+  }
+  if (sscanf(buf, "HTTP/1.%*d %d", &code) != 1) return -2;
+  *status = code;
+  clen = -1;
+  line = buf;
+  while (line < end) {
+    char *nl = strstr(line, "\r\n");
+    size_t ln;
+    if (!nl || nl > end) break;
+    ln = (size_t)(nl - line);
+    if (ln >= 15 && strncasecmp(line, "Content-Length:", 15) == 0) clen = strtol(line + 15, NULL, 10);
+    line = nl + 2;
+  }
+  if (clen < 0 || clen > 1048576L) return -2;
+  header_n = (size_t)(end + 4 - buf);
+  if (header_n + (size_t)clen < header_n) return -2;
+  need = header_n + (size_t)clen;
+  if (need >= cap) return -2;
+  while (n < need) {
+    ssize_t r = recv(fd, buf + n, cap - n, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return -1;
+    n += (size_t)r;
+  }
+  if (n > need) memmove(buf, buf + need, n - need);
+  *nlen = n - need;
+  return 0;
+}
+
+/* Send N copies, read N responses. Each response is one request.
+   The latency sample is the whole burst, recorded once per response. */
+static void worker_pipeline(const char *req, int req_n) {
+  char *burst;
+  char *carry;
+  size_t burst_n;
+  int fd = -1;
+  int k;
+  burst_n = (size_t)req_n * (size_t)opt_pipeline;
+  burst = malloc(burst_n);
+  carry = malloc(65536);
+  if (!burst || !carry) {
+    free(burst);
+    free(carry);
+    add_err(&err_parse);
+    if (fd >= 0) close(fd);
+    return;
+  }
+  for (k = 0; k < opt_pipeline; k++) memcpy(burst + (size_t)k * (size_t)req_n, req, (size_t)req_n);
+  while (now_ms() < deadline_ms && take_requests(opt_pipeline)) {
+    uint64_t t0;
+    uint64_t dt;
+    size_t carry_n = 0;
+    int ok = 0;
+    int failed = 0;
+    if (fd < 0) {
+      fd = dial();
+      if (fd < 0) {
+        add_err(&err_connect);
+        sleep_ms(1);
+        continue;
+      }
+    }
+    t0 = now_us();
+    if (write_full(fd, burst, burst_n) < 0) {
+      add_err(&err_write);
+      close(fd);
+      fd = -1;
+      continue;
+    }
+    for (k = 0; k < opt_pipeline; k++) {
+      int status = 0;
+      int rr = read_one(fd, &status, carry, 65536, &carry_n);
+      if (rr < 0) {
+        add_err(rr == -2 ? &err_parse : &err_read);
+        failed = 1;
+        break;
+      }
+      if (status < 200 || status > 299) add_u64(&non2xx, 1);
+      ok += 1;
+    }
+    dt = now_us() - t0;
+    for (k = 0; k < ok; k++) {
+      if (dt >= (uint64_t)HIST) {
+        add_u64(&overflow, 1);
+        __atomic_fetch_add(&hist[HIST - 1], 1, __ATOMIC_RELAXED);
+      } else {
+        __atomic_fetch_add(&hist[dt], 1, __ATOMIC_RELAXED);
+      }
+      add_u64(&requests, 1);
+    }
+    if (failed) {
+      close(fd);
+      fd = -1;
+    }
+  }
+  if (fd >= 0) close(fd);
+  free(burst);
+  free(carry);
 }
 
 static void *worker(void *arg) {
@@ -261,6 +394,10 @@ static void *worker(void *arg) {
   }
   if (req_n < 0 || req_n >= (int)sizeof req) {
     add_err(&err_parse);
+    return NULL;
+  }
+  if (opt_pipeline > 1) {
+    worker_pipeline(req, req_n);
     return NULL;
   }
   while (now_ms() < deadline_ms && take_request()) {
@@ -337,9 +474,12 @@ static void usage(void) {
   fprintf(stderr,
           "loadgen --host H --port N --concurrency N --duration S\n"
           "        [--requests N] --mode keepalive|close [--method GET|POST]\n"
+          "        [--pipeline N]\n"
           "duration is seconds. requests 0 means duration only.\n"
           "When both are set, the run stops at the first limit.\n"
-          "POST sends a fixed 32-byte body. Default method is GET.\n");
+          "POST sends a fixed 32-byte body. Default method is GET.\n"
+          "pipeline N (default 1) sends N requests, then reads N\n"
+          "responses. N greater than 1 requires keepalive.\n");
 }
 
 int main(int argc, char **argv) {
@@ -386,6 +526,9 @@ int main(int argc, char **argv) {
       else if (strcmp(val, "POST") == 0) opt_post = 1;
       else return 2;
       i++;
+    } else if (strcmp(a, "--pipeline") == 0 && val) {
+      if (parse_i(val, 1, 256, &opt_pipeline) < 0) return 2;
+      i++;
     } else {
       usage();
       return 2;
@@ -393,6 +536,10 @@ int main(int argc, char **argv) {
   }
   if (!mode_set || opt_duration < 1) {
     usage();
+    return 2;
+  }
+  if (opt_pipeline > 1 && opt_close) {
+    fprintf(stderr, "loadgen: --pipeline needs keepalive\n");
     return 2;
   }
   hist = calloc((size_t)HIST, sizeof *hist);

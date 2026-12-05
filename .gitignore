@@ -21,6 +21,7 @@ c/test_serve
 c/test_workers
 c/test_transport
 c/test_http11
+c/test_pipebatch
 c/test_step
 c/test_step_ref
 c/test_step_slice
@@ -35,6 +36,10 @@ c/muro-hello
 c/muro-hello-ref
 c/muro-hello-tls
 c/muro-hello-ref-tls
+c/muro-count
+c/muro-count-ref
+c/muro-count-tls
+c/muro-count-ref-tls
 c/muro-stream
 /bench/loadgen
 /bench/go-hello/go-hello
