@@ -22,6 +22,7 @@ c/test_workers
 c/test_transport
 c/test_http11
 c/test_pipebatch
+c/test_gzip
 c/test_step
 c/test_step_ref
 c/test_step_slice

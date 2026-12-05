@@ -78,6 +78,9 @@ static pid_t start_stream_ms(int *port, const char *max_body, const char *drain_
     unsetenv("MURO_HTTP_DRAIN_MS");
     unsetenv("MURO_HTTP_WORKERS");
     unsetenv("MURO_HTTP_WAIT");
+    unsetenv("MURO_HTTP_GZIP");
+    unsetenv("MURO_HTTP_GZIP_MIN_BYTES");
+    unsetenv("MURO_HTTP_GZIP_LEVEL");
     av[argc++] = "muro-stream";
     av[argc++] = "--port";
     av[argc++] = "0";

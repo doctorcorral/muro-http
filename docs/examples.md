@@ -118,7 +118,11 @@ echoes the body. A buffered body is the bytes already in
 `muro_http_body_read` into a buffer that outlives the handler, and
 that echo is the response. The connection can stay up.
 PUT, DELETE, OPTIONS, PATCH, and HEAD are 405 `method\n`. HEAD
-carries that `Content-Length` and no body. A method the library
+carries that `Content-Length` and no body. `GET`, `HEAD`, and
+`POST /gz/<n>` are the exception: they return an n-byte
+`application/json` body (n up to 262144) for the gzip tests. The
+query string is an allowlist for status, content type, and a few
+headers. `HEAD` of any other path is still 405. A method the library
 does not know is 501 and does not reach this handler.
 `GET /health` is that same hello. It is not the challenge route.
 `c/test_hello` checks those responses, a missing `Host` (the book's
