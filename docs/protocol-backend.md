@@ -113,7 +113,12 @@ the length and retries that same span. It reports `MURO_STEP_WROTE`
 only for bytes the peer's window took. `EINTR` retries the write
 and does not call the step again. `EAGAIN` returns to the wait.
 One successful `write` is one `MURO_STEP_WROTE`, then one
-`evProgress`, matching the old pump.
+`evProgress`, matching the old pump. Several HTTP/1.1 responses
+already rendered from bytes in hand may share that one socket
+write. The adapter then reports one `MURO_STEP_WROTE` per span,
+for the bytes of that span the write accepted, in order. A single
+response is still one write and one `MURO_STEP_WROTE`. See
+`docs/host.md`.
 
 `100 Continue` that fails hard closes without `MURO_STEP_WRITE_FAILED`.
 That is the whole span: `cont` stays 1 after a short write, and the

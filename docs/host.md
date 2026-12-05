@@ -243,6 +243,31 @@ not the stream threshold. Streaming starts above 16384. The receive
 buffer is 65536. The stream example uses a pull for a body that
 size.
 
+### Pipelined writes
+
+`StepOut.more` is 1 when the receive buffer already holds bytes
+past this response and the span is a finished buffered response.
+The host then copies that span and asks the step for the next one
+before it writes. Up to 32 spans, or 16384 bytes, leave in one
+`write(2)` on plain TCP, or one `SSL_write` under TLS. The step
+still receives one `MURO_STEP_WROTE` per span, in order, and only
+for the bytes that call accepted.
+
+A single keep-alive response has `more` 0. It is written from the
+step's pointer, with no extra copy and no extra syscall. The host
+does not wait for another read to fill a batch. It writes when the
+step has no further complete response in the bytes already read,
+or when the 16384-byte or 32-span cap is reached.
+
+A span larger than 16384 bytes is not copied. The host writes the
+batch it has, then writes that span on its own. `100 Continue`, a
+pulled or streamed body, and HTTP/2 are not batched. A short
+write, `EAGAIN`, `EINTR`, or a TLS `WANT_READ` / `WANT_WRITE`
+restores the step to the first span the socket did not finish and
+parks the remainder of that span. Later responses are produced
+again when that span completes, so a short write does not keep the
+rest of the batch in one syscall.
+
 ### Reply order per key
 
 `priv/muro/http/family.muro` is a hold rule over a fixed script. It

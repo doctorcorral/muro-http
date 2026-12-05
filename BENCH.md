@@ -243,3 +243,97 @@ verdict only when the decoder table generation is unchanged (a table
 insert, an eviction, or a `SETTINGS_HEADER_TABLE_SIZE` change bumps it),
 and a block that fails is never stored. The tests in `c/test_h2_host.c`
 check each of those cases.
+
+## Pipelined HTTP/1.1 writes (4 December 2026)
+
+Plain TCP, keep-alive `GET /`. The hello server answers every GET
+with `200`, `Content-Type: text/plain`, and the body `hello\n`
+(6 bytes). It has no `/pipeline` route. The body is that fixed
+hello, not a separate pipeline endpoint. These numbers are only
+this server before and after the write batching. They are not a
+comparison with any other server.
+
+The machine is a 4-core/8-thread x86-64 laptop running Linux.
+The CPU governor was `schedutil` and was left as it was. The
+server is pinned to logical CPUs 0–3 and the load generator to
+4–7. Those two sets are hyperthread siblings of the same four
+cores, so the load generator and the server share the CPU.
+Build is the repo default `OPT=-O2`. `ulimit -n` was 8192.
+Both binaries are `c/muro-hello` with 4 workers (`reuseport`)
+and epoll. The before binary is `origin/main` at `dac94e7`,
+built in a second worktree. The after binary is this branch at
+`81e0488`. The load generator is `bench/loadgen` from this
+branch for both, because the earlier load generator has no
+`--pipeline`. One `--duration 2` warmup is discarded. Each cell
+is the median of three `--duration 5` runs. Within a cell the
+after server and the before server alternate. Errors were 0 on
+every warmup and every measured run.
+
+```
+taskset -c 0-3 ./c/muro-hello --bind 127.0.0.1 --port 18180 --max-connections 1024 --idle-ms 60000 --workers 4 --wait epoll
+taskset -c 4-7 ./bench/loadgen --host 127.0.0.1 --port 18180 --concurrency N --duration 5 --mode keepalive --pipeline D
+```
+
+`N` is 512 or 64. `D` is 16 or 1. `--pipeline 1` is the old
+single-request keep-alive path. For `D` greater than 1, latency
+is the time from just before the burst write until all `D`
+responses have been read, recorded once per response. p50 and
+p99 below are from the median run and use that definition.
+
+Median req/s (the three runs in brackets):
+
+| connections | depth | before `dac94e7` | after `81e0488` | after / before |
+| --- | --- | --- | --- | --- |
+| 512 | 16 | 261,602 (247,169–265,231) | 707,561 (651,565–923,309) | 2.70× |
+| 64 | 16 | 259,261 (209,112–281,759) | 721,785 (620,804–773,443) | 2.78× |
+| 512 | 1 | 205,137 (176,544–207,472) | 198,194 (194,785–209,655) | 0.97× |
+| 64 | 1 | 217,450 (197,668–229,996) | 197,159 (193,286–220,576) | 0.91× |
+
+p50 / p99 of the median run, microseconds:
+
+| connections | depth | before p50 | before p99 | after p50 | after p99 |
+| --- | --- | --- | --- | --- | --- |
+| 512 | 16 | 30,756 | 35,555 | 10,282 | 41,107 |
+| 64 | 16 | 4,221 | 8,844 | 1,411 | 3,877 |
+| 512 | 1 | 2,076 | 10,128 | 1,965 | 7,862 |
+| 64 | 1 | 285 | 638 | 320 | 761 |
+
+Depth 16 is one `write(2)` per batch of responses that were
+already in the receive buffer, up to 32 spans or 16384 bytes.
+A single keep-alive response (`more` 0) is still written from
+the step pointer. The depth-1 medians sit inside the
+run-to-run spread on this laptop (the 512-connection before
+cell alone runs from 176k to 207k). A second sitting of only
+the depth-1 cells, same pins and durations, gave 200,803
+against 210,304 at 512 connections (0.95×; runs 180,161 /
+200,803 / 257,764 against 201,496 / 210,304 / 234,075) and
+191,565 against 194,574 at 64 connections (0.98×; runs
+187,567 / 191,565 / 200,132 against 186,499 / 194,574 /
+196,516). That is the same noise band, not an extra copy on
+the one-request path.
+
+TLS was not measured. `bench/loadgen` speaks plain TCP, and
+`h2load` was not on `PATH`.
+
+`wrk` was not on `PATH`. A local build of upstream `wrk` at
+`a211dd5` (not committed) was used as a cross-check with the
+same pins, the same two binaries, a discarded 2-second warmup,
+and three 5-second runs. The pipeline script concatenates 16
+`wrk.format("GET", "/")` calls. `wrk` counts each parsed
+response, and it records latency once per full burst. It
+printed no socket errors and no non-2xx responses. `-t4`.
+
+```
+taskset -c 4-7 wrk -t4 -c N -d5s -s pipe16.lua http://127.0.0.1:18180/
+taskset -c 4-7 wrk -t4 -c N -d5s http://127.0.0.1:18180/
+```
+
+| connections | depth | before | after | after / before |
+| --- | --- | --- | --- | --- |
+| 512 | 16 | 301,395 (249,983–331,915) | 788,215 (638,728–1,009,546) | 2.62× |
+| 64 | 16 | 342,297 (312,900–380,834) | 793,045 (765,299–882,501) | 2.32× |
+| 512 | 1 | 245,996 (245,828–248,233) | 231,986 (230,315–256,042) | 0.94× |
+| 64 | 1 | 253,303 (249,929–272,386) | 253,738 (252,426–255,748) | 1.00× |
+
+The depth-16 ratio is the same story as `bench/loadgen`. The
+depth-1 cells stay inside the spread of the loadgen sittings.
