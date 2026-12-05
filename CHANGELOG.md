@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `examples/static/static.c` serves `GET` and `HEAD /static/<name>`
+  as `c/muro-static` (plain HTTP/1.1) and `c/muro-static-tls`
+  (HTTP/1.1 and HTTP/2 over TLS). The directory is `--static-dir`,
+  then `MURO_HTTP_STATIC_DIR`, then `/data/static`. A `.br` or `.gz`
+  sibling is chosen from `Accept-Encoding` and sent with the
+  original `Content-Type`. A `Range` is always the original file.
+  The body is `pread` through `pull`. `MuroHttpResponse.pull_end`
+  runs once when the host drops a pull, which is how the file
+  descriptor is closed if the client goes away mid-body. There is
+  no `sendfile` and no on-the-fly compression.
 - The C host writes several HTTP/1.1 responses in one `write(2)`,
   or one `SSL_write` under TLS, when those responses were already
   produced from bytes in hand. `StepOut.more` is 1 when the receive

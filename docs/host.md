@@ -90,7 +90,17 @@ host closes. That keeps unread body bytes from being parsed as the
 next request. `MuroHttpResponse.pull` is the response side. With
 `has_length`, the host writes `Content-Length` and then the pull's
 bytes. Without a length, HTTP/1.1 is chunked and HTTP/1.0 is the
-raw bytes followed by close. `HEAD` does not call `pull`. The
+raw bytes followed by close. `HEAD` does not call `pull`.
+`pull_end`, when set, runs once when the host drops that pull: the
+body finished, `pull` returned -1, the connection closed with the
+pull still stored, or the response did not keep the pull (`HEAD`, a
+handler that returned -1, a response that did not fit). The argument
+is `pull_user`. The callback must not call back into the host. NULL
+means there is nothing to release. A file body is read with `pread`
+into that pull window. `sendfile` is not wired in. A later use of it
+has to keep the same per-connection tail, the same pipelined batch,
+and the same short-write order as a pull. TLS and HTTP/2 still copy
+through the existing write path. The
 default max body is 8388608. `0` rejects every positive length.
 A length equal to the max is accepted, including 0. `--max-body`
 and `MURO_HTTP_MAX_BODY` set it. Once the headers are
