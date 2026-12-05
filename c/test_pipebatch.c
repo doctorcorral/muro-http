@@ -271,7 +271,7 @@ static int recv_frames(int fd, uint8_t *buf, size_t cap, const int *head_at, int
   }
 }
 
-static int read_log(int *nwrite, size_t *sum) {
+static int read_log_once(int *nwrite, size_t *sum) {
   FILE *f;
   char line[64];
   *nwrite = 0;
@@ -288,6 +288,24 @@ static int read_log(int *nwrite, size_t *sum) {
   }
   fclose(f);
   return 0;
+}
+
+/* The server appends a log line after its write returns, so a
+   client that has read the whole reply can look before the last
+   line is there (slow under sanitizers). Read until the log exists
+   and has stopped growing for two reads 20 ms apart. */
+static int read_log(int *nwrite, size_t *sum) {
+  int prev_n = -1;
+  size_t prev_sum = 0;
+  int i;
+  for (i = 0; i < 100; i++) {
+    int rc = read_log_once(nwrite, sum);
+    if (rc == 0 && *nwrite > 0 && *nwrite == prev_n && *sum == prev_sum) return 0;
+    prev_n = rc == 0 ? *nwrite : -1;
+    prev_sum = rc == 0 ? *sum : 0;
+    usleep(20000);
+  }
+  return read_log_once(nwrite, sum);
 }
 
 static void log_reset(char *path, size_t cap) {
