@@ -411,10 +411,12 @@ c-sanitize-tls:
 	$(MAKE) c-tls-check CFLAGS="$(SAN_CFLAGS)" LDFLAGS="$(SAN_LDFLAGS)"
 
 # h2spec 2.6.0 (default suite, then --strict) against the default
-# and the reference-step -tls servers. Not part of c-check: it needs h2spec on PATH (or H2SPEC)
-# and the openssl CLI.
-c-h2spec: c/muro-hello-tls c/muro-hello-ref-tls
+# and the reference-step servers, over TLS and over cleartext prior
+# knowledge. Not part of c-check: it needs h2spec on PATH (or H2SPEC).
+# The TLS runs also need the openssl CLI.
+c-h2spec: c/muro-hello-tls c/muro-hello-ref-tls c/muro-hello c/muro-hello-ref
 	sh c/h2spec.sh c/muro-hello-tls c/muro-hello-ref-tls
+	sh c/h2spec.sh --cleartext c/muro-hello c/muro-hello-ref
 
 # The suite starts the server with --wait epoll, so it is not part
 # of c-check (the macOS job uses kqueue). Linux CI runs this target.
