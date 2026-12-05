@@ -145,6 +145,16 @@ int main(void) {
 
   classify_of("host-missing", "GET /health HTTP/1.1\r\n\r\n", ST_BAD, 0, 0);
   classify_of("host-dup", "GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-userinfo", "GET / HTTP/1.1\r\nHost: user@t\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-path", "GET / HTTP/1.1\r\nHost: t/x\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-empty", "GET / HTTP/1.1\r\nHost: \r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-empty-10", "GET / HTTP/1.0\r\nHost: \r\n\r\n", ST_OK, 1, K_NO);
+  classify_of("host-empty-abs", "GET http://t/ HTTP/1.1\r\nHost: \r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-empty-star", "OPTIONS * HTTP/1.1\r\nHost: \r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-comma", "GET / HTTP/1.1\r\nHost: t, u\r\n\r\n", ST_BAD, 0, 0);
+  classify_of("host-port", "GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-v6", "GET / HTTP/1.1\r\nHost: [::1]:80\r\n\r\n", ST_OK, 1, K_YES);
+  classify_of("host-pct", "GET / HTTP/1.1\r\nHost: a%2Cb\r\n\r\n", ST_OK, 1, K_YES);
   classify_of("http10", "GET /health HTTP/1.0\r\n\r\n", ST_OK, 1, K_NO);
   classify_of("http10-dup", "GET /health HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", ST_BAD, 0, 0);
   classify_of("close", "GET /health HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", ST_OK, 1,

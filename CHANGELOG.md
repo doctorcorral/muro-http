@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- HTTP/1.1 request validation rejects a `Host` value with userinfo, a
+  path, a raw comma, or any other byte outside the host grammar, and
+  rejects an empty `Host` on an HTTP/1.1 origin-form request (RFC 9112
+  section 3.2). An empty `Host` on asterisk-form, absolute-form, or
+  HTTP/1.0 stays legal. A chunk extension is checked against the
+  `chunk-ext` grammar and then ignored (RFC 9112 section 7.1.1): a
+  bare semicolon, a token that is not `tchar`, or a control character
+  is 400. Bytes at or above 128 on the request line are 400. A
+  percent-encoded octet in the target stays, including `%C0%AF`.
+  `OPTIONS *` stays accepted (RFC 9112 section 3.2.4). A request line
+  with no LF in the first 16384 bytes is 414 when that window contains
+  a SP, 501 when every byte is `tchar`, and 400 otherwise (RFC 9112
+  section 3, RFC 9110 section 9.1). 414 stays reserved for the
+  request-target. `capCode` in `priv/muro/http/step.muro` and
+  `limit_which` in `c/step.c` share that split. The reference step
+  computes it in C because that is where it already chooses 414 and
+  431.
 - The default C HTTP/1.1 step is now the checked book path:
   `c/step_book.c` over the generated slice from
   `priv/muro/http/step.muro`. Every server (`c/muro-hello`,

@@ -1132,6 +1132,16 @@ static int cap_buf(int which, char **out, const char **word, uint64_t *code) {
     memcpy(req + 5 + 17000, tail, tail_n + 1);
     *word = "uri too long";
     *code = 414;
+  } else if (which == 2) {
+    memset(req, 'A', 17000);
+    memcpy(req + 17000, tail, tail_n + 1);
+    *word = "unimplemented";
+    *code = 501;
+  } else if (which == 0) {
+    memset(req, '(', 17000);
+    memcpy(req + 17000, tail, tail_n + 1);
+    *word = "malformed";
+    *code = 400;
   } else {
     memcpy(req, head, head_n);
     memset(req + head_n, 'b', 17000);
@@ -1176,8 +1186,9 @@ static int cap_span(int which, const char *name) {
     end = http_step_headerEnd(sl);
     cap = http_step_capCode(sl);
     /* Both scripted caps close the header block, so headersDone is
-       true and headerEnd is past 16384. capCode splits them: no LF in
-       the first 16384 bytes is 414, a line that fit is 431. */
+       true and headerEnd is past 16384. capCode splits a window with
+       no LF: a SP is 414, tchar with no SP is 501, any other byte is
+       400. A request line that fit is 431. */
     if (!done || end <= 16384 || cap != code) {
       fprintf(stderr, "%s: headersDone %d headerEnd %llu cap %llu code %llu\n", name, done,
               (unsigned long long)end, (unsigned long long)cap, (unsigned long long)code);
@@ -3824,6 +3835,8 @@ int main(void) {
   if (owe_short(BAD, 10, 400, "malformed", "400-short") < 0) return 1;
   if (owe_edges(BAD, 10, 400, "malformed", "400-edges") < 0) return 1;
   if (cap_span(6, "cap-414") < 0) return 1;
+  if (cap_span(2, "cap-501") < 0) return 1;
+  if (cap_span(0, "cap-400") < 0) return 1;
   if (cap_span(7, "cap-431") < 0) return 1;
 
   if (keep_alive() < 0) return 1;
