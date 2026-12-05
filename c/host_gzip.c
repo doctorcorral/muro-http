@@ -441,17 +441,40 @@ static int vary_covered(const uint8_t *h, size_t n, int *has) {
   return 0;
 }
 
-static int strong_etag(const uint8_t *h, size_t n) {
+/* A strong ETag value starts with a DQUOTE. Weak values start with W/. */
+static int etag_value_strong(const uint8_t *h, size_t vs, size_t ve) {
+  return ve > vs && h[vs] == '"';
+}
+
+/* rebuild_headers writes this prefix, the original value, and CRLF. */
+enum { WEAK_ETAG_PREFIX_N = 8 };
+
+static size_t weak_etag_line_n(size_t value_n) {
+  return (size_t)WEAK_ETAG_PREFIX_N + value_n + 2;
+}
+
+/* Bytes added when every strong ETag line is rewritten the way
+   rebuild_headers rewrites it. 0 when there is no strong ETag or
+   every rewritten line is no longer than the original. */
+static size_t etag_weaken_grow(const uint8_t *h, size_t n) {
   size_t i = 0;
+  size_t grow = 0;
   if (!h || n == 0) return 0;
   while (i < n) {
     size_t ls, le, next, vs, ve;
     int rc = next_line(h, n, i, &ls, &le, &next);
-    if (rc <= 0) return 0;
-    if (line_name(h, ls, le, "etag", &vs, &ve) && ve > vs && h[vs] == '"') return 1;
+    if (rc <= 0) return grow;
+    if (line_name(h, ls, le, "etag", &vs, &ve) && etag_value_strong(h, vs, ve)) {
+      size_t neu = weak_etag_line_n(ve - vs);
+      size_t old = (le - ls) + 2;
+      if (neu > old) {
+        if (grow > SIZE_MAX - (neu - old)) return SIZE_MAX;
+        grow += neu - old;
+      }
+    }
     i = next;
   }
-  return 0;
+  return grow;
 }
 
 static int hdr_add(HostGzip *g, size_t *used, const void *p, size_t n) {
@@ -473,6 +496,12 @@ static int hdr_add(HostGzip *g, size_t *used, const void *p, size_t n) {
   if (n) memcpy(g->hdr + *used, p, n);
   *used += n;
   return 0;
+}
+
+static int add_weak_etag(HostGzip *g, size_t *used, const uint8_t *val, size_t val_n) {
+  if (hdr_add(g, used, "ETag: W/", (size_t)WEAK_ETAG_PREFIX_N) < 0) return -1;
+  if (hdr_add(g, used, val, val_n) < 0) return -1;
+  return hdr_add(g, used, "\r\n", 2);
 }
 
 /* Bytes added when a Vary line is inserted or rewritten so that it
@@ -508,7 +537,7 @@ static size_t vary_grow(const uint8_t *h, size_t n, int has_vary) {
 /* Build the replacement header block into g->hdr. 0 and *out set.
    -1 leaves the caller on the original headers. */
 static int rebuild_headers(HostGzip *g, const uint8_t *h, size_t n, int add_vary, int add_ce,
-                           int weak_etag, const uint8_t **out, size_t *out_n) {
+                           const uint8_t **out, size_t *out_n) {
   size_t i = 0;
   size_t used = 0;
   int vary_done = 0;
@@ -526,9 +555,8 @@ static int rebuild_headers(HostGzip *g, const uint8_t *h, size_t n, int add_vary
       free(copy);
       return -1;
     }
-    if (weak_etag && line_name(h, ls, le, "etag", &vs, &ve) && ve > vs && h[vs] == '"') {
-      if (hdr_add(g, &used, "ETag: W/", 8) < 0 || hdr_add(g, &used, h + vs, ve - vs) < 0 ||
-          hdr_add(g, &used, "\r\n", 2) < 0) {
+    if (add_ce && line_name(h, ls, le, "etag", &vs, &ve) && etag_value_strong(h, vs, ve)) {
+      if (add_weak_etag(g, &used, h + vs, ve - vs) < 0) {
         free(copy);
         return -1;
       }
@@ -706,9 +734,9 @@ void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_
   if (!is_head && body_n > 0 && ae_yes(&ae)) {
     if (compress_body(live, body, body_n, &zn) == 0 && zn < body_n) {
       size_t grow = add_vary ? vary_grow(h, hn, has_vary) : 0;
-      size_t weaken = strong_etag(h, hn) ? 3 : 0;
+      size_t weaken = etag_weaken_grow(h, hn);
       size_t extra;
-      if (hn <= SIZE_MAX - grow && grow + 24 <= SIZE_MAX - weaken &&
+      if (weaken != SIZE_MAX && hn <= SIZE_MAX - grow && grow + 24 <= SIZE_MAX - weaken &&
           hn <= SIZE_MAX - (grow + 24 + weaken)) {
         extra = hn + grow + 24 + weaken;
         if (frame_fits(zn, extra, reason_len_of(resp), out_cap, 0)) do_zip = 1;
@@ -727,7 +755,12 @@ void host_gzip_apply(const MuroHttpRequest *req, MuroHttpResponse *resp, int is_
       add_vary = 0;
   }
   if (!add_vary && !do_zip) return;
-  if (rebuild_headers(live, h, hn, add_vary, do_zip, do_zip && strong_etag(h, hn), &nh, &nhn) < 0)
+  if (rebuild_headers(live, h, hn, add_vary, do_zip, &nh, &nhn) < 0)
+    return;
+  /* Recheck the rebuilt header block so a budget miss cannot
+     hand host_copy_response a frame that does not fit. */
+  if (!frame_fits(do_zip ? zn : body_n, nhn, reason_len_of(resp), out_cap,
+                  (!do_zip && is_head) ? 1 : 0))
     return;
   resp->headers = (const char *)nh;
   resp->headers_len = nhn;

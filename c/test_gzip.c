@@ -401,6 +401,66 @@ static void check_apply(void) {
   }
   host_gzip_shutdown();
   muro_http_config_init(&cfg);
+  cfg.gzip = 1;
+  cfg.gzip_min_bytes = 0;
+  expect(host_gzip_install(&cfg) == 0, "install min 0");
+  {
+    /* Two strong ETags: the frame budget must count +2 for each
+       "ETag: \"one\"\r\n" -> "ETag: W/\"one\"\r\n" rewrite, not
+       +3 once. A cap that a one-line budget would accept must
+       keep the uncompressed body instead of failing to frame. */
+    static const char twoetag[] =
+        "Content-Type: application/json\r\nETag: \"one\"\r\nETag: \"two\"\r\n";
+    enum { FRAME_FIXED = 96 };
+    uint8_t small[40];
+    size_t typ_n = sizeof twoetag - 1;
+    size_t zn, cl, x, need_wrong, need_actual, cap;
+    memset(small, 'a', sizeof small);
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = twoetag;
+    resp.headers_len = typ_n;
+    resp.body = small;
+    resp.body_len = sizeof small;
+    host_gzip_apply(&req, &resp, 0, 69632);
+    expect(header_has(&resp, "Content-Encoding: gzip\r\n"), "two etag gzip");
+    expect(header_has(&resp, "ETag: W/\"one\"\r\n"), "two etag first weak");
+    expect(header_has(&resp, "ETag: W/\"two\"\r\n"), "two etag second weak");
+    expect(!header_has(&resp, "ETag: \"one\"\r\n"), "two etag first strong gone");
+    expect(!header_has(&resp, "ETag: \"two\"\r\n"), "two etag second strong gone");
+    expect(resp.body_len > 0 && resp.body_len < sizeof small, "two etag smaller");
+    zn = resp.body_len;
+    cl = 1;
+    x = zn;
+    while (x >= 10 && cl < 20) {
+      x /= 10;
+      cl++;
+    }
+    need_wrong = (size_t)FRAME_FIXED + 2 + cl + typ_n + 23 + 24 + 3 + zn;
+    need_actual = (size_t)FRAME_FIXED + 2 + cl + typ_n + 23 + 24 + 4 + zn;
+    expect(need_actual > need_wrong, "two etag budget gap");
+    cap = need_wrong;
+    fill_req(&req, two);
+    memset(&resp, 0, sizeof resp);
+    resp.status = 200;
+    resp.reason = "OK";
+    resp.reason_len = 2;
+    resp.headers = twoetag;
+    resp.headers_len = typ_n;
+    resp.body = small;
+    resp.body_len = sizeof small;
+    host_gzip_apply(&req, &resp, 0, cap);
+    expect(resp.body == small && resp.body_len == sizeof small, "two etag tight body");
+    expect(!header_has(&resp, "Content-Encoding:"), "two etag tight encoding");
+    expect(header_has(&resp, "ETag: \"one\"\r\n"), "two etag tight first strong");
+    expect(header_has(&resp, "ETag: \"two\"\r\n"), "two etag tight second strong");
+    expect(!header_has(&resp, "ETag: W/\"one\""), "two etag tight not weakened");
+  }
+  host_gzip_shutdown();
+  muro_http_config_init(&cfg);
   expect(host_gzip_install(&cfg) == 0, "install off");
   fill_req(&req, two);
   memset(&resp, 0, sizeof resp);
