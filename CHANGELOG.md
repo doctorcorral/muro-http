@@ -28,6 +28,20 @@
   any other key, a duplicate, an empty pair, or a sum that does not
   fit in 64 bits is 400 `bad\n`. Any other method is 405 `method\n`.
 
+- Optional gzip for a buffered handler response. `--gzip` and
+  `MURO_HTTP_GZIP` (default off; the environment value is `0` or
+  `1`), `--gzip-min-bytes` and `MURO_HTTP_GZIP_MIN_BYTES` (default
+  256), `--gzip-level` and `MURO_HTTP_GZIP_LEVEL` (1 through 9,
+  default 1). The host compresses after the handler returns, once
+  per request, with no cache of compressed bodies. A match sets
+  `Content-Encoding: gzip`, leaves `Content-Type` unchanged, and
+  lets `Content-Length` follow the compressed size. A strong `ETag`
+  becomes weak. `Vary: Accept-Encoding` is sent for an eligible
+  response even when the client did not ask for gzip. `HEAD` is not
+  compressed. `br` is not implemented. HTTP/2 uses the same rewrite
+  on a buffered response. The host links zlib (`pkg-config zlib`,
+  otherwise `-lz`).
+
 - `examples/json` serves `GET /json/{count}?m={multiplier}` as
   `c/muro-json` and `c/muro-json-tls`. The 50-item dataset is loaded
   at startup from `/data/dataset.json`, or from `--dataset` /

@@ -35,6 +35,20 @@ ifeq ($(OPENSSL_LIBS),)
   endif
 endif
 
+# zlib is linked into every binary that links the host, including
+# the plain servers. pkg-config is the usual discovery. Override
+# ZLIB_CFLAGS or ZLIB_LIBS when that result is wrong, for example
+# ZLIB_LIBS="-lz".
+ifndef ZLIB_CFLAGS
+  ZLIB_CFLAGS := $(shell pkg-config --cflags zlib 2>/dev/null)
+endif
+ifndef ZLIB_LIBS
+  ZLIB_LIBS := $(shell pkg-config --libs zlib 2>/dev/null)
+endif
+ifeq ($(ZLIB_LIBS),)
+  ZLIB_LIBS := -lz
+endif
+
 bench/loadgen: bench/loadgen.c
 	$(CC) -Wall -Wextra -Werror -std=c11 -O2 -o $@ bench/loadgen.c -pthread
 
@@ -144,7 +158,10 @@ c/json.o: examples/json/json.c c/muro_http.h
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
 H2OBJS = c/host_h2.o c/h2.o c/hpack.o c/h2sem.o
-HOST_COMMON = c/host.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/render.o $(H2OBJS) $(CORE)
+HOST_COMMON = c/host.o c/host_poll.o c/host_render.o c/host_date.o c/host_stream.o c/h2c.o c/host_gzip.o c/render.o $(H2OBJS) $(CORE)
+
+c/host_gzip.o: c/host_gzip.c c/host_gzip.h c/muro_http.h
+	$(CC) $(CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/host_gzip.c
 # The default host. The generated step slice plus the buffer adapter
 # (c/step_book.c) decide each HTTP/1.1 connection fact, so every
 # server below and the -tls builds link this step.
@@ -256,8 +273,8 @@ c/host_h2_test.o: c/host_h2.c c/host_h2.h
 c/test_h2_host.o: c/test_h2_host.c c/host_h2.h
 	$(CC) $(CFLAGS) -DMURO_H2_TEST_HOOKS -c -o $@ c/test_h2_host.c
 
-c/test_h2_host: c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o
-	$(CC) $(LDFLAGS) -o $@ c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o
+c/test_h2_host: c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o
+	$(CC) $(LDFLAGS) -o $@ c/test_h2_host.o c/host_h2_test.o c/h2.o c/hpack.o c/h2sem.o c/host_date.o c/shim.o c/host_gzip.o $(ZLIB_LIBS)
 
 c/test_sess: c/test_sess.o c/session.o c/shim.o
 	$(CC) $(LDFLAGS) -o $@ c/test_sess.o c/session.o c/shim.o
@@ -293,35 +310,35 @@ c/test_hello: c/test_hello.o
 	$(CC) $(LDFLAGS) -o $@ c/test_hello.o
 
 c/test_serve: c/test_serve.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_serve.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_serve.o $(HOST) $(ZLIB_LIBS)
 
 c/test_workers: c/test_workers.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_workers.o $(HOST) $(ZLIB_LIBS)
 
 c/test_transport: c/test_transport.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_transport.o $(HOST) $(ZLIB_LIBS)
 
 c/muro-httpd: c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) -lsqlite3
+	$(CC) $(LDFLAGS) -o $@ c/httpd.o c/app.o c/route_glue.o c/host_body.o c/body.o c/decide.o c/route.o c/jwt.o c/json_text.o c/store.o $(HOST) $(ZLIB_LIBS) -lsqlite3
 
 c/muro-hello: c/hello.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(HOST) $(ZLIB_LIBS)
 
 # c/step_book.c compiled with -DMURO_STEP_BOOK exports muro_http_step
 # and the rest of the step API. c/step_book.o (no macro) is the same
 # adapter for the differential driver c/test_step_slice, which links it
 # next to the reference step.
-c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_stream.h c/generated/step_slice.h
+c/step_book_host.o: c/step_book.c c/step_book.h c/step.h c/host_render.h c/host_stream.h c/host_gzip.h c/generated/step_slice.h
 	$(CC) $(CFLAGS) -DMURO_STEP_BOOK -c -o $@ c/step_book.c
 
 c/test_book_host: c/test_book_host.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_book_host.o $(HOST) $(ZLIB_LIBS)
 
 c/muro-stream: c/stream.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/stream.o $(HOST) $(ZLIB_LIBS)
 
 c/muro-json: c/json.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/json.o $(HOST) $(ZLIB_LIBS)
 
 c/test_http11: c/test_http11.o
 	$(CC) $(LDFLAGS) -o $@ c/test_http11.o
@@ -330,20 +347,20 @@ c/test_pipebatch: c/test_pipebatch.o
 	$(CC) $(LDFLAGS) -o $@ c/test_pipebatch.o
 
 c/test_step: c/mem_adapter.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(HOST) $(ZLIB_LIBS)
 
 c/test_step_ref: c/mem_adapter.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/mem_adapter.o $(REF_HOST) $(ZLIB_LIBS)
 
 # The reference servers: the same programs on the handwritten step.
 c/muro-hello-ref: c/hello.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/hello.o $(REF_HOST) $(ZLIB_LIBS)
 
 c/muro-count: c/count.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/count.o $(HOST) $(ZLIB_LIBS)
 
 c/muro-count-ref: c/count.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/count.o $(REF_HOST) $(ZLIB_LIBS)
 
 # The book defines onBufV, the clock-free read verdict. Rename that
 # definition so every call, including the one in onBuf, goes through
@@ -362,7 +379,7 @@ c/step_slice_memo.o: c/step_slice_memo.c c/generated/step_slice.h c/shim.h
 # adapter and the slice. Links REF_HOST, plus the adapter without
 # -DMURO_STEP_BOOK so the two do not collide.
 c/test_step_slice: c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_step_slice.o c/step_slice.o c/step_slice_memo.o c/step_book.o $(REF_HOST) $(ZLIB_LIBS)
 
 # TLS builds. Same host and book objects as the plain servers. The
 # transport is chosen at run time: no --tls-cert, no TLS.
@@ -376,22 +393,28 @@ c/json_tls.o: examples/json/json.c c/host_tls.h c/muro_http.h
 	$(CC) $(CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/json/json.c
 
 c/muro-json-tls: c/json_tls.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/json_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-hello-tls: c/hello_tls.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-hello-ref-tls: c/hello_tls.o c/host_tls.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/hello_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
+
+c/test_gzip.o: c/test_gzip.c c/host_gzip.h c/muro_http.h
+	$(CC) $(CFLAGS) $(ZLIB_CFLAGS) -c -o $@ c/test_gzip.c
+
+c/test_gzip: c/test_gzip.o $(HOST)
+	$(CC) $(LDFLAGS) -o $@ c/test_gzip.o $(HOST) $(ZLIB_LIBS)
 
 c/count_tls.o: examples/count/count.c c/host_tls.h c/muro_http.h
 	$(CC) $(CFLAGS) -DMURO_HTTP_TLS -c -o $@ examples/count/count.c
 
 c/muro-count-tls: c/count_tls.o c/host_tls.o $(HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c/muro-count-ref-tls: c/count_tls.o c/host_tls.o $(REF_HOST)
-	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS)
+	$(CC) $(LDFLAGS) -o $@ c/count_tls.o c/host_tls.o $(REF_HOST) $(OPENSSL_LIBS) $(ZLIB_LIBS)
 
 c-tls: c/muro-hello-tls c/muro-hello-ref-tls
 
@@ -428,7 +451,7 @@ c-conformance: c/muro-hello c/muro-hello-ref
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_ws c/muro-ws-echo
+c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/muro-json c/muro-json-tls c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_gzip c/test_ws c/muro-ws-echo
 	./c/test_classify
 	./c/test_h2
 	./c/test_h2c_decide
@@ -452,6 +475,8 @@ c-check: bench/loadgen c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/tes
 	./c/test_workers
 	./c/test_transport
 	./c/test_hello
+	./c/test_gzip
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_gzip.py c/muro-hello c/muro-hello-ref c/muro-hello-tls
 	./c/test_e2e c/muro-httpd
 	./c/test_http11
 	./c/test_pipebatch
@@ -476,7 +501,7 @@ c-sanitize:
 
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/muro-json c/muro-json-tls c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_gzip c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_h2c_decide c/test_h2c c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.
@@ -489,15 +514,15 @@ FUZZ_CFLAGS = -std=c11 -g -O1 -fno-omit-frame-pointer -fno-sanitize-recover=unde
 # again. render.c is separate. The default fuzz target links the
 # default step: the adapter (compiled with -DMURO_STEP_BOOK) and the
 # patched slice with its memo. The -ref target links c/step.c.
-FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/generated/session.c c/generated/admit.c c/generated/render.c
+FUZZ_COMMON = c/shim.c c/proto.c c/admit_glue.c c/host_render.c c/host_stream.c c/host_gzip.c c/conn.patched.c c/scan_cache.c c/step_memo.c c/view_memo.c c/generated/session.c c/generated/admit.c c/generated/render.c
 FUZZ_SRCS = fuzz/step_fuzz.c c/step_book.c c/step_slice.patched.c c/step_slice_memo.c $(FUZZ_COMMON)
 FUZZ_REF_SRCS = fuzz/step_fuzz.c c/step.c $(FUZZ_COMMON)
 
-fuzz/step_fuzz: $(FUZZ_SRCS) c/step.h c/step_book.h c/shim.h c/host_stream.h c/host_render.h c/generated/step_slice.h
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_SRCS)
+fuzz/step_fuzz: $(FUZZ_SRCS) c/step.h c/step_book.h c/shim.h c/host_stream.h c/host_render.h c/host_gzip.h c/generated/step_slice.h
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -DMURO_STEP_BOOK -o $@ $(FUZZ_SRCS) $(ZLIB_LIBS)
 
-fuzz/step_fuzz_ref: $(FUZZ_REF_SRCS) c/step.h c/shim.h c/host_stream.h c/host_render.h
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -o $@ $(FUZZ_REF_SRCS)
+fuzz/step_fuzz_ref: $(FUZZ_REF_SRCS) c/step.h c/shim.h c/host_stream.h c/host_render.h c/host_gzip.h
+	$(FUZZ_CC) $(FUZZ_CFLAGS) $(ZLIB_CFLAGS) -o $@ $(FUZZ_REF_SRCS) $(ZLIB_LIBS)
 
 fuzz: fuzz/step_fuzz
 

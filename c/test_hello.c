@@ -77,6 +77,9 @@ static pid_t start_hello(const char *env_bind, const char *bind_host, int *port,
     unsetenv("MURO_HTTP_DRAIN_MS");
     unsetenv("MURO_HTTP_WORKERS");
     unsetenv("MURO_HTTP_WAIT");
+    unsetenv("MURO_HTTP_GZIP");
+    unsetenv("MURO_HTTP_GZIP_MIN_BYTES");
+    unsetenv("MURO_HTTP_GZIP_LEVEL");
     unsetenv("MURO_HTTP_DB");
     unsetenv("MURO_HTTP_JWT_KEY");
     unsetenv("SQLITE_PATH");
@@ -365,6 +368,9 @@ static void check_bad_bind(void) {
     unsetenv("MURO_HTTP_BIND");
     unsetenv("MURO_HTTP_WORKERS");
     unsetenv("MURO_HTTP_WAIT");
+    unsetenv("MURO_HTTP_GZIP");
+    unsetenv("MURO_HTTP_GZIP_MIN_BYTES");
+    unsetenv("MURO_HTTP_GZIP_LEVEL");
     execv(bin_path, av);
     _exit(127);
   }

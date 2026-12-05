@@ -9,6 +9,7 @@
 #include "h2sem.h"
 #include "host_h2.h"
 #include "host_date.h"
+#include "host_gzip.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1269,6 +1270,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   status = resp.status;
   pull = resp.pull;
   pull_user = resp.pull_user;
+  if (rc >= 0) host_gzip_apply(&req, &resp, method_is(s, "HEAD"), 0);
   if (rc >= 0 && resp.headers && resp.headers_len) {
 #ifdef MURO_H2_TEST_HOOKS
     if (fail_nth(&h2_fail_resp))
