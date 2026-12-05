@@ -168,6 +168,13 @@ typedef struct MuroHttpConfig {
      serve returns -1 when tls_cert or tls_key is set and this is
      NULL: the binary was built without TLS. */
   const MuroHttpTransport *transport;
+  /* Gzip content-coding for a buffered handler response. Off unless
+     --gzip or MURO_HTTP_GZIP=1. gzip_min_bytes is the smallest body
+     (default 256). gzip_level is the zlib level, 1..9 (default 1).
+     Appended at the end so existing initializers keep their order. */
+  int gzip;
+  int gzip_min_bytes;
+  int gzip_level;
 } MuroHttpConfig;
 
 void muro_http_config_init(MuroHttpConfig *cfg);
@@ -183,7 +190,8 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg);
    or drain_ms has passed. -1 if listen or setup fails, if max_conn
    is outside 1..1024, if workers is outside 1..64, if h2_max_streams
    is outside 0..256, if workers is above 1 and the port is 0, or if
-   max_body or drain_ms is negative.
+   max_body or drain_ms is negative, or gzip is on and zlib setup
+   fails.
    -2 if the bind host is empty or not an IPv4 address. Every
    successful listen prints "listening <host> <port>", including
    port 0. workers above 1 prints one line per listening socket.

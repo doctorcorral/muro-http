@@ -21,6 +21,7 @@
 #include "shim.h"
 #include "host_render.h"
 #include "host_stream.h"
+#include "host_gzip.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -640,6 +641,7 @@ static int pump(HttpStep *st, const StepIn *in, StepOut *out) {
         continue;
       }
       if (force) resp.close_after = 1;
+      host_gzip_apply(&req, &resp, st->is_head, st->out_cap);
       if (begin_reply(st, in, out, &resp) < 0) {
         if (resp.owe_status) st->owe = 1;
         close_out(st, out);

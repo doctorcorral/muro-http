@@ -8,6 +8,7 @@
 #include "step_book.h"
 #include "host_render.h"
 #include "host_stream.h"
+#include "host_gzip.h"
 #include "proto.h"
 #include "step_slice.h"
 
@@ -416,6 +417,7 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
       return r;
     }
     if (force) resp.close_after = 1;
+    host_gzip_apply(&req, &resp, b->is_head, b->out_cap);
   }
   hclose = resp.close_after ? 1u : 0u;
   hbad = (resp.status >= 400 && resp.status <= 599) ? 1u : 0u;
