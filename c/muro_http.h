@@ -82,8 +82,15 @@ int muro_http_header_find(const MuroHttpRequest *req, const char *name, MuroHttp
    close-delimited. HEAD with an unknown length sends no
    Content-Length and no Transfer-Encoding, closes, and does not
    call pull. pull returns >0, 0 at the end, or -1. The host calls
-   it only after the previous window has been written. */
+   it only after the previous window has been written.
+   pull_end runs once when the host drops that pull: the body
+   finished, pull returned -1, the connection closed with the pull
+   still stored, or the host did not keep the pull (HEAD, a handler
+   that returned -1, a response that did not fit). NULL means there
+   is nothing to release. The argument is pull_user. The callback
+   must not call back into the host. */
 typedef int (*MuroHttpPull)(uint8_t *dst, size_t cap, void *user);
+typedef void (*MuroHttpPullEnd)(void *user);
 
 typedef struct MuroHttpResponse {
   int status;
@@ -99,6 +106,7 @@ typedef struct MuroHttpResponse {
   void *pull_user;
   int has_length;
   uint64_t content_length;
+  MuroHttpPullEnd pull_end;
 } MuroHttpResponse;
 
 /* Return 0 to send resp. Return -1 to close without that resp.

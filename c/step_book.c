@@ -206,12 +206,27 @@ static MURO_COLD int park_cont(BookStep *b, const StepIn *in, StepOut *out, uint
   return 0;
 }
 
+/* Drop a stored pull and run pull_end once. A second call is a no-op.
+   The callback sees pull_user. It must not re-enter the step. */
 static void clear_pull(BookStep *b) {
+  MuroHttpPullEnd end;
+  void *user;
+  if (!b) return;
+  end = b->pull_end;
+  user = b->pull_user;
   b->resp_mode = 0;
   b->pull = NULL;
   b->pull_user = NULL;
+  b->pull_end = NULL;
   b->pull_left = 0;
   b->pull_until_end = 0;
+  if (end) end(user);
+}
+
+static void fire_pull_end(int *ended, MuroHttpPullEnd end, void *user) {
+  if (!ended || *ended) return;
+  *ended = 1;
+  if (end) end(user);
 }
 
 /* A WROTE of the parked response advances the send offset. Once any
@@ -298,6 +313,7 @@ static size_t copy_hand_span(BookStep *b, const StepIn *in, const MuroHttpRespon
       b->resp_mode = 1;
       b->pull = resp->pull;
       b->pull_user = resp->pull_user;
+      b->pull_end = resp->pull_end;
       b->pull_left = resp->content_length;
     }
   } else if (span == 4) {
@@ -307,6 +323,7 @@ static size_t copy_hand_span(BookStep *b, const StepIn *in, const MuroHttpRespon
       b->resp_mode = 2;
       b->pull = resp->pull;
       b->pull_user = resp->pull_user;
+      b->pull_end = resp->pull_end;
     }
   } else if (span == 5) {
     n = host_copy_delim(b->out, b->out_cap, (uint64_t)resp->status, reason, reason_n,
@@ -315,6 +332,7 @@ static size_t copy_hand_span(BookStep *b, const StepIn *in, const MuroHttpRespon
       b->resp_mode = 1;
       b->pull = resp->pull;
       b->pull_user = resp->pull_user;
+      b->pull_end = resp->pull_end;
       b->pull_until_end = 1;
     }
   } else {
@@ -369,6 +387,7 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
   uint64_t hpull;
   uint64_t hver;
   uint64_t hhead;
+  int ended = 0;
   if (!b->hin || !b->handler || !b->in) return -1;
   /* prepare_in already ran for a read or idle fact and set captured.
      Resetting again would drop that capture. A pipelined tail is
@@ -391,7 +410,11 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
     /* 400 and 413 are an owed span. overStatus leaves every other
        code outside, and that stays the stuck note. A refusal never
        reaches this call. */
-    if (over) return render_over(b, in, over, note);
+    if (over) {
+      int r = render_over(b, in, over, note);
+      fire_pull_end(&ended, resp.pull_end, resp.pull_user);
+      return r;
+    }
     if (force) resp.close_after = 1;
   }
   hclose = resp.close_after ? 1u : 0u;
@@ -417,6 +440,7 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
     keep = out_field(bk, 10);
     if (phase == 5) {
       clear_pull(b);
+      fire_pull_end(&ended, resp.pull_end, resp.pull_user);
       remember(b, 5, code, 0, 1, 0, 0, 0, 0);
       b->out_len = 0;
       b->out_off = 0;
@@ -439,6 +463,7 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
     }
     if (phase == 3 && code == 500) {
       clear_pull(b);
+      fire_pull_end(&ended, resp.pull_end, resp.pull_user);
       if (render_literal(b, in, 0, 500, note) < 0) {
         *note = MURO_STEP_NOTE_TOO_BIG;
         remember(b, 5, 0, 0, 1, 0, 0, 0, 0);
@@ -467,9 +492,14 @@ static int render_handler(BookStep *b, const StepIn *in, uint64_t book_keep, int
          forces the reply bit, so the image keep becomes 1. */
       b->reply_bit = (hclose || hbad || span == 5) ? 1 : 0;
       b->reply_bad = hbad ? 1 : 0;
+      if (b->pull)
+        ended = 1;
+      else
+        fire_pull_end(&ended, resp.pull_end, resp.pull_user);
       return 0;
     }
     clear_pull(b);
+    fire_pull_end(&ended, resp.pull_end, resp.pull_user);
     if (!fit) {
       *note = MURO_STEP_NOTE_TOO_BIG;
       remember(b, 5, 0, 0, 1, 0, 0, 0, 0);
@@ -670,6 +700,7 @@ void muro_book_bind(BookStep *st, uint8_t *in, size_t in_cap, uint8_t *out, size
 
 void muro_book_shutdown(BookStep *st) {
   if (!st) return;
+  clear_pull(st);
   proto_free(st->proto);
   st->proto = NULL;
   st->hin = NULL;
@@ -1001,6 +1032,7 @@ static void load_http(BookStep *b, HttpStep *st) {
   b->pull_until_end = st->pull_until_end;
   b->pull = st->pull;
   b->pull_user = st->pull_user;
+  b->pull_end = st->pull_end;
   b->pull_left = st->pull_left;
   b->proto = st->proto;
   b->img_half = (int)st->st.muro__as.conn.muro__f_5;
@@ -1050,6 +1082,7 @@ static void store_http(HttpStep *st, const BookStep *b, StepOut *out) {
   st->pull_until_end = b->pull_until_end;
   st->pull = b->pull;
   st->pull_user = b->pull_user;
+  st->pull_end = b->pull_end;
   st->pull_left = b->pull_left;
   st->proto = b->proto;
   st->spare_len = b->spare_len;
@@ -1099,7 +1132,17 @@ void muro_http_step_bind(HttpStep *st, uint8_t *in, size_t in_cap, uint8_t *out,
 }
 
 void muro_http_step_shutdown(HttpStep *st) {
+  MuroHttpPullEnd end;
+  void *user;
   if (!st) return;
+  end = st->pull_end;
+  user = st->pull_user;
+  st->pull = NULL;
+  st->pull_user = NULL;
+  st->pull_end = NULL;
+  st->pull_left = 0;
+  st->pull_until_end = 0;
+  if (end) end(user);
   proto_free(st->proto);
   st->proto = NULL;
 }
