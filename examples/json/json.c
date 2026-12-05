@@ -1,8 +1,8 @@
 /* HttpArena JSON server. GET /json/{count}?m={multiplier} returns the
    first count items of the dataset with total = price * quantity * m.
    The dataset is loaded once at startup. Each response is serialized
-   from that table into body_buf. One worker is one thread, and the
-   host copies body_buf before the next handler call on that worker.
+   from that table into g_body. One worker is one thread, and the
+   host copies g_body before the next handler call on that worker.
    A pointer into this stack would dangle. There is no cache of
    (count, m) bodies.
 

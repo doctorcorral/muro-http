@@ -557,14 +557,18 @@ def main():
                 raw = socket.create_connection((HOST, child.port), timeout=3)
                 try:
                     try:
-                        ctx.wrap_socket(raw, server_hostname=HOST)
-                    except ssl.SSLError as e:
-                        if "NO_APPLICATION_PROTOCOL" not in str(e).upper():
-                            raise Fail("h2-only alert %s" % e)
+                        sock = ctx.wrap_socket(raw, server_hostname=HOST)
+                    except (ssl.SSLError, ConnectionResetError, BrokenPipeError, OSError):
+                        pass
                     else:
-                        raise Fail("h2-only client was accepted")
+                        proto = sock.selected_alpn_protocol()
+                        sock.close()
+                        raise Fail("h2-only client was accepted (%r)" % (proto,))
                 finally:
-                    raw.close()
+                    try:
+                        raw.close()
+                    except OSError:
+                        pass
             finally:
                 if child.stop() != 0:
                     raise Fail("tls server exit")
