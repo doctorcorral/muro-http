@@ -870,6 +870,94 @@ def run_exchange(srv):
         True,
     )
     case(
+        "chunk-ext-bws-sp",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-tab",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\t;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-many",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \t ;ext=value\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-cr",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-bws-digit",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 5;x\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-bws-name",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;name\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-bws-bare",
+        "400 close",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;\r\nhello\r\n0\r\n\r\n",
+        400,
+        b"malformed",
+        True,
+    )
+    case(
+        "chunk-ext-obs",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-qpair",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-multi",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a;b=c\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
+        "chunk-ext-multi-quote",
+        "200 keep-alive",
+        b"POST /echo HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=1;b=\"2\";c\r\nhello\r\n0\r\n\r\n",
+        200,
+        b"hello",
+        False,
+    )
+    case(
         "target-nonascii",
         "400 close",
         b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: t\r\n\r\n",

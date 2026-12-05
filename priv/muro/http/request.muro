@@ -1604,7 +1604,9 @@ def isHex : run Π (+ b : U8) → Bool :=
 -- trailer line has a colon, 32 the trailer line has a byte, 64 the
 -- trailer line is the blank line. While ph is 1, acc is the
 -- chunk-ext state: a bare ";" , a token that is not tchar, or a CTL
--- is bad (RFC 9112 7.1.1). A well-formed extension is ignored.
+-- is bad (RFC 9112 7.1.1). BWS after a size digit is that grammar's
+-- leading BWS and must be followed by ";". A well-formed extension
+-- is ignored.
 -- Trailers are checked for one colon and then dropped. A size that
 -- does not fit in U64 is bad. The host compares rem and total with
 -- max body.
@@ -1640,14 +1642,20 @@ def ckSize : run Π (+ acc : U64) → Π (+ total : U64) → Π (+ fl : U64) →
                               | true => ck (toU64 2) (toU64 0) acc total (withBit (noBit fl (toU64 8)) (toU64 4)) (addi at (toU64 1))
                               | false => ck (toU64 2) (toU64 0) acc total (noBit fl (toU64 8)) (addi at (toU64 1)))
                         | false => ckFail total (addi at (toU64 1)))
-                  | false => ckFail total (addi at (toU64 1))))
+                  | false =>
+                      (match (and (leadWS b) (has fl (toU64 8))) motive (λ _ → Ck)
+                        | true => ck (toU64 1) (toU64 8) acc total (noBit fl (toU64 8)) (addi at (toU64 1))
+                        | false => ckFail total (addi at (toU64 1)))))
 
 -- chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
 -- acc 0 is just after ";", 1 inside the name, 2 BWS after the name,
 -- 3 after "=", 4 inside a token value, 5 inside a quoted-string,
 -- 6 just after the closing quote, 7 the byte of a quoted-pair,
--- 8 BWS that must be followed by another ";". CR ends the extension
--- only in 1, 4, and 6. qdtext and quoted-pair are RFC 9110 5.6.4.
+-- 8 BWS that must be followed by another ";". A size digit followed
+-- by SP or HTAB enters 8 with the size in rem: more BWS stays in 8,
+-- ";" starts the name, and CR or a digit is bad (`5 \r\n`, `5 5;x`).
+-- CR ends the extension only in 1, 4, and 6. qdtext and quoted-pair
+-- are RFC 9110 5.6.4.
 def ckExtGo : run Π (+ ext : U64) → Π (+ rem : U64) → Π (+ total : U64) → Π (+ fl : U64) → Π (+ at : U64) → Ck :=
   λ (+ ext : U64) → λ (+ rem : U64) → λ (+ total : U64) → λ (+ fl : U64) → λ (+ at : U64) →
     ck (toU64 1) ext rem total fl (addi at (toU64 1))
@@ -3045,6 +3053,28 @@ def ck-ext-token : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-
 def ck-ext-nul : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;\x00ext\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
 
 def ck-ext-eq : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-bws-sp : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-tab : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\t;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-many : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \t ;ext=value\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-cr : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-bws-digit : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 5;x\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-bws-name : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;name\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-bws-bare : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5 ;\r\nhello\r\n0\r\n\r\n" ≡ status-malformed : Status} := refl
+
+def ck-ext-obs : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-qpair : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-multi : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a;b=c\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
+
+def ck-ext-multi-quote : evidence {statusOf b"POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5;a=1;b=\"2\";c\r\nhello\r\n0\r\n\r\n" ≡ status-ok : Status} := refl
 
 def badTargetUtf : run Slice :=
   b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: t\r\n\r\n"

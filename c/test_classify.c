@@ -365,6 +365,30 @@ int main(void) {
                  0);
     expect_chunk("ck-hi", hi, 1, 0, 2);
     expect_chunk("ck-ext", ext, 1, 0, 5);
+    expect_chunk("ck-bws-sp",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 ;ext=value\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
+    expect_chunk("ck-bws-cr",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 \r\nhello\r\n0\r\n\r\n",
+                 0, 1, 0);
+    expect_chunk("ck-bws-digit",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5 5;x\r\nhello\r\n0\r\n\r\n",
+                 0, 1, 0);
+    expect_chunk("ck-obs",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=\"\x80\"\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
+    expect_chunk("ck-qpair",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a=\"x\\\"y\"\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
+    expect_chunk("ck-multi",
+                 "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 "5;a;b=c\r\nhello\r\n0\r\n\r\n",
+                 1, 0, 5);
     expect_chunk("ck-trail", trail, 1, 0, 2);
     expect_chunk("ck-bad-size",
                  "POST /p HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nz\r\n", 0, 1, 0);
