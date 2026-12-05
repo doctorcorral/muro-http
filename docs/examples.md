@@ -159,11 +159,13 @@ json-tls profile sends only valid pairs.
 
 `c/muro-json-tls` is the same handler. It calls
 `muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
-A client that offers only `h2` gets `no_application_protocol`. A
-client that offers no ALPN is still served. The json-tls profile
-listens on port 8081 with `--tls-cert` and `--tls-key` (or
-`MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`). Without those flags
-the binary is plain HTTP. `c/test_json_arena.py` checks the pairs
+A client that offers only `h2` gets `no_application_protocol`.
+Clients may see that as any handshake failure, depending on their
+TLS library. A client that offers no ALPN is still served. The
+json-tls profile listens on port 8081 with `--tls-cert` and
+`--tls-key` (or `MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`).
+Without those flags the binary is plain HTTP.
+`c/test_json_arena.py` checks the pairs
 `(1,3)`, `(5,7)`, `(10,2)`, `(15,5)`, `(25,4)`, `(40,8)`, `(50,6)`,
 and others, against `examples/json/dataset.json`, plus the error
 statuses, the dataset path, and HTTP/1.1 over TLS.

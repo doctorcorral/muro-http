@@ -558,7 +558,7 @@ def main():
                 try:
                     try:
                         sock = ctx.wrap_socket(raw, server_hostname=HOST)
-                    except (ssl.SSLError, ConnectionResetError, BrokenPipeError, OSError):
+                    except (ssl.SSLError, OSError):
                         pass
                     else:
                         proto = sock.selected_alpn_protocol()
