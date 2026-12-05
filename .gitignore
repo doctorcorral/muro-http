@@ -36,6 +36,10 @@ c/muro-hello
 c/muro-hello-ref
 c/muro-hello-tls
 c/muro-hello-ref-tls
+c/muro-count
+c/muro-count-ref
+c/muro-count-tls
+c/muro-count-ref-tls
 c/muro-stream
 /bench/loadgen
 /bench/go-hello/go-hello

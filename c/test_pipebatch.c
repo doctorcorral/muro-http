@@ -1178,6 +1178,167 @@ static void check_httpd_500(void) {
   free(got);
 }
 
+/* The handler of c/muro-count bumps a counter and puts the value in
+   the body. A burst that the socket takes in pieces must still show
+   n=1, n=2, ... in order, each once: a handler that ran again for a
+   response the socket had not finished would skip a number. */
+static const char COUNT_BIG[] = "GET /big HTTP/1.1\r\nHost: h\r\n\r\n";
+static const char COUNT_LAST[] = "GET /big HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+
+/* Reads to EOF. Returns bytes read, or -1 on a timeout. */
+static long read_to_eof(int fd, uint8_t *buf, size_t cap) {
+  size_t got = 0;
+  for (;;) {
+    ssize_t r;
+    if (got >= cap) return -1;
+    r = recv(fd, buf + got, cap - got, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0) return -1;
+    if (r == 0) return (long)got;
+    got += (size_t)r;
+  }
+}
+
+/* Checks that `buf` is exactly `want` 200 responses whose bodies
+   start n=first, n=first+1, ... Returns 0 when it is. */
+static int check_sequence(const uint8_t *buf, size_t n, int want, unsigned long first, char *why,
+                          size_t why_cap) {
+  size_t i = 0;
+  int seen = 0;
+  while (i + 9 <= n) {
+    if (memcmp(buf + i, "HTTP/1.1 ", 9) == 0) {
+      if (i + 12 > n || memcmp(buf + i + 9, "200", 3) != 0) {
+        snprintf(why, why_cap, "response %d is not 200", seen);
+        return -1;
+      }
+      seen += 1;
+    }
+    if (buf[i] == '\n' && i + 3 <= n && buf[i + 1] == 'n' && buf[i + 2] == '=') {
+      /* The body of a response begins after its blank line. This
+         is a body line only when the previous two bytes close the
+         header block. */
+      if (i >= 3 && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r') {
+        char *end = NULL;
+        unsigned long v = strtoul((const char *)buf + i + 3, &end, 10);
+        if (end == (const char *)buf + i + 3 || v != first + (unsigned long)(seen - 1)) {
+          snprintf(why, why_cap, "response %d has n=%lu, want %lu", seen, v,
+                   first + (unsigned long)(seen - 1));
+          return -1;
+        }
+      }
+    }
+    i += 1;
+  }
+  if (seen != want) {
+    snprintf(why, why_cap, "%d responses, want %d", seen, want);
+    return -1;
+  }
+  return 0;
+}
+
+static void check_count(const char *bin, const char *name, const char *mode, const char *limit,
+                        int count, int every, int rcvbuf) {
+  char label[112];
+  char why[96];
+  uint8_t *blob = malloc((size_t)count * 64);
+  uint8_t *buf = malloc((size_t)1 << 23);
+  size_t blob_n = 0;
+  size_t one;
+  long got;
+  int port = -1;
+  pid_t pid;
+  int fd;
+  int i;
+  snprintf(label, sizeof label, "%s count %s", name, mode);
+  if (!blob || !buf) {
+    fail(label, "malloc");
+    free(blob);
+    free(buf);
+    return;
+  }
+  /* A /big every `every` requests (1 is all of them), small ones
+     between, then a closing /big. Mixing sizes puts span boundaries
+     at different places. */
+  for (i = 0; i < count - 1; i++) {
+    const char *req = (i % every == every - 1) ? COUNT_BIG : GET1;
+    one = strlen(req);
+    memcpy(blob + blob_n, req, one);
+    blob_n += one;
+  }
+  one = strlen(COUNT_LAST);
+  memcpy(blob + blob_n, COUNT_LAST, one);
+  blob_n += one;
+  g_limit = limit;
+  g_fail = NULL;
+  g_db = NULL;
+  g_jwt = NULL;
+  g_admit = NULL;
+  g_max = NULL;
+  pid = start_bin(bin, &port);
+  g_limit = NULL;
+  if (pid < 0) {
+    free(blob);
+    free(buf);
+    return;
+  }
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) fail(label, "socket");
+  else {
+    struct sockaddr_in addr;
+    struct timeval tv;
+    if (rcvbuf > 0) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    tv.tv_sec = 10;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || send_all(fd, blob, blob_n) < 0)
+      fail(label, "send");
+    else {
+      /* A client that does not read for a while leaves the server
+         with a full socket and a parked batch. */
+      if (rcvbuf > 0) usleep(300000);
+      got = read_to_eof(fd, buf, (size_t)1 << 23);
+      if (got < 0) fail(label, "read");
+      else if (check_sequence(buf, (size_t)got, count, 1, why, sizeof why) < 0) fail(label, why);
+    }
+    close(fd);
+  }
+  /* The counter is the handler's run count. One more request is
+     n=count+1 only if no request ran its handler twice. */
+  {
+    uint8_t one_buf[512];
+    size_t gn = 0;
+    int cfd = dial(port);
+    if (cfd < 0) fail(label, "dial after");
+    else {
+      static const char CLOSE1[] = "GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+      if (send_all(cfd, (const uint8_t *)CLOSE1, sizeof CLOSE1 - 1) < 0) fail(label, "send after");
+      else {
+        got = read_to_eof(cfd, one_buf, sizeof one_buf);
+        gn = got < 0 ? 0 : (size_t)got;
+        if (check_sequence(one_buf, gn, 1, (unsigned long)count + 1, why, sizeof why) < 0)
+          fail(label, why);
+      }
+      close(cfd);
+    }
+  }
+  stop_server(label, pid);
+  free(blob);
+  free(buf);
+}
+
+static void check_count_bin(const char *bin, const char *name) {
+  check_count(bin, name, "limit 7", "7", 40, 3, 0);
+  check_count(bin, name, "limit 1", "1", 12, 2, 0);
+  check_count(bin, name, "limit 1999", "1999", 60, 3, 0);
+  /* About 4.5 MB of responses to a client that does not read: the
+     server's socket buffer fills and a batch is parked. */
+  check_count(bin, name, "stalled reader", NULL, 1500, 1, 1024);
+}
+
 static void check_bin(const char *bin, const char *name) {
   check_burst(bin, name, 1, 0);
   check_burst(bin, name, 2, 1);
@@ -1198,6 +1359,8 @@ int main(void) {
   signal(SIGPIPE, SIG_IGN);
   check_bin("c/muro-hello", "hello");
   check_bin("c/muro-hello-ref", "hello-ref");
+  check_count_bin("c/muro-count", "count");
+  check_count_bin("c/muro-count-ref", "count-ref");
   check_stream_head();
   check_stream_404();
   check_httpd_404();

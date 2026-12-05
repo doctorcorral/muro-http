@@ -562,8 +562,47 @@ def run_pipebatch(tls_bin, cert, key):
         if rc != 0:
             raise Fail("server exit %s" % rc)
 
+    count_bin = os.path.join(
+        os.path.dirname(tls_bin), os.path.basename(tls_bin).replace("muro-hello", "muro-count")
+    )
+
+    def counted(env, total, rcvbuf=None, pause=0.0, big_all=False):
+        """c/muro-count numbers each handler run in the body. Every
+        response must carry the next number, once, in order, even when
+        the socket takes the burst in pieces."""
+        srv = Srv(count_bin, ["--tls-cert", cert, "--tls-key", key, "--idle-ms", "20000"], env=env)
+        rc = 1
+        try:
+            raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if rcvbuf:
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            raw.settimeout(10)
+            raw.connect((HOST, srv.port))
+            s = client_ctx().wrap_socket(raw, suppress_ragged_eofs=False)
+            s.sendall(b"".join(get("/big" if big_all or i % 3 == 1 else "/") for i in range(total)))
+            time.sleep(pause)
+            rest = b""
+            for i in range(1, total + 1):
+                st, _, body, rest = read_resp(s, rest)
+                if st != 200 or not body.startswith(b"n=%d\n" % i):
+                    raise Fail("response %d: %d %r" % (i, st, body[:12]))
+            if rest:
+                raise Fail("extra %r" % rest[:40])
+            # One more request is n=total+1 only if no handler ran twice.
+            s.sendall(get())
+            st, _, body, rest = read_resp(s)
+            if st != 200 or body != b"n=%d\n" % (total + 1):
+                raise Fail("after burst: %d %r" % (st, body[:12]))
+            s.close()
+        finally:
+            rc = srv.stop()
+        if rc != 0:
+            raise Fail("server exit %s" % rc)
+
     check("https-pipeline-batch-16", burst)
     check("https-pipeline-write-limit", partial)
+    check("https-pipeline-count-write-limit", lambda: counted({"MURO_TEST_WRITE_LIMIT": "7"}, 12))
+    check("https-pipeline-count-stalled-reader", lambda: counted({}, 1500, rcvbuf=2048, pause=0.5, big_all=True))
 
 
 def run_conformance(tls_bin, cert, key):
