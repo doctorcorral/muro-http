@@ -1280,6 +1280,8 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
     s->body_idle = 1;
     return;
   }
+  /* An idle preface prefix is not HTTP/2: same as the EOF path. */
+  if (s->app == APP_PROBE) s->app = 1;
   s->deadline = 0;
   memset(&in, 0, sizeof in);
   in.kind = MURO_STEP_NOW;
@@ -1687,8 +1689,9 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
           "and ALPN http/1.1. Without the TLS flags the port is plain HTTP.\n"
           "A cleartext connection is HTTP/2 when its first bytes are the\n"
-          "connection preface (prior knowledge). Any other first byte is\n"
-          "HTTP/1.1 on that same port. An HTTP/1.1 Upgrade to h2c is not used.\n"
+          "connection preface (prior knowledge). The first octet that breaks\n"
+          "the preface prefix makes it HTTP/1.1 on that same port. An HTTP/1.1\n"
+          "Upgrade to h2c is not used.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
           "max-connections is per worker. SIGINT and SIGTERM stop\n"
           "accepting, finish an in-flight request, and close idle\n"

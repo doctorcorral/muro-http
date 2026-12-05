@@ -75,9 +75,10 @@ typedef struct H2Stream {
   int responded;
   int discard;
   int rst_sent;
-  /* 1 once this side has written RST_STREAM. A peer RST sets rst_sent
-     and leaves rst_out at 0, so a later frame in the same read still
-     sends the stream error. */
+  /* 1 once this side has written RST_STREAM for the stream. rst_sent
+     means the stream is reset by either side (a peer RST sets it and
+     writes nothing). A stream error after a peer RST still needs one
+     RST_STREAM from this side, so stream_rst decides on rst_out. */
   int rst_out;
   int block_drop;
   int len_fault;
@@ -494,10 +495,14 @@ static void emit_rst(HostH2 *c, uint64_t sid, uint64_t code) {
 
 /* fSend from idle or closed means the book will not take evSendRst.
    A stream error on a closed stream still needs RST_STREAM on the
-   wire (RFC 9113 5.4.2), and the state stays where fault left it. */
+   wire (RFC 9113 5.4.2), and the state stays where fault left it.
+   A peer RST_STREAM sets rst_sent and writes nothing, so this side
+   still sends one RST_STREAM for a stream error that follows it in
+   the same input. It never sends a second one, and nothing here runs
+   in reply to a bare peer RST_STREAM. */
 static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   h2_Fault f;
-  if (!s || s->rst_sent || c->goaway) return;
+  if (!s || s->rst_out || c->goaway) return;
   f = h2_fault(s->st, h2_muro__tag_Event_evSendRst);
   if (f == h2_muro__tag_Fault_fNone)
     s->st = h2_next(s->st, h2_muro__tag_Event_evSendRst);
@@ -2029,17 +2034,11 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     }
     if (st > 0) {
       /* Count the frame against the connection window, then RST.
-         evSendRst from closed is fSend; stream_rst still sends it.
-         Peer RST sets rst_sent without writing a frame. DATA that
-         arrives in the same read still needs RST_STREAM. */
+         evSendRst from closed is fSend; stream_rst still sends it. */
       int rc = on_data(c, s, sid, flags, p, len);
       if (c->goaway) return -1;
-      if (s && !s->rst_sent)
-        stream_rst(c, s, code);
-      else if (!s || !s->rst_out) {
-        if (s) s->rst_out = 1;
-        emit_rst(c, sid, code);
-      }
+      if (s) stream_rst(c, s, code);
+      else emit_rst(c, sid, code);
       return rc;
     }
     return on_data(c, s, sid, flags, p, len);

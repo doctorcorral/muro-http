@@ -5,7 +5,8 @@
 - A cleartext listener serves HTTP/2 when the first bytes of the
   connection are the 24-octet connection preface (prior knowledge).
   A strict prefix waits for more bytes, including a preface split
-  one byte at a time. Any other first bytes are HTTP/1.1 and are
+  one byte at a time. The first octet that breaks the preface
+  prefix makes the connection HTTP/1.1, and the buffered bytes are
   parsed unchanged. The connection uses the same `c/host_h2.c`
   engine, handler, body limit, stream limit, and idle timeout as
   TLS HTTP/2. A partial preface that ends or sits idle is not
@@ -13,8 +14,10 @@
   the HTTP/1.1 Upgrade to `h2c` because that mechanism was not
   widely deployed, and an `Upgrade: h2c` request is ordinary
   HTTP/1.1. There is no flag to turn this off. TLS listeners are
-  unchanged. `DATA` that follows a peer `RST_STREAM` in the same
-  read still sends `RST_STREAM` `STREAM_CLOSED`. `make c-h2spec`
+  unchanged. A stream error that follows a peer `RST_STREAM`
+  in the same read (`DATA`, a bad `WINDOW_UPDATE`, a frame size
+  error) still sends one `RST_STREAM`, never a second, and nothing
+  is sent in reply to the peer's `RST_STREAM` alone. `make c-h2spec`
   also runs the default and `--strict` suites against
   `c/muro-hello` and `c/muro-hello-ref`. Both pass 145 of 146
   default cases and 146 of 147 strict cases. The remaining case is

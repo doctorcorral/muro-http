@@ -475,9 +475,12 @@ accepted `DATA` frame.
 A connection error queues `GOAWAY` with `last_sid` (the highest
 stream id accepted on `HEADERS`) and the book's code, then the host
 closes after those bytes are written. A stream error sends
-`RST_STREAM` and the connection stays up. `DATA` that follows a
-peer `RST_STREAM` in the same read still sends `RST_STREAM`
-`STREAM_CLOSED`. A bad preface, once the connection is already HTTP/2, is
+`RST_STREAM` and the connection stays up. A stream error that
+follows a peer `RST_STREAM` in the same read (`DATA`, a
+`WINDOW_UPDATE` of 0, a frame size error) still sends one
+`RST_STREAM`, and never a second one for the same stream. Nothing is
+sent in reply to the peer's `RST_STREAM` alone. A bad preface, once the
+connection is already HTTP/2, is
 `GOAWAY` `PROTOCOL_ERROR` after the initial `SETTINGS`. More than
 `h2_max_streams` open streams gets `RST_STREAM` `REFUSED_STREAM`. A second field
 block is trailers and must carry `END_STREAM`; without it the

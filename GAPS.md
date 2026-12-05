@@ -504,8 +504,9 @@ is entered before it sends the rest of the body.
 The books were not changed for that. TLS HTTP/2 still runs only
 after ALPN selects `h2`. A cleartext listener, one with no TLS
 handshake, also serves HTTP/2 when the first bytes are the
-24-octet connection preface. A strict prefix waits. Any other
-first bytes are HTTP/1.1. Only prior knowledge is supported.
+24-octet connection preface. A strict prefix waits. The first
+octet that breaks the preface prefix makes the connection
+HTTP/1.1. Only prior knowledge is supported.
 RFC 9113 deprecated the HTTP/1.1 Upgrade to `h2c` because that
 mechanism was not widely deployed, and an `Upgrade: h2c` request
 is ordinary HTTP/1.1. There is no push, and no response trailers
