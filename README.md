@@ -73,9 +73,46 @@ The same flags are also read from `MURO_HTTP_BIND`, `MURO_HTTP_PORT`,
 variables in `--help`.
 
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
-`GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT), and
-`c/muro-stream`, which pulls chunked and known-length bodies. Those
-servers are documented in [docs/examples.md](docs/examples.md).
+`GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT),
+`c/muro-stream`, which pulls chunked and known-length bodies, and
+`c/muro-json`, the HttpArena JSON endpoint. Those servers are
+documented in [docs/examples.md](docs/examples.md).
+
+### JSON
+
+`examples/json/json.c` answers `GET /json/{count}?m={multiplier}`.
+`count` is an integer from 1 through 50. The body is the first
+`count` items of a 50-item dataset, each with `total` set to
+`price * quantity * m`, wrapped as `{"items":[...],"count":N}`.
+`Content-Type` is `application/json`. The body is serialized for
+that request. The dataset is loaded once at startup.
+
+```sh
+make c/muro-json
+./c/muro-json --port 8080 --dataset examples/json/dataset.json
+curl -s 'http://127.0.0.1:8080/json/5?m=3'
+```
+
+`--dataset` wins over `MURO_HTTP_DATASET`. With neither set, the
+path is `/data/dataset.json`. A missing file, or a file that is not
+a 50-item array of the expected schema, exits 2 before listening.
+A missing or unusable `count` or `m` is 400 `bad\n`. Any other
+method on `/json` is 405 `method\n`. Any other path is 404
+`missing\n`. `m` is a base-10 integer. A product that does not fit
+in 64 bits is 400.
+
+`make c/muro-json-tls` links OpenSSL and calls
+`muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
+The json-tls profile listens on port 8081:
+
+```sh
+./c/muro-json-tls --port 8081 --dataset examples/json/dataset.json \
+  --tls-cert cert.pem --tls-key key.pem
+```
+
+`--tls-cert` and `--tls-key` are the same flags as the hello server
+(`MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`). Without them the
+TLS binary is plain HTTP.
 
 ### HTTPS
 
@@ -313,7 +350,7 @@ and the wait. The backend contract is
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
 | [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455), and the C WebSocket host and echo server (`c/muro-ws-echo`) |
 | [docs/host.md](docs/host.md) | Host loop, reply order, writing a backend, limits |
-| [docs/examples.md](docs/examples.md) | Hello, stream, and challenge servers |
+| [docs/examples.md](docs/examples.md) | Hello, stream, JSON, and challenge servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |
 | [docs/check.md](docs/check.md) | Book checks and C drivers |
 | [docs/protocol-backend.md](docs/protocol-backend.md) | Step/backend contract |
@@ -331,6 +368,7 @@ c/host_tls.c        optional OpenSSL transport (`-tls` builds)
 c/generated/        committed C emit
 examples/hello      c/muro-hello
 examples/stream     c/muro-stream
+examples/json       c/muro-json
 examples/challenge  c/muro-httpd
 examples/adapter    socket-free backend (`c/test_step`)
 lib/, test/         Elixir modules and ExUnit

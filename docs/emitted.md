@@ -43,7 +43,8 @@ Hand-written challenge, under `examples/challenge/`: `httpd.c` (main),
 (SHA-256, HMAC-SHA256, base64url, the HS256 check), `json_text.c`
 (string unescape, the UTF-8 check, and the row JSON), and
 `host_body.c` (the call into `bodyClass`). `examples/hello/hello.c`
-is the second server. `examples/stream/stream.c` is the third. The
+is the second server. `examples/stream/stream.c` is the third.
+`examples/json/json.c` is the HttpArena JSON server (`c/muro-json`). The
 prelude is under `MURO__PRELUDE`.
 `c/admit_glue.c` includes `admit.h` and `session.h` together.
 `conn.o` already
