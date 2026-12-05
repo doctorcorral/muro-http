@@ -18,6 +18,7 @@
 #include "host_stream.h"
 #include "host_h2.h"
 #include "step.h"
+#include "host_gzip.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1226,6 +1227,9 @@ void muro_http_config_init(MuroHttpConfig *cfg) {
   cfg->drain_ms = 1000;
   cfg->workers = 1;
   cfg->h2_max_streams = HOST_H2_DEFAULT_STREAMS;
+  cfg->gzip = 0;
+  cfg->gzip_min_bytes = 256;
+  cfg->gzip_level = 1;
 }
 
 void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
@@ -1245,12 +1249,18 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "  --wait NAME            poll, kqueue, or epoll. default is native\n"
           "  --tls-cert PEM         serve HTTPS with this certificate chain\n"
           "  --tls-key PEM          private key for --tls-cert\n"
+          "  --gzip                 gzip a buffered response when the client accepts it\n"
+          "  --gzip-min-bytes N     smallest body to gzip. default 256\n"
+          "  --gzip-level N         zlib level, 1 through 9. default 1\n"
           "\n"
           "Environment, used when the flag is absent: MURO_HTTP_BIND,\n"
           "MURO_HTTP_PORT, MURO_HTTP_IDLE_MS, MURO_HTTP_MAX_CONNECTIONS,\n"
           "MURO_HTTP_MAX_BODY, MURO_HTTP_DRAIN_MS, MURO_HTTP_WORKERS,\n"
           "MURO_HTTP_H2_MAX_STREAMS, MURO_HTTP_WAIT, MURO_HTTP_TLS_CERT,\n"
-          "MURO_HTTP_TLS_KEY.\n"
+          "MURO_HTTP_TLS_KEY, MURO_HTTP_GZIP, MURO_HTTP_GZIP_MIN_BYTES,\n"
+          "MURO_HTTP_GZIP_LEVEL.\n"
+          "Gzip is off unless --gzip or MURO_HTTP_GZIP=1 (0 or 1 only).\n"
+          "br in Accept-Encoding is ignored. The server links zlib.\n"
           "HTTPS needs a -tls build (OpenSSL). It is TLS 1.2 or newer\n"
           "and ALPN http/1.1. Without the TLS flags the port is plain HTTP.\n"
           "The default bind host is 127.0.0.1. One worker is one process.\n"
@@ -1259,6 +1269,22 @@ void muro_http_config_usage(FILE *out, const MuroHttpConfig *cfg) {
           "connections. Each worker drains itself. The process exits\n"
           "when the drain time is up.\n",
           name);
+}
+
+/* MURO_HTTP_GZIP is only "0" or "1". Anything else, including empty, is an error. */
+static int take_env_bool(const MuroHttpConfig *cfg, const char *env, int *slot) {
+  const char *v = getenv(env);
+  if (!v) return 0;
+  if (v[0] == '0' && v[1] == 0) {
+    *slot = 0;
+    return 0;
+  }
+  if (v[0] == '1' && v[1] == 0) {
+    *slot = 1;
+    return 0;
+  }
+  fprintf(stderr, "%s: bad %s\n", cfg_name(cfg), env);
+  return -1;
 }
 
 static int take_env_i(const MuroHttpConfig *cfg, const char *env, long lo, long hi, int *slot) {
@@ -1299,6 +1325,10 @@ int muro_http_config_env(MuroHttpConfig *cfg) {
     if (cert) cfg->tls_cert = cert;
     if (key) cfg->tls_key = key;
   }
+  if (take_env_bool(cfg, "MURO_HTTP_GZIP", &cfg->gzip) < 0) return -1;
+  if (take_env_i(cfg, "MURO_HTTP_GZIP_MIN_BYTES", 0, 2147483647L, &cfg->gzip_min_bytes) < 0)
+    return -1;
+  if (take_env_i(cfg, "MURO_HTTP_GZIP_LEVEL", 1, 9, &cfg->gzip_level) < 0) return -1;
   bind = getenv("MURO_HTTP_BIND");
   if (bind) {
     if (!bind[0]) {
@@ -1349,6 +1379,10 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
     else cfg->tls_key = val;
     return 1;
   }
+  if (strcmp(a, "--gzip") == 0) {
+    cfg->gzip = 1;
+    return 1;
+  }
   if (strcmp(a, "--wait") == 0) {
     if (*index + 1 >= argc) {
       fprintf(stderr, "%s: --wait needs a value\n", cfg_name(cfg));
@@ -1391,6 +1425,14 @@ int muro_http_config_arg(MuroHttpConfig *cfg, int *index, int argc, char **argv)
     slot = &cfg->h2_max_streams;
     lo = 1;
     hi = HOST_H2_MAX_STREAMS;
+  } else if (strcmp(a, "--gzip-min-bytes") == 0) {
+    slot = &cfg->gzip_min_bytes;
+    lo = 0;
+    hi = 2147483647L;
+  } else if (strcmp(a, "--gzip-level") == 0) {
+    slot = &cfg->gzip_level;
+    lo = 1;
+    hi = 9;
   } else {
     return 0;
   }
@@ -1786,6 +1828,11 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
     rc = -1;
     goto out;
   }
+  if (host_gzip_install(cfg) < 0) {
+    fprintf(stderr, "%s: gzip setup failed\n", sv.name);
+    rc = -1;
+    goto out;
+  }
   if (!channel) {
     printf("listening %s %d\n", sv.bind_host, port);
     fflush(stdout);
@@ -1848,6 +1895,7 @@ static int serve_one(const MuroHttpConfig *cfg, MuroHttpHandler handler, void *u
   if (sv.fatal) rc = -1;
   live_sv = NULL;
 out:
+  host_gzip_shutdown();
   {
     int wr = (int)stop_wake;
     stop_wake = -1;
