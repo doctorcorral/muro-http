@@ -173,6 +173,7 @@ typedef struct HttpStep {
   int pull_done;
   MuroHttpPull pull;
   void *pull_user;
+  MuroHttpPullEnd pull_end;
   uint64_t pull_left;
   struct HostIn *hin;
   MuroHttpHandler handler;

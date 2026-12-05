@@ -80,8 +80,9 @@ in [docs/host.md](docs/host.md).
 
 `make` also builds `c/muro-httpd`, the challenge example (`GET /health`,
 `GET /feed`, `POST /posts`, `POST /posts/:id/like`, SQLite, JWT),
-`c/muro-stream`, which pulls chunked and known-length bodies, and
-`c/muro-json`, the HttpArena JSON endpoint. Those servers are
+`c/muro-stream`, which pulls chunked and known-length bodies,
+`c/muro-json`, the HttpArena JSON endpoint, and `c/muro-static`,
+which serves files under `/static/<name>`. Those servers are
 documented in [docs/examples.md](docs/examples.md).
 
 ### JSON
@@ -366,7 +367,7 @@ and the wait. The backend contract is
 | [docs/h2sem.md](docs/h2sem.md) | HTTP/2 flow-control windows and field-semantics book (RFC 9113) |
 | [docs/websocket.md](docs/websocket.md) | WebSocket framing, UTF-8, Close, and upgrade books (RFC 6455), and the C WebSocket host and echo server (`c/muro-ws-echo`) |
 | [docs/host.md](docs/host.md) | Host loop, reply order, writing a backend, limits |
-| [docs/examples.md](docs/examples.md) | Hello, stream, JSON, and challenge servers |
+| [docs/examples.md](docs/examples.md) | Hello, stream, JSON, challenge, and static servers |
 | [docs/emitted.md](docs/emitted.md) | What muro emits and what is hand-written |
 | [docs/check.md](docs/check.md) | Book checks and C drivers |
 | [docs/protocol-backend.md](docs/protocol-backend.md) | Step/backend contract |
@@ -385,6 +386,7 @@ c/generated/        committed C emit
 examples/hello      c/muro-hello
 examples/stream     c/muro-stream
 examples/json       c/muro-json
+examples/static     c/muro-static
 examples/challenge  c/muro-httpd
 examples/adapter    socket-free backend (`c/test_step`)
 lib/, test/         Elixir modules and ExUnit
