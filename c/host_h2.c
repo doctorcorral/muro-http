@@ -1232,7 +1232,9 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   size_t extra_n = 0;
   int owe = 0;
   int status;
+  int ended = 0;
   MuroHttpPull pull;
+  MuroHttpPullEnd pull_end;
   void *pull_user;
   if (!s || s->responded || s->rst_sent || !s->headers_done || !s->end_recv || c->goaway) return;
   if (!c->handler) {
@@ -1265,6 +1267,7 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
   status = resp.status;
   pull = resp.pull;
   pull_user = resp.pull_user;
+  pull_end = resp.pull_end;
   if (rc >= 0) host_gzip_apply(&req, &resp, method_is(s, "HEAD"), 0);
   if (rc >= 0 && resp.headers && resp.headers_len) {
 #ifdef MURO_H2_TEST_HOOKS
@@ -1275,6 +1278,10 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     extra = (char *)keep_copy(&c->xh, &c->xh_cap, resp.headers, resp.headers_len);
     if (!extra) {
       muro_http_reset();
+      if (!ended) {
+        ended = 1;
+        if (pull_end) pull_end(pull_user);
+      }
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
@@ -1290,12 +1297,20 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     body_n = resp.body_len;
     if (!body) {
       muro_http_reset();
+      if (!ended) {
+        ended = 1;
+        if (pull_end) pull_end(pull_user);
+      }
       goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
       return;
     }
   }
   muro_http_reset();
   if (rc < 0) {
+    if (!ended) {
+      ended = 1;
+      if (pull_end) pull_end(pull_user);
+    }
     if (owe) {
       if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
         goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1307,6 +1322,10 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
     body = NULL;
     body_n = 0;
     if (read_pull(pull, pull_user, c->max_body, &pulled, &body_n) < 0) {
+      if (!ended) {
+        ended = 1;
+        if (pull_end) pull_end(pull_user);
+      }
       if (owe) {
         if (queue_response(c, s, 500, 1, 1, 0, NULL, 0, NULL, 0) < 0 && !c->goaway)
           goaway(c, (uint64_t)h2_muro__tag_ErrCode_internalError);
@@ -1315,6 +1334,10 @@ static void maybe_respond(HostH2 *c, H2Stream *s) {
       return;
     }
     body = pulled;
+  }
+  if (!ended) {
+    ended = 1;
+    if (pull_end) pull_end(pull_user);
   }
   head = method_is(s, "HEAD");
   no_body = head || status == 204 || status == 304;

@@ -177,6 +177,22 @@ static int fill_bound(HttpStep *st, size_t *n) {
   return 0;
 }
 
+/* Drop a stored pull and run pull_end once. A second call is a no-op.
+   The callback sees pull_user. It must not re-enter the step. */
+static void release_pull(HttpStep *st) {
+  MuroHttpPullEnd end;
+  void *user;
+  if (!st) return;
+  end = st->pull_end;
+  user = st->pull_user;
+  st->pull = NULL;
+  st->pull_user = NULL;
+  st->pull_end = NULL;
+  st->pull_left = 0;
+  st->pull_until_end = 0;
+  if (end) end(user);
+}
+
 static int copy_fixed(HttpStep *st, const StepIn *in, int which) {
   char date[30];
   size_t got = 0;
@@ -189,7 +205,7 @@ static int copy_fixed(HttpStep *st, const StepIn *in, int which) {
   st->out_off = 0;
   st->rendered = 1;
   st->resp_mode = 0;
-  st->pull = NULL;
+  release_pull(st);
   return 0;
 }
 
@@ -209,12 +225,12 @@ static int begin_reply(HttpStep *st, const StepIn *in, StepOut *out, const MuroH
   size_t extra_n = extra ? resp->headers_len : 0;
   size_t body_n = body ? resp->body_len : 0;
   int omit = st->is_head ? 1 : 0;
+  int own = 0;
+  MuroHttpPullEnd resp_end = resp->pull_end;
+  void *resp_user = resp->pull_user;
   copy_date(in, date);
-  st->pull = NULL;
-  st->pull_user = NULL;
-  st->pull_left = 0;
+  release_pull(st);
   st->pull_done = 0;
-  st->pull_until_end = 0;
   st->resp_mode = 0;
   if (resp->pull && resp->has_length) {
     n = host_copy_head(st->out, st->out_cap, (uint64_t)resp->status, reason, reason_n,
@@ -223,7 +239,9 @@ static int begin_reply(HttpStep *st, const StepIn *in, StepOut *out, const MuroH
       st->resp_mode = 1;
       st->pull = resp->pull;
       st->pull_user = resp->pull_user;
+      st->pull_end = resp_end;
       st->pull_left = resp->content_length;
+      own = 1;
     }
   } else if (resp->pull) {
     bit = omit || !st->ver11 ? 1 : bit;
@@ -234,7 +252,9 @@ static int begin_reply(HttpStep *st, const StepIn *in, StepOut *out, const MuroH
         st->resp_mode = 1;
         st->pull = resp->pull;
         st->pull_user = resp->pull_user;
+        st->pull_end = resp_end;
         st->pull_until_end = 1;
+        own = 1;
       }
     } else {
       n = host_copy_chunked(st->out, st->out_cap, (uint64_t)resp->status, reason, reason_n,
@@ -242,6 +262,8 @@ static int begin_reply(HttpStep *st, const StepIn *in, StepOut *out, const MuroH
       st->resp_mode = 2;
       st->pull = resp->pull;
       st->pull_user = resp->pull_user;
+      st->pull_end = resp_end;
+      own = 1;
     }
   } else {
     n = host_copy_response(st->out, st->out_cap, (uint64_t)resp->status, reason, reason_n,
@@ -271,18 +293,27 @@ static int begin_reply(HttpStep *st, const StepIn *in, StepOut *out, const MuroH
     bad = 1;
     eff = 1;
     st->resp_mode = 0;
-    st->pull = NULL;
+    release_pull(st);
     if (n > 0) add_note(out, MURO_STEP_NOTE_TOO_BIG_COMMIT, 0, 0, got);
   }
   if (n == 0) {
     add_note(out, MURO_STEP_NOTE_TOO_BIG, 0, 0, got);
+    release_pull(st);
+    if (!own && resp_end) resp_end(resp_user);
     return -1;
   }
   st->out_len = n;
   st->out_off = 0;
   st->rendered = 1;
   st->owe = resp->owe_status ? 1 : 0;
-  if (!step_ev(st, out, evReplyOf((uint64_t)bit, (uint64_t)bad))) return -1;
+  if (!step_ev(st, out, evReplyOf((uint64_t)bit, (uint64_t)bad))) {
+    release_pull(st);
+    if (!own && resp_end) resp_end(resp_user);
+    return -1;
+  }
+  /* HEAD and a buffered body never store the pull. Release it here
+     so the handler does not keep a file open. */
+  if (!own && resp_end) resp_end(resp_user);
   return 0;
 }
 
@@ -293,13 +324,16 @@ static int fill_pull(HttpStep *st) {
   if (!st->pull || st->resp_mode == 0) return 0;
   if (st->resp_mode == 2) {
     r = st->pull(tmp, sizeof tmp, st->pull_user);
-    if (r < 0) return -1;
+    if (r < 0) {
+      release_pull(st);
+      return -1;
+    }
     if (r == 0) {
       st->out_len = host_copy_last(st->out, st->out_cap, NULL);
       st->out_off = 0;
       st->pull_done = 1;
       st->resp_mode = 0;
-      st->pull = NULL;
+      release_pull(st);
       return st->out_len > 0 ? 0 : -1;
     }
     st->out_len = host_copy_chunk(st->out, st->out_cap, tmp, (size_t)r, NULL);
@@ -309,26 +343,38 @@ static int fill_pull(HttpStep *st) {
   if (!st->pull_until_end && st->pull_left == 0) {
     st->pull_done = 1;
     st->resp_mode = 0;
-    st->pull = NULL;
+    release_pull(st);
     st->out_len = 0;
     st->out_off = 0;
     return 0;
   }
   cap = st->out_cap < sizeof tmp ? st->out_cap : sizeof tmp;
   if (!st->pull_until_end && st->pull_left < cap) cap = (size_t)st->pull_left;
-  if (cap == 0) return -1;
+  if (cap == 0) {
+    release_pull(st);
+    return -1;
+  }
   r = st->pull(st->out, cap, st->pull_user);
-  if (r < 0) return -1;
+  if (r < 0) {
+    release_pull(st);
+    return -1;
+  }
   if (r == 0) {
-    if (!st->pull_until_end && st->pull_left != 0) return -1;
+    if (!st->pull_until_end && st->pull_left != 0) {
+      release_pull(st);
+      return -1;
+    }
     st->pull_done = 1;
     st->resp_mode = 0;
-    st->pull = NULL;
+    release_pull(st);
     st->out_len = 0;
     st->out_off = 0;
     return 0;
   }
-  if (!st->pull_until_end && (uint64_t)r > st->pull_left) return -1;
+  if (!st->pull_until_end && (uint64_t)r > st->pull_left) {
+    release_pull(st);
+    return -1;
+  }
   if (!st->pull_until_end) st->pull_left -= (uint64_t)r;
   st->out_len = (size_t)r;
   st->out_off = 0;
@@ -532,7 +578,7 @@ static int pump(HttpStep *st, const StepIn *in, StepOut *out) {
       st->out_len = 0;
       st->out_off = 0;
       st->resp_mode = 0;
-      st->pull = NULL;
+      release_pull(st);
     }
     if (action == ACT_HANDLER) {
       MuroHttpRequest req;
@@ -577,6 +623,7 @@ static int pump(HttpStep *st, const StepIn *in, StepOut *out) {
       memset(&resp, 0, sizeof resp);
       rc = st->handler(&req, &resp, st->handler_user);
       if (rc < 0) {
+        if (resp.pull_end) resp.pull_end(resp.pull_user);
         if (resp.owe_status) {
           st->owe = 1;
           if (copy_fixed(st, in, 1) == 0) add_note(out, MURO_STEP_NOTE_HANDLER_500, 0, 0, 0);
@@ -586,6 +633,7 @@ static int pump(HttpStep *st, const StepIn *in, StepOut *out) {
       }
       host_in_after(st->hin, resp.pull != NULL && !st->is_head, &force, &over);
       if (over) {
+        if (resp.pull_end) resp.pull_end(resp.pull_user);
         if (reply_fixed(st, in, out, which_of(over)) < 0) {
           close_out(st, out);
           return 0;
@@ -715,10 +763,7 @@ static int take_fact(HttpStep *st, const StepIn *in, StepOut *out) {
     st->out_len = 0;
     st->out_off = 0;
     st->resp_mode = 0;
-    st->pull = NULL;
-    st->pull_user = NULL;
-    st->pull_left = 0;
-    st->pull_until_end = 0;
+    release_pull(st);
     st->cont_len = 0;
     st->cont_off = 0;
     st->sent_100 = 0;
@@ -798,6 +843,7 @@ void muro_http_step_bind(HttpStep *st, uint8_t *in, size_t in_cap, uint8_t *out,
 
 void muro_http_step_shutdown(HttpStep *st) {
   if (!st) return;
+  release_pull(st);
   proto_free(st->proto);
   st->proto = NULL;
 }
