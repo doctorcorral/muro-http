@@ -223,33 +223,30 @@ int static_parse_accept_encoding(const uint8_t *s, size_t n, int *br_q, int *gzi
   return 0;
 }
 
-static int eff_q(int listed, int star) {
+/* listed is the explicit q, or -1 if unlisted. star is the q for `*`,
+   or -1 if `*` is unlisted. implicit is the RFC 9110 default when
+   both are unlisted: 1000 for identity, -1 (not acceptable) for
+   br and gzip. */
+static int eff_q(int listed, int star, int implicit) {
   if (listed >= 0) return listed;
   if (star >= 0) return star;
-  return -1;
-}
-
-static int identity_ok(int header_present, int identity_q, int star_q) {
-  if (!header_present) return 1;
-  if (identity_q > 0) return 1;
-  if (identity_q == 0) return 0;
-  if (star_q == 0) return 0;
-  return 1;
+  return implicit;
 }
 
 int static_choose_coding(int header_present, int br_q, int gzip_q, int identity_q, int star_q,
                          int have_br, int have_gzip) {
   int qb = -1;
   int qg = -1;
+  int qi;
   if (!header_present) return ST_CODING_IDENTITY;
-  if (have_br) qb = eff_q(br_q, star_q);
-  if (have_gzip) qg = eff_q(gzip_q, star_q);
-  if (qb > 0 || qg > 0) {
-    if (qb > qg) return ST_CODING_BR;
-    if (qg > qb) return ST_CODING_GZIP;
-    if (qb > 0) return ST_CODING_BR;
-  }
-  if (identity_ok(header_present, identity_q, star_q)) return ST_CODING_IDENTITY;
+  if (have_br) qb = eff_q(br_q, star_q, -1);
+  if (have_gzip) qg = eff_q(gzip_q, star_q, -1);
+  qi = eff_q(identity_q, star_q, 1000);
+  /* Highest q among those above 0 wins. A tie prefers br, then
+     gzip, then the original. */
+  if (qb > 0 && qb >= qg && qb >= qi) return ST_CODING_BR;
+  if (qg > 0 && qg >= qi) return ST_CODING_GZIP;
+  if (qi > 0) return ST_CODING_IDENTITY;
   return ST_CODING_NONE;
 }
 

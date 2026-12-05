@@ -408,7 +408,9 @@ an encoded body.
 (RFC 9110 section 12.5.3). `q=0` is not acceptable. `*` and `identity`
 are handled. Tokens are case-insensitive. An explicit coding beats
 `*`. The highest q wins, and a tie prefers br, then gzip, then the
-original. A malformed field is ignored and the original is served.
+original. Unlisted identity has implicit q=1 unless `*` supplies a
+q, so `br;q=0.8, gzip;q=0.8` is the original. A malformed field is
+ignored and the original is served.
 With no `Accept-Encoding` header the original is served even if a
 sibling exists. If identity is forbidden (`identity;q=0` or `*;q=0`)
 and no acceptable sibling exists, the status is 406. The bytes are
@@ -433,11 +435,15 @@ name. The host still answers 414 or 431 when the request line passes
 its own cap (16384). The query string is not part of the lookup.
 
 On Linux the file is opened with `openat2` and `RESOLVE_BENEATH |
-RESOLVE_NO_MAGICLINKS`, relative to the startup directory fd. A
-symlink whose target stays inside the tree is followed. A symlink
-that leaves the tree is rejected. If `openat2` returns `ENOSYS` or
-`ENOTSUP`, each component is opened with `openat` and `O_NOFOLLOW`,
-which rejects every symlink. The fd is `fstat`ed. Only a regular
+RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`, relative to the startup
+directory fd. A symlink whose target stays inside the tree and on
+the same filesystem is followed. A symlink that leaves the tree, or
+a path that crosses a mount point, is rejected, so a bind mount
+planted under the directory is not served. Files must live on the
+same filesystem as the static directory itself. If `openat2` returns
+`ENOSYS` or `ENOTSUP`, or `MURO_HTTP_STATIC_OPENAT2` is `0`, each
+component is opened with `openat` and `O_NOFOLLOW`, which rejects
+every symlink. The fd is `fstat`ed. Only a regular
 file is served. A directory, a FIFO, a device, or any other node is
 404. The open uses `O_RDONLY`, `O_CLOEXEC`, `O_NONBLOCK`, and
 `O_NOCTTY`, so a FIFO cannot stall the worker. `EACCES` is 404, the

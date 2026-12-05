@@ -27,7 +27,11 @@ int static_parse_accept_encoding(const uint8_t *s, size_t n, int *br_q, int *gzi
 
 /* header_present 0 is "no Accept-Encoding": identity.
    have_br and have_gzip are 1 when that sibling is a regular file.
-   ST_CODING_NONE means no acceptable representation (406). */
+   When a header is present, unlisted identity has implicit q=1
+   unless `*` supplies a q (RFC 9110). The highest q among br,
+   gzip, and identity wins. A tie prefers br, then gzip, then
+   identity. ST_CODING_NONE means no acceptable representation
+   (406). */
 int static_choose_coding(int header_present, int br_q, int gzip_q, int identity_q, int star_q,
                          int have_br, int have_gzip);
 

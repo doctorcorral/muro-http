@@ -112,20 +112,30 @@ static int open_walk(int dfd, const char *rel) {
   return -1;
 }
 
-/* Open rel beneath dfd. Linux uses openat2 with RESOLVE_BENEATH, so a
-   symlink whose target stays inside the tree is followed and one that
-   leaves is rejected. ENOSYS falls back to an O_NOFOLLOW walk, which
-   rejects every symlink. The caller fstats the fd. */
+/* Open rel beneath dfd. Linux uses openat2 with RESOLVE_BENEATH,
+   RESOLVE_NO_MAGICLINKS, and RESOLVE_NO_XDEV, so a symlink whose
+   target stays inside the tree and on the same filesystem is
+   followed, and one that leaves the tree or crosses a mount is
+   rejected. MURO_HTTP_STATIC_OPENAT2=0, or ENOSYS/ENOTSUP, falls
+   back to an O_NOFOLLOW walk, which rejects every symlink. The
+   caller fstats the fd. */
+static int use_openat2(void) {
+  const char *e = getenv("MURO_HTTP_STATIC_OPENAT2");
+  return !(e && e[0] == '0' && e[1] == '\0');
+}
+
 static int open_beneath(int dfd, const char *rel) {
 #if defined(__linux__) && defined(SYS_openat2)
   struct open_how how;
   long fd;
-  memset(&how, 0, sizeof how);
-  how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
-  how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
-  fd = syscall(SYS_openat2, dfd, rel, &how, sizeof how);
-  if (fd >= 0) return (int)fd;
-  if (errno != ENOSYS && errno != ENOTSUP) return -1;
+  if (use_openat2()) {
+    memset(&how, 0, sizeof how);
+    how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
+    fd = syscall(SYS_openat2, dfd, rel, &how, sizeof how);
+    if (fd >= 0) return (int)fd;
+    if (errno != ENOSYS && errno != ENOTSUP) return -1;
+  }
 #endif
   return open_walk(dfd, rel);
 }

@@ -210,11 +210,15 @@ class Conn:
 
 
 class Srv:
-    def __init__(self, binary, args):
+    def __init__(self, binary, args, env=None):
+        popen_env = os.environ.copy()
+        if env:
+            popen_env.update(env)
         self.proc = subprocess.Popen(
             [binary, "--bind", HOST, "--port", "0", "--drain-ms", "300"] + args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=popen_env,
         )
         line = self.proc.stdout.readline().decode("ascii", "replace").strip()
         if not line.startswith("listening "):
@@ -349,7 +353,17 @@ def test_identity_and_q(port, files, br, gz):
     must(hdrs.get("content-type") == "text/javascript", "gzip type")
     must(etag_shape(hdrs.get("etag", ""), "-gz"), "gzip etag")
     st, hdrs, body = one(port, "GET", "/static/app.js", [("Accept-Encoding", "br;q=0.8, gzip;q=0.8")])
+    must(body == files["app.js"] and "content-encoding" not in hdrs, "implicit identity q=1 wins")
+    st, hdrs, body = one(
+        port, "GET", "/static/app.js", [("Accept-Encoding", "identity;q=0.8, br;q=0.8, gzip;q=0.8")]
+    )
     must(hdrs.get("content-encoding") == "br" and body == br["app.js"], "equal q prefers br")
+    st, hdrs, body = one(port, "GET", "/static/app.js", [("Accept-Encoding", "identity;q=1, br;q=0.5")])
+    must(body == files["app.js"] and "content-encoding" not in hdrs, "identity q=1 beats br 0.5")
+    st, hdrs, body = one(
+        port, "GET", "/static/app.js", [("Accept-Encoding", "identity;q=0.9, gzip;q=0.2")]
+    )
+    must(body == files["app.js"] and "content-encoding" not in hdrs, "identity q=0.9 beats gzip 0.2")
     st, hdrs, body = one(port, "GET", "/static/app.js", [("Accept-Encoding", "br;q=0, gzip;q=0")])
     must(body == files["app.js"] and "content-encoding" not in hdrs, "both q=0 is identity")
     st, hdrs, _body = one(port, "GET", "/static/app.js", [("Accept-Encoding", "identity;q=0")])
@@ -405,11 +419,18 @@ def test_follow_disk(port, root, files, br, gz):
         st, hdrs, body = c.response()
         must(body == b"NEW-BR" and hdrs.get("content-encoding") == "br", "replaced br")
         br_etag = hdrs["etag"]
-        # .gz is still there and AE lists gzip, so dropping .br selects gzip.
+        # .gz is still there. AE lists gzip at 0.8, so implicit identity
+        # q=1 wins. gzip;q=1 ties identity and prefers gzip.
         os.remove(br_path)
         c.send(http_req("GET", "/static/app.js", [("Accept-Encoding", AE)]))
         st, hdrs, body = c.response()
-        must(st == 200 and hdrs.get("content-encoding") == "gzip" and body == gz["app.js"], "br gone serves gzip")
+        must(
+            st == 200 and "content-encoding" not in hdrs and body == files["app.js"],
+            "br gone implicit identity beats gzip 0.8",
+        )
+        c.send(http_req("GET", "/static/app.js", [("Accept-Encoding", "gzip;q=1")]))
+        st, hdrs, body = c.response()
+        must(st == 200 and hdrs.get("content-encoding") == "gzip" and body == gz["app.js"], "br gone gzip q=1 is gzip")
         must(hdrs["etag"] != br_etag, "gzip etag differs")
         # A client that only accepts br falls back to the original.
         c.send(http_req("GET", "/static/app.js", [("Accept-Encoding", "br")]))
@@ -438,7 +459,7 @@ def test_follow_disk(port, root, files, br, gz):
             f.write(gz["app.js"])
 
 
-def test_paths(port, files, unread):
+def test_paths(port, files, unread, binary=None, root=None):
     outside_hits = []
     cases = [
         ("/static/../tick.txt", 404),
@@ -464,6 +485,7 @@ def test_paths(port, files, unread):
         ("/static/adir", 404),
         ("/static/escape", 404),
         ("/static/escape-dir", 404),
+        ("/static/escape-dir/outside-secret", 404),
         ("/static/loop-a", 404),
         ("/static", 404),
         ("/static/", 404),
@@ -515,6 +537,22 @@ def test_paths(port, files, unread):
     if unread:
         st, _hdrs, body = one(port, "GET", "/static/unread.txt")
         must(st == 404 and b"secret-unreadable" not in body, "unreadable %s" % st)
+    if binary and root:
+        walk = Srv(binary, ["--static-dir", root], env={"MURO_HTTP_STATIC_OPENAT2": "0"})
+        try:
+            for path in (
+                "/static/escape",
+                "/static/escape-dir",
+                "/static/escape-dir/outside-secret",
+            ):
+                st, _hdrs, body = one(walk.port, "GET", path)
+                must(st == 404 and OUTSIDE not in body, "walk %s -> %s" % (path, st))
+            st, _hdrs, body = one(walk.port, "GET", "/static/inside")
+            must(st == 404 and OUTSIDE not in body, "walk inside symlink %s" % st)
+            st, _hdrs, body = one(walk.port, "GET", "/static/tick.txt")
+            must(st == 200 and body == files["tick.txt"], "walk still serves a real file")
+        finally:
+            walk.stop()
 
 
 def test_methods(port, files):
@@ -1023,7 +1061,7 @@ def main():
         check("plain-20", lambda: test_plain_files(plain.port, files, br, gz))
         check("identity-q", lambda: test_identity_and_q(plain.port, files, br, gz))
         check("follow-disk", lambda: test_follow_disk(plain.port, root, files, br, gz))
-        check("paths", lambda: test_paths(plain.port, files, unread))
+        check("paths", lambda: test_paths(plain.port, files, unread, binary=plain_bin, root=root))
         check("methods", lambda: test_methods(plain.port, files))
         check("conditional", lambda: test_conditional(plain.port, files))
         check("range", lambda: test_range(plain.port, files))

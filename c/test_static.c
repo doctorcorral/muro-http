@@ -107,9 +107,14 @@ static void test_ae(void) {
   expect(static_parse_accept_encoding((const uint8_t *)arena, strlen(arena), &br, &gz, &id, &star) == 0, "ae-ok");
   expect(br == 1000 && gz == 800 && id < 0 && star < 0, "ae-q");
   expect(static_choose_coding(1, br, gz, id, star, 1, 1) == ST_CODING_BR, "prefer-br");
-  expect(static_choose_coding(1, 500, 500, -1, -1, 1, 1) == ST_CODING_BR, "tie-br");
-  expect(static_choose_coding(1, 100, 800, -1, -1, 1, 1) == ST_CODING_GZIP, "gzip-higher");
-  expect(static_choose_coding(1, 1000, 800, -1, -1, 0, 1) == ST_CODING_GZIP, "br-missing");
+  /* Unlisted identity has implicit q=1, so it beats a lower sibling q. */
+  expect(static_choose_coding(1, 800, 800, -1, -1, 1, 1) == ST_CODING_IDENTITY, "implicit-id-wins");
+  expect(static_choose_coding(1, 500, 500, 500, -1, 1, 1) == ST_CODING_BR, "tie-all-br");
+  expect(static_choose_coding(1, 500, 500, 100, -1, 1, 1) == ST_CODING_BR, "tie-br");
+  expect(static_choose_coding(1, 100, 800, 100, -1, 1, 1) == ST_CODING_GZIP, "gzip-higher");
+  expect(static_choose_coding(1, 1000, 800, 100, -1, 0, 1) == ST_CODING_GZIP, "br-missing");
+  expect(static_choose_coding(1, -1, 800, 800, -1, 0, 1) == ST_CODING_GZIP, "tie-gz-id");
+  expect(static_choose_coding(1, 800, -1, 800, -1, 1, 0) == ST_CODING_BR, "tie-br-id");
   expect(static_choose_coding(1, 0, 0, -1, -1, 1, 1) == ST_CODING_IDENTITY, "q0-identity");
   expect(static_choose_coding(1, -1, -1, 0, -1, 0, 0) == ST_CODING_NONE, "identity-q0");
   expect(static_choose_coding(1, 0, 0, 0, -1, 1, 1) == ST_CODING_NONE, "all-q0");
@@ -118,6 +123,21 @@ static void test_ae(void) {
   expect(static_choose_coding(1, -1, -1, 1000, 0, 0, 0) == ST_CODING_IDENTITY, "identity-beats-star");
   expect(static_choose_coding(0, 1000, 1000, -1, -1, 1, 1) == ST_CODING_IDENTITY, "absent");
   expect(static_choose_coding(1, -1, -1, -1, 1000, 1, 1) == ST_CODING_BR, "star-both");
+  expect(static_parse_accept_encoding((const uint8_t *)"identity;q=1, br;q=0.5",
+                                        strlen("identity;q=1, br;q=0.5"), &br, &gz, &id, &star) == 0 &&
+             id == 1000 && br == 500,
+         "parse-id-1-br-0.5");
+  expect(static_choose_coding(1, br, gz, id, star, 1, 1) == ST_CODING_IDENTITY, "id-1-br-0.5");
+  expect(static_parse_accept_encoding((const uint8_t *)"identity;q=0.9, gzip;q=0.2",
+                                        strlen("identity;q=0.9, gzip;q=0.2"), &br, &gz, &id, &star) == 0 &&
+             id == 900 && gz == 200,
+         "parse-id-0.9-gz-0.2");
+  expect(static_choose_coding(1, br, gz, id, star, 1, 1) == ST_CODING_IDENTITY, "id-0.9-gz-0.2");
+  expect(static_parse_accept_encoding((const uint8_t *)"*;q=0.3", 7, &br, &gz, &id, &star) == 0 &&
+             star == 300 && id < 0,
+         "parse-star-0.3");
+  expect(static_choose_coding(1, br, gz, id, star, 1, 1) == ST_CODING_BR, "star-0.3-br");
+  expect(static_choose_coding(1, br, gz, id, star, 0, 0) == ST_CODING_IDENTITY, "star-0.3-id");
   expect(static_parse_accept_encoding((const uint8_t *)"GZip;q=0.5, BR", strlen("GZip;q=0.5, BR"), &br, &gz,
                                         &id, &star) == 0 &&
              gz == 500 && br == 1000,

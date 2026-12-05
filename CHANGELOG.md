@@ -11,7 +11,10 @@
   The body is `pread` through `pull`. `MuroHttpResponse.pull_end`
   runs once when the host drops a pull, which is how the file
   descriptor is closed if the client goes away mid-body. There is
-  no `sendfile` and no on-the-fly compression.
+  no `sendfile` and no on-the-fly compression. `Accept-Encoding`
+  chooses among br, gzip, and identity by q-value, including an
+  implicit q=1 for unlisted identity. Linux `openat2` also sets
+  `RESOLVE_NO_XDEV`.
 - `examples/json` serves `GET /json/{count}?m={multiplier}` as
   `c/muro-json` and `c/muro-json-tls`. The 50-item dataset is loaded
   at startup from `/data/dataset.json`, or from `--dataset` /
