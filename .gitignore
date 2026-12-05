@@ -42,6 +42,8 @@ c/muro-count-ref
 c/muro-count-tls
 c/muro-count-ref-tls
 c/muro-stream
+c/muro-json
+c/muro-json-tls
 /bench/loadgen
 /bench/go-hello/go-hello
 /bench/h2o-hello/h2o-hello
