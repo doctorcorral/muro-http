@@ -232,20 +232,6 @@ Proto *proto_shut(void) { return calloc(1, sizeof(Proto)); }
 
 void proto_free(Proto *p) { free(p); }
 
-size_t proto_state_size(void) { return sizeof(struct Proto); }
-
-int proto_state_save(const Proto *p, void *dst, size_t n) {
-  if (!p || !dst || n < sizeof(struct Proto)) return -1;
-  memcpy(dst, p, sizeof(struct Proto));
-  return 0;
-}
-
-int proto_state_load(Proto *p, const void *src, size_t n) {
-  if (!p || !src || n < sizeof(struct Proto)) return -1;
-  memcpy(p, src, sizeof(struct Proto));
-  return 0;
-}
-
 int proto_live(const Proto *p) { return p && p->live; }
 
 int proto_done(const Proto *p) {
