@@ -41,7 +41,7 @@ bench/loadgen: bench/loadgen.c
 SAN_CFLAGS = -Wall -Wextra -Werror -std=c11 -D_GNU_SOURCE -I c -I c/generated -include c/shim.h -g -fno-omit-frame-pointer -fsanitize=address,undefined
 SAN_LDFLAGS = -fsanitize=address,undefined
 
-all: c/muro-httpd c/muro-hello c/muro-stream c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2 c/test_hpack c/test_h2sem
+all: c/muro-httpd c/muro-hello c/muro-stream c/test_classify c/test_conn c/test_sess c/test_render c/test_e2e c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_http11 c/test_step c/test_scan_cache c/test_step_slice c/test_h2 c/test_hpack c/test_h2sem c/test_static
 
 c/%.o: c/%.c
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -137,6 +137,15 @@ c/mem_adapter.o: examples/adapter/mem.c
 
 c/stream.o: examples/stream/stream.c
 	$(CC) $(CFLAGS) -c -o $@ examples/stream/stream.c
+
+c/static_http.o: examples/static/static_http.c examples/static/static_http.h
+	$(CC) $(CFLAGS) -I examples/static -c -o $@ examples/static/static_http.c
+
+c/test_static.o: c/test_static.c examples/static/static_http.h
+	$(CC) $(CFLAGS) -I examples/static -c -o $@ c/test_static.c
+
+c/test_static: c/test_static.o c/static_http.o
+	$(CC) $(LDFLAGS) -o $@ c/test_static.o c/static_http.o
 
 CORE = c/shim.o c/proto.o c/admit_glue.o c/session.o c/admit.o c/conn.o c/scan_cache.o c/step_memo.o c/view_memo.o
 # HTTP/2 books plus the connection engine. No OpenSSL in these objects.
@@ -406,7 +415,7 @@ c-conformance: c/muro-hello c/muro-hello-ref
 c-conformance-ref: c/muro-hello-ref
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_conformance.py c/muro-hello-ref
 
-c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_ws c/muro-ws-echo
+c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_serve c/test_workers c/test_transport c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-stream c/test_e2e c/test_hello c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_ws c/muro-ws-echo c/test_static
 	./c/test_classify
 	./c/test_h2
 	./c/test_hpack
@@ -430,6 +439,7 @@ c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test
 	./c/test_e2e c/muro-httpd
 	./c/test_http11
 	./c/test_pipebatch
+	./c/test_static
 	sh c/check_step_pure.sh book
 	sh c/check_step_pure.sh ref
 	./c/test_step
@@ -449,7 +459,7 @@ c-sanitize:
 
 clean:
 	rm -f c/muro-hello-book c/muro-hello-book-tls
-	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
+	rm -f c/*.o c/conn.patched.c c/step_slice.patched.c c/muro-httpd c/muro-hello c/muro-hello-ref c/muro-hello-tls c/muro-hello-ref-tls c/muro-count c/muro-count-ref c/muro-count-tls c/muro-count-ref-tls c/muro-stream c/test_classify c/test_conn c/test_scan_cache c/test_sess c/test_render c/test_e2e c/test_admit c/test_body c/test_jwt c/test_json c/test_store c/test_poll c/test_route c/test_tags c/test_hello c/test_serve c/test_workers c/test_transport c/test_http11 c/test_pipebatch c/test_step c/test_step_ref c/test_step_slice c/test_book_host c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test_ws c/muro-ws-echo c/test_static bench/loadgen fuzz/step_fuzz fuzz/step_fuzz_ref
 
 # libFuzzer + ASan + UBSan. clang is fixed here so CC, c-check, and
 # c-sanitize keep using $(CC). Objects are not written into c/.
