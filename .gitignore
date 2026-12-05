@@ -54,6 +54,7 @@ c/conn.patched.c
 c/step_slice.patched.c
 fuzz/step_fuzz
 fuzz/step_fuzz_ref
+fuzz/obj/
 fuzz/work/
 
 .muro-books-ok/
