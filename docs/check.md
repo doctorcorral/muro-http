@@ -61,8 +61,9 @@ and `make c-sanitize`. See [h2sem.md](h2sem.md).
 ## C driver
 
 `make c-check` compiles the drivers, `c/muro-httpd`, `c/muro-hello`,
-`c/muro-hello-ref`, `c/muro-stream`, and the two `-tls` hello
-servers with `-Wall -Wextra -Werror -std=c11 -O2` and runs them.
+`c/muro-hello-ref`, `c/muro-stream`, `c/muro-json`, and the `-tls`
+hello and JSON servers with `-Wall -Wextra -Werror -std=c11 -O2`
+and runs them.
 Every server except the `-ref` ones links the default HTTP/1.1
 step: `c/step_book.c` over the generated slice. The `-ref` servers
 (`c/muro-hello-ref`, `c/muro-hello-ref-tls`) link the handwritten
@@ -70,7 +71,10 @@ reference step in `c/step.c`, which stays as the oracle for
 `c/test_step_slice`. The `-tls` link needs OpenSSL. Plain binaries
 do not link it. The target also runs `c/test_h2_tls.py` against
 both TLS servers (and the matching plain server for a cleartext
-preface), and `make c-ws-check` (`c/test_ws` and `c/test_ws.py`).
+preface), `c/test_json_arena.py` against `c/muro-json` and
+`c/muro-json-tls` (the HttpArena `/json` body, error statuses, the
+dataset path, and HTTP/1.1 over TLS), and `make c-ws-check`
+(`c/test_ws` and `c/test_ws.py`).
 It does not run the HTTP/1.1 conformance suite, which starts the
 hello server with `--wait epoll`. `make c-conformance` runs
 `c/test_conformance.py` against `c/muro-hello` and

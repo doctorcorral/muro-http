@@ -1,6 +1,6 @@
 # Examples
 
-The hello, stream, challenge, and static servers on `c/muro_http.h`.
+The hello, stream, JSON, challenge, and static servers on `c/muro_http.h`.
 These sections used to live in the root README.
 
 ## The challenge example
@@ -128,6 +128,47 @@ headers and waits until `muro_http_body_read` is entered before
 the rest of the body, and SIGTERM while a 20000-byte body has
 only partly arrived (the listen socket closes and the process
 exits 0). A bind host that is not IPv4 exits 2 and does not listen.
+
+## The JSON example
+
+`examples/json/json.c` is the HttpArena `/json` server. `make`
+builds `c/muro-json`. `make c-check` also builds `c/muro-json-tls`.
+`GET /json/{count}?m={multiplier}` returns the first `count` items
+of the dataset (`count` is 1..50). Each item keeps its dataset
+fields and adds `total` = `price * quantity * m`, using 64-bit
+integers. The body is `{"items":[...],"count":N}` with
+`Content-Type: application/json`, serialized for that request.
+There is no stored map from `(count, m)` to a body.
+
+The dataset path is `--dataset`, then `MURO_HTTP_DATASET`, then
+`/data/dataset.json`. The file must be a JSON array of 50 objects.
+Each object has `id`, `name`, `category`, `price`, `quantity`,
+`active` (a JSON boolean), `tags` (an array of strings), and
+`rating` (`score` and `count`). A missing file or any other shape
+exits 2 and does not listen. `examples/json/dataset.json` is the
+50-item set the tests use.
+
+A missing `count`, a non-integer, a count outside 1..50, or extra
+path bytes after the count is 400 `bad\n`. A missing `m`, a
+non-integer `m`, a duplicate `m`, or an `m` whose totals do not fit
+in 64 bits is the same 400. `GET` is the only method on `/json`;
+any other is 405 `method\n`. `HEAD` still carries
+`Content-Length` and no body bytes. Any other path is 404
+`missing\n`. This 400 is this server's choice for bad input. The
+json-tls profile sends only valid pairs.
+
+`c/muro-json-tls` is the same handler. It calls
+`muro_http_tls_attach_http11`, so ALPN offers only `http/1.1`.
+A client that offers only `h2` gets `no_application_protocol`.
+Clients may see that as any handshake failure, depending on their
+TLS library. A client that offers no ALPN is still served. The
+json-tls profile listens on port 8081 with `--tls-cert` and
+`--tls-key` (or `MURO_HTTP_TLS_CERT` and `MURO_HTTP_TLS_KEY`).
+Without those flags the binary is plain HTTP.
+`c/test_json_arena.py` checks the pairs
+`(1,3)`, `(5,7)`, `(10,2)`, `(15,5)`, `(25,4)`, `(40,8)`, `(50,6)`,
+and others, against `examples/json/dataset.json`, plus the error
+statuses, the dataset path, and HTTP/1.1 over TLS.
 
 ## The stream example
 
