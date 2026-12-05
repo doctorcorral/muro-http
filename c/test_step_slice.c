@@ -697,17 +697,19 @@ static int host_and_book(HttpStep *st, const StepIn *in, StepOut *out) {
       (muro_http_step_in_len(st) && memcmp(st->in, b->bin, st->in_len) != 0) ||
       out->read_more != bo.read_more || out->write_more != bo.write_more ||
       out->close_conn != bo.close_conn || out->status_now != bo.status_now ||
-      out->interim != bo.interim || out->cont != bo.cont || out->wake_at != bo.wake_at ||
-      out->note != bo.note || out->note2 != bo.note2 || !same_out_bytes(out, b, &bo) ||
-      !same_status(out, &bo) || st->owe != b->bk.owe || st->out_off != b->bk.out_off) {
+      out->interim != bo.interim || out->cont != bo.cont || out->more != bo.more ||
+      out->wake_at != bo.wake_at || out->note != bo.note || out->note2 != bo.note2 ||
+      !same_out_bytes(out, b, &bo) || !same_status(out, &bo) || st->owe != b->bk.owe ||
+      st->out_off != b->bk.out_off) {
     fprintf(stderr,
             "book adapter fact %d phase host %d book %d in %zu/%zu close %d/%d read %d/%d "
-            "write %d/%d wake %llu/%llu len %zu/%zu note %d/%d rc %d/%d owe %d/%d off %zu/%zu\n",
+            "write %d/%d wake %llu/%llu len %zu/%zu more %d/%d note %d/%d rc %d/%d owe %d/%d "
+            "off %zu/%zu\n",
             in->kind, muro_http_step_phase(st), muro_book_phase(&b->bk), muro_http_step_in_len(st),
             muro_book_in_len(&b->bk), out->close_conn, bo.close_conn, out->read_more, bo.read_more,
             out->write_more, bo.write_more, (unsigned long long)out->wake_at,
-            (unsigned long long)bo.wake_at, out->len, bo.len, out->note, bo.note, rc, brc,
-            st->owe, b->bk.owe, st->out_off, b->bk.out_off);
+            (unsigned long long)bo.wake_at, out->len, bo.len, out->more, bo.more, out->note,
+            bo.note, rc, brc, st->owe, b->bk.owe, st->out_off, b->bk.out_off);
     return -1;
   }
   if (!protos_agree(st->proto, b->bk.proto)) {

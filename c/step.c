@@ -472,6 +472,11 @@ static void park_out(HttpStep *st, const StepIn *in, StepOut *out) {
   out->len = st->out_len - st->out_off;
   out->interim = 0;
   out->cont = 0;
+  /* keep 0 and more 1: another request byte is already buffered, and
+     this response does not close. A pulled body stays one span. */
+  out->more = 0;
+  if (st->resp_mode == 0 && out->len > 0 && field(st->st, 2) == 0 && field(st->st, 12) == 1)
+    out->more = 1;
   /* WRITE has the book timer off. The pre-split pump did not arm a
      deadline on a short response write. A deadline carried in from
      the previous idle or 100 wait is stale here. The body-wait

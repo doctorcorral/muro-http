@@ -17,7 +17,12 @@ per thread. Close is one connection per request, aborted with
 range on this Mac is 49152–65535 and `net.inet.tcp.msl` is 15000, so
 a graceful close makes the following runs fail to connect. Latency
 is the time from just before the request write until the response
-body has been read. Connect is outside that window. p50 and p99 are
+body has been read. Connect is outside that window. `--pipeline N`
+sends that same request N times back to back, then reads N
+responses, and counts N requests. The latency sample for N greater
+than 1 is the whole burst, recorded once per response. N is 1 when
+the flag is omitted, and that path is the single-request reader.
+N greater than 1 requires `--mode keepalive`. p50 and p99 are
 nearest-rank (`ceil(p/100 * N)`) on 1 µs buckets. `overflow` counts
 samples at or above 200 ms. `TCP_NODELAY` is set. The request is
 `GET / HTTP/1.1` with `Host` and `Connection: keep-alive` or

@@ -6,7 +6,10 @@
    step in c/step.c. This file turns an
    accepted fd, arrived bytes, a finished write, a peer close, and
    the clock into step facts, then writes the span the step returns.
-   That span points at the connection's own send buffer. */
+   That span points at the connection's own send buffer. One
+   response is written from that pointer. Several HTTP/1.1 responses
+   already produced from the bytes in hand are copied and written
+   together. HTTP/2 is unchanged. */
 
 #include "shim.h"
 #include "conn.h"
@@ -20,6 +23,7 @@
 #include "step.h"
 #include "host_gzip.h"
 
+#include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -125,6 +129,15 @@ typedef struct Slot {
   void *xc; /* transport connection. NULL on plain TCP. */
   int rd_blocked; /* the transport read waits on a writable socket */
   int wr_blocked; /* the parked write waits on a readable socket */
+  /* Bytes of a batch the socket has not taken yet. The step already
+     counts them as written. They go out before anything else. */
+  uint8_t *tail;
+  size_t tail_len;
+  size_t tail_off;
+  int tail_close; /* close once the tail is out */
+  int tail_rd; /* what the step asked for after the tail */
+  int tail_wr;
+  uint64_t tail_deadline;
   int app; /* 0 handshake, 1 HTTP/1.1, 2 HTTP/2 after ALPN "h2" */
   struct HostH2 *h2;
 } Slot;
@@ -379,6 +392,8 @@ static void close_slot(Server *sv, Slot *s) {
   s->xc = NULL;
   s->rd_blocked = 0;
   s->wr_blocked = 0;
+  free(s->tail);
+  s->tail = NULL;
   close(s->fd);
   host_h2_free(s->h2);
   s->h2 = NULL;
@@ -530,7 +545,345 @@ static int emit_span(Server *sv, Slot *s, const uint8_t *p, size_t len, int inte
   return 0;
 }
 
-static void drive(Server *sv, Slot *s, StepIn *in);
+/* One socket write can carry several HTTP/1.1 responses when the
+   step says another request is already in the recv buffer. The send
+   span is only valid until the next muro_http_step, and that call
+   overwrites the send buffer, so the bytes are copied here. A single
+   response (more == 0), 100 Continue, a pull, and a span bigger than
+   BATCH_CAP stay on the direct emit_span path: no copy.
+
+   Each handler runs once. The step is told MURO_STEP_WROTE for a span
+   when the span is copied, so it can produce the next one. The host
+   owns those copied bytes from then on. If the socket takes only part
+   of the batch, the rest stays in the slot's tail buffer and is
+   written first, in order, before the step is stepped again or the
+   next socket read is taken. The step is never rewound. The last span
+   of a batch whose write finished is told its real accepted count. */
+enum { BATCH_CAP = 16384, BATCH_SPANS = 32, BATCH_RETURN = 0, BATCH_CONT = 1, BATCH_EMIT = 2 };
+
+typedef struct BSpan {
+  size_t len;
+  int read_more;
+  int interim;
+  int cont;
+  uint64_t wake_at;
+} BSpan;
+
+static int span_batchable(const StepOut *o) {
+  return o && o->more && o->bytes && o->len > 0 && !o->interim && !o->cont && o->len <= (size_t)BATCH_CAP;
+}
+
+static void park_out_span(Slot *s, const StepOut *o) {
+  s->want_read = o->read_more;
+  s->want_write = 1;
+  s->deadline = o->wake_at;
+  s->pend = o->bytes;
+  s->pend_len = o->len;
+  s->pend_interim = o->interim;
+  s->pend_cont = o->cont;
+}
+
+static void park_indexed(Slot *s, const BSpan *sp) {
+  HttpStep *st = &s->step;
+  const uint8_t *p = NULL;
+  size_t n = 0;
+  if (st->out && st->out_len > st->out_off) {
+    p = st->out + st->out_off;
+    n = st->out_len - st->out_off;
+  }
+  s->want_read = sp->read_more;
+  s->want_write = 1;
+  s->deadline = sp->wake_at;
+  s->pend = p;
+  s->pend_len = n;
+  s->pend_interim = sp->interim;
+  s->pend_cont = sp->cont;
+}
+
+static void clear_pend(Slot *s) {
+  s->pend = NULL;
+  s->pend_len = 0;
+  s->pend_interim = 0;
+  s->pend_cont = 0;
+}
+
+static int step_wrote(Server *sv, Slot *s, StepIn *in, size_t n, StepOut *out) {
+  int rc;
+  in->kind = MURO_STEP_WROTE;
+  in->n = n;
+  in->deadline = s->deadline;
+  rc = muro_http_step(&s->step, in, out);
+  log_step(sv, out);
+  return rc;
+}
+
+/* The step result after a short write of the last span of a batch.
+   Park the span it still owes, or close, the same way drive does for
+   one emit_span. */
+static int after_write_step(Server *sv, Slot *s, int rc, const StepOut *o) {
+  if (!s->used) return BATCH_RETURN;
+  if (rc < 0) {
+    close_slot(sv, s);
+    return BATCH_RETURN;
+  }
+  if (o->close_conn) {
+    if (o->status_now && o->status && o->status_len) write_status(sv, s, o->status, o->status_len);
+    close_slot(sv, s);
+    return BATCH_RETURN;
+  }
+  if (o->bytes && o->len) {
+    park_out_span(s, o);
+    return BATCH_RETURN;
+  }
+  s->want_read = o->read_more;
+  s->want_write = o->write_more;
+  s->deadline = o->wake_at;
+  clear_pend(s);
+  return BATCH_RETURN;
+}
+
+static int tail_owed(const Slot *s) { return s->tail_len > s->tail_off; }
+
+/* The socket took part of a batch whose spans the step already
+   counts as written. Keep the unwritten bytes here, with what the
+   step asked for after them (d), and stop reading until they are out
+   so no later response can overtake them. A close response's status
+   rides at the end of the tail. */
+static int park_tail(Server *sv, Slot *s, const uint8_t *p, size_t n, const StepOut *d) {
+  size_t sn = 0;
+  const uint8_t *st = NULL;
+  uint8_t *buf;
+  if (d->close_conn && d->status_now && d->status && d->status_len) {
+    st = d->status;
+    sn = d->status_len;
+  }
+  /* A second park would overwrite the first tail and leak it.
+     The host flushes or frees a tail before it batches again. */
+  assert(s->tail == NULL && s->tail_len == 0);
+  if (s->tail) {
+    free(s->tail);
+    s->tail = NULL;
+    s->tail_len = 0;
+    s->tail_off = 0;
+  }
+  buf = malloc(n + sn);
+  if (!buf) {
+    close_slot(sv, s);
+    return BATCH_RETURN;
+  }
+  memcpy(buf, p, n);
+  if (sn) memcpy(buf + n, st, sn);
+  s->tail = buf;
+  s->tail_len = n + sn;
+  s->tail_off = 0;
+  s->tail_close = d->close_conn;
+  s->tail_rd = d->read_more;
+  s->tail_wr = d->write_more;
+  s->tail_deadline = d->wake_at;
+  if (!d->close_conn && d->bytes && d->len) park_out_span(s, d);
+  else clear_pend(s);
+  s->want_read = 0;
+  s->want_write = 1;
+  s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+  return BATCH_RETURN;
+}
+
+/* 1 when the tail is out, 0 when the socket wants more time (the
+   slot waits to be writable), -1 when the slot was closed. */
+static int tail_flush(Server *sv, Slot *s) {
+  while (tail_owed(s)) {
+    size_t wrote = 0;
+    int er = emit_span(sv, s, s->tail + s->tail_off, s->tail_len - s->tail_off, 0, &wrote);
+    if (er < 0) {
+      close_slot(sv, s);
+      return -1;
+    }
+    if (er == 0) {
+      s->want_read = 0;
+      s->want_write = 1;
+      return 0;
+    }
+    s->tail_off += wrote;
+    /* A slow reader that is still taking bytes is not idle. */
+    s->deadline = host_poll_now_ms() + (uint64_t)sv->idle_ms;
+  }
+  free(s->tail);
+  s->tail = NULL;
+  s->tail_len = 0;
+  s->tail_off = 0;
+  return 1;
+}
+
+/* After the tail is out: close, or go on with what the step asked
+   for. 1 when a parked span (s->pend) is next to write, 0 when the
+   wants are set and nothing is owed, -1 when closed. */
+static int tail_finish(Server *sv, Slot *s) {
+  uint64_t now;
+  if (s->tail_close) {
+    close_slot(sv, s);
+    return -1;
+  }
+  now = host_poll_now_ms();
+  s->want_read = s->tail_rd;
+  if (s->pend && s->pend_len) {
+    s->want_write = 1;
+    return 1;
+  }
+  s->want_write = s->tail_wr;
+  s->deadline = s->tail_deadline;
+  /* An absolute time from before a slow write is not a fresh window. */
+  if (s->deadline && s->deadline < now + (uint64_t)sv->idle_ms) s->deadline = now + (uint64_t)sv->idle_ms;
+  return 0;
+}
+
+/* Gather spans that are already determined by the bytes in hand,
+   write them once, then account. *progressed is 1 when a batch was
+   fully written and *out is a following span the caller can emit
+   or batch again. BATCH_EMIT with *progressed 0 means *out is
+   unchanged and the caller should emit it directly. */
+static int batch_once(Server *sv, Slot *s, StepIn *in, StepOut *out, int *progressed) {
+  uint8_t batch[BATCH_CAP];
+  BSpan spans[BATCH_SPANS];
+  StepOut held_out;
+  StepOut final_out;
+  StepOut stepped;
+  const StepOut *disp;
+  size_t batch_len = 0;
+  size_t wrote = 0;
+  int nspans = 0;
+  int committed = 0;
+  int held = 0;
+  int have_final = 0;
+  int er;
+  int rc;
+  if (progressed) *progressed = 0;
+  memset(&held_out, 0, sizeof held_out);
+  memset(&final_out, 0, sizeof final_out);
+  for (;;) {
+    int room;
+    if (!s->used) return BATCH_RETURN;
+    if (out->close_conn || !out->bytes || out->len == 0) {
+      final_out = *out;
+      have_final = 1;
+      break;
+    }
+    /* A span bigger than the cap is not copied. Check it before the
+       add so a huge len cannot wrap the remaining-room test. */
+    room = !out->interim && !out->cont && out->len <= (size_t)BATCH_CAP &&
+           batch_len + out->len <= (size_t)BATCH_CAP && nspans < BATCH_SPANS;
+    if (!room) {
+      if (nspans == 0) return BATCH_EMIT;
+      held_out = *out;
+      held = 1;
+      break;
+    }
+    memcpy(batch + batch_len, out->bytes, out->len);
+    spans[nspans].len = out->len;
+    spans[nspans].read_more = out->read_more;
+    spans[nspans].interim = out->interim;
+    spans[nspans].cont = out->cont;
+    spans[nspans].wake_at = out->wake_at;
+    batch_len += out->len;
+    nspans += 1;
+    /* The last span in the batch stays outstanding so a close
+       response is on the socket before the step drops the tail. */
+    if (nspans >= BATCH_SPANS || !out->more) break;
+    rc = step_wrote(sv, s, in, spans[nspans - 1].len, out);
+    committed = nspans;
+    if (!s->used) return BATCH_RETURN;
+    if (rc < 0) {
+      size_t w = 0;
+      (void)emit_span(sv, s, batch, batch_len, 0, &w);
+      close_slot(sv, s);
+      return BATCH_RETURN;
+    }
+    if (out->close_conn || !out->bytes || !out->len) {
+      final_out = *out;
+      have_final = 1;
+      break;
+    }
+  }
+  if (nspans == 0 || batch_len == 0) return BATCH_EMIT;
+  wrote = 0;
+  er = emit_span(sv, s, batch, batch_len, 0, &wrote);
+  if (wrote == 0) {
+    if (er < 0) {
+      /* Spans the step already counts as written are lost with the
+         socket. Only a batch of one span, still outstanding, can be
+         handed back to the step as failed. */
+      if (committed > 0 || spans[0].cont) {
+        close_slot(sv, s);
+        return BATCH_RETURN;
+      }
+      in->kind = MURO_STEP_WRITE_FAILED;
+      in->n = 0;
+      clear_pend(s);
+      return BATCH_CONT;
+    }
+    if (committed == 0) {
+      park_indexed(s, &spans[0]);
+      return BATCH_RETURN;
+    }
+  } else if (wrote < batch_len && committed == 0) {
+    /* One span, short write: the step parks the rest itself. */
+    rc = step_wrote(sv, s, in, wrote, &stepped);
+    return after_write_step(sv, s, rc, &stepped);
+  }
+  if (wrote < batch_len) {
+    /* The step has been told WROTE for the first `committed` spans
+       and will not see them again. If the last span is still
+       outstanding, count it now too: its bytes are in the tail. */
+    if (committed < nspans) {
+      rc = step_wrote(sv, s, in, spans[nspans - 1].len, &stepped);
+      if (!s->used) return BATCH_RETURN;
+      if (rc < 0) {
+        close_slot(sv, s);
+        return BATCH_RETURN;
+      }
+      disp = &stepped;
+    } else {
+      disp = held ? &held_out : &final_out;
+    }
+    return park_tail(sv, s, batch + wrote, batch_len - wrote, disp);
+  }
+  clear_pend(s);
+  if (held) {
+    *out = held_out;
+    if (progressed) *progressed = 1;
+    return BATCH_EMIT;
+  }
+  if (have_final) {
+    if (final_out.close_conn) {
+      if (final_out.status_now && final_out.status && final_out.status_len)
+        write_status(sv, s, final_out.status, final_out.status_len);
+      close_slot(sv, s);
+      return BATCH_RETURN;
+    }
+    s->want_read = final_out.read_more;
+    s->want_write = final_out.write_more;
+    s->deadline = final_out.wake_at;
+    return BATCH_RETURN;
+  }
+  in->kind = MURO_STEP_WROTE;
+  in->n = spans[nspans - 1].len;
+  return BATCH_CONT;
+}
+
+static int write_batched(Server *sv, Slot *s, StepIn *in, StepOut *out) {
+  int guard = 0;
+  while (s->used && guard < 100000) {
+    int progressed = 0;
+    int br = batch_once(sv, s, in, out, &progressed);
+    guard += 1;
+    if (br != BATCH_EMIT) return br;
+    if (!progressed || !span_batchable(out)) return BATCH_EMIT;
+  }
+  if (s->used) {
+    fprintf(stderr, "%s: pump fuel exhausted\n", sv->name);
+    close_slot(sv, s);
+  }
+  return BATCH_RETURN;
+}
 
 static void drive(Server *sv, Slot *s, StepIn *in) {
   char date[30];
@@ -562,6 +915,11 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
       return;
     }
     if (out.bytes && out.len) {
+      if (span_batchable(&out)) {
+        int br = write_batched(sv, s, in, &out);
+        if (br == BATCH_CONT) continue;
+        if (br != BATCH_EMIT) return;
+      }
       er = emit_span(sv, s, out.bytes, out.len, out.interim, &wrote);
       if (er == 0) {
         s->want_read = out.read_more;
@@ -711,6 +1069,15 @@ static void resume_write(Server *sv, Slot *s) {
     if (s->used) sync_watch(sv, s);
     return;
   }
+  if (s->used && tail_owed(s)) {
+    /* Bytes the step already counts as written go out first. */
+    int fr = tail_flush(sv, s);
+    if (fr == 1) fr = tail_finish(sv, s);
+    if (fr <= 0) {
+      if (s->used) sync_watch(sv, s);
+      return;
+    }
+  }
   if (!s->used || !s->pend || s->pend_len == 0) return;
   rc = emit_span(sv, s, s->pend, s->pend_len, s->pend_interim, &wrote);
   if (rc == 0) {
@@ -833,6 +1200,12 @@ static void on_tick(Server *sv, Slot *s, uint64_t now) {
   int phase;
   StepIn in;
   if (!s->used || s->deadline == 0 || s->deadline > now) return;
+  /* The peer has not taken the rest of a batch in a whole idle
+     window. The step is past those bytes and cannot be stepped. */
+  if (tail_owed(s)) {
+    close_slot(sv, s);
+    return;
+  }
   /* A socket on io_skip is inside muro_http_body_read. Do not step
      the image: the handler or the pull is still on the stack.
      Decide and write leave the book timer off, so a deadline there
@@ -1475,6 +1848,8 @@ static int slot_idle(Slot *s) {
   /* An HTTP/2 connection has its own idle deadline. The HTTP/1.1
      read buffer stays empty, which would look idle here. */
   if (s->app == 2) return 0;
+  /* The step is past bytes the socket has not taken yet. */
+  if (tail_owed(s)) return 0;
   phase = muro_http_step_phase(&s->step);
   if (phase == MURO_STEP_PH_IDLE) return 1;
   if (phase == MURO_STEP_PH_READ && muro_http_step_in_len(&s->step) == 0) return 1;
