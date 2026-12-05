@@ -24,7 +24,8 @@ offers `http/1.1`. A cleartext port also accepts the HTTP/2
 connection preface (prior knowledge). See
 [docs/http2.md](docs/http2.md). The C host passes h2spec 2.6.0
 over TLS: 146/146 default cases and 147/147 `--strict`. Over
-cleartext the same suites pass except h2spec 3.5.2. This repository is a separate library,
+cleartext the same suites pass except h2spec 3.5.2. This repository is a
+separate library,
 version `0.2.0`; it is not part of muro's standard library and it is
 not a book inside [murolang/muro](https://github.com/murolang/muro).
 The Hex package is [`muro_http`](https://hex.pm/packages/muro_http).
