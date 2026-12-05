@@ -494,17 +494,38 @@ def run_workers(tls_bin, cert, key):
             p.wait()
 
 
-def write_log_counts(path):
+def write_log_counts_once(path):
     nwrite = 0
     total = 0
-    with open(path, "r", encoding="ascii", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            nwrite += 1
-            total += int(line)
+    try:
+        with open(path, "r", encoding="ascii", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                nwrite += 1
+                total += int(line)
+    except FileNotFoundError:
+        return 0, 0
     return nwrite, total
+
+
+def write_log_counts(path):
+    """The server appends a log line after its write returns, so a
+    client that has read the whole reply can look before the last
+    line is there (slow under sanitizers). Read until the log exists
+    and has stopped growing for two reads 20 ms apart, matching
+    read_log in c/test_pipebatch.c."""
+    prev_n = -1
+    prev_total = 0
+    nwrite = total = 0
+    for _ in range(100):
+        nwrite, total = write_log_counts_once(path)
+        if nwrite > 0 and nwrite == prev_n and total == prev_total:
+            return nwrite, total
+        prev_n, prev_total = nwrite, total
+        time.sleep(0.02)
+    return write_log_counts_once(path)
 
 
 def run_pipebatch(tls_bin, cert, key):

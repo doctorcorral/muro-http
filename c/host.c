@@ -22,6 +22,7 @@
 #include "host_h2.h"
 #include "step.h"
 
+#include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -654,6 +655,15 @@ static int park_tail(Server *sv, Slot *s, const uint8_t *p, size_t n, const Step
   if (d->close_conn && d->status_now && d->status && d->status_len) {
     st = d->status;
     sn = d->status_len;
+  }
+  /* A second park would overwrite the first tail and leak it.
+     The host flushes or frees a tail before it batches again. */
+  assert(s->tail == NULL && s->tail_len == 0);
+  if (s->tail) {
+    free(s->tail);
+    s->tail = NULL;
+    s->tail_len = 0;
+    s->tail_off = 0;
   }
   buf = malloc(n + sn);
   if (!buf) {

@@ -271,8 +271,12 @@ connection's tail buffer (at most 16384 bytes plus a close
 response's status line). The host writes them first and in order,
 and it does not read from the connection or step it until they are
 out, so no later response can overtake them. A retry after a TLS
-`WANT_*` presents the same bytes. If the peer takes nothing for a
-whole idle window, or the write fails hard, the connection closes.
+`WANT_*` presents the same bytes. When that first write accepted no
+bytes, the host moves the stack batch onto the heap tail; under TLS
+that retry is valid only because
+`SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER` is set in `c/host_tls.c`. If
+the peer takes nothing for a whole idle window, or the write fails
+hard, the connection closes.
 
 ### Reply order per key
 
