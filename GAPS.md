@@ -514,3 +514,14 @@ allocated on first use; a header
 block stops at 64 KiB and 128 fields. `SETTINGS_MAX_HEADER_LIST_SIZE`
 from the peer is accepted and not enforced. Response header fields
 are encoded without Huffman.
+
+## File bodies and sendfile
+
+The static example streams a file with `pread` through
+`MuroHttpResponse.pull`. `pull_end` closes the fd when the host
+drops that pull. `sendfile` is not used. Adding it means the file
+bytes have to pass through the same per-connection tail and the same
+short-write rules as a pulled body, including a pipelined response
+behind the file and a client that stops reading. TLS and HTTP/2
+cannot hand the fd to the kernel. HTTP/2 still copies a pull into
+one buffer up to `max_body` before DATA frames.

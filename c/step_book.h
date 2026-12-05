@@ -46,6 +46,7 @@ typedef struct BookStep {
   int pull_until_end;
   MuroHttpPull pull;
   void *pull_user;
+  MuroHttpPullEnd pull_end;
   uint64_t pull_left;
   Proto *proto;
   /* Image phase, half, and keep for proto_admit. The differential
