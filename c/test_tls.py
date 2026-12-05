@@ -494,6 +494,78 @@ def run_workers(tls_bin, cert, key):
             p.wait()
 
 
+def write_log_counts(path):
+    nwrite = 0
+    total = 0
+    with open(path, "r", encoding="ascii", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            nwrite += 1
+            total += int(line)
+    return nwrite, total
+
+
+def run_pipebatch(tls_bin, cert, key):
+    """Pipelined HTTPS: one burst is fewer SSL_write calls than responses.
+    A write limit still delivers every body."""
+    req = get()
+
+    def burst():
+        log = tempfile.NamedTemporaryFile(prefix="muro-tls-wlog-", delete=False)
+        log.close()
+        srv = Srv(
+            tls_bin,
+            ["--tls-cert", cert, "--tls-key", key, "--idle-ms", "5000"],
+            env={"MURO_TEST_WRITE_LOG": log.name},
+        )
+        rc = 1
+        try:
+            s = tls_conn(srv.port)
+            s.sendall(req * 16)
+            rest = b""
+            for _ in range(16):
+                rest = expect(s, 200, b"hello\n", rest)
+            if rest:
+                raise Fail("extra %r" % rest[:40])
+            s.close()
+            nwrite, total = write_log_counts(log.name)
+            if not (0 < nwrite < 16):
+                raise Fail("writes %d" % nwrite)
+            if total <= 0:
+                raise Fail("write log empty")
+        finally:
+            rc = srv.stop()
+            os.unlink(log.name)
+        if rc != 0:
+            raise Fail("server exit %s" % rc)
+
+    def partial():
+        srv = Srv(
+            tls_bin,
+            ["--tls-cert", cert, "--tls-key", key, "--idle-ms", "5000"],
+            env={"MURO_TEST_WRITE_LIMIT": "7"},
+        )
+        rc = 1
+        try:
+            s = tls_conn(srv.port)
+            s.sendall(req * 8)
+            rest = b""
+            for _ in range(8):
+                rest = expect(s, 200, b"hello\n", rest)
+            if rest:
+                raise Fail("extra %r" % rest[:40])
+            s.close()
+        finally:
+            rc = srv.stop()
+        if rc != 0:
+            raise Fail("server exit %s" % rc)
+
+    check("https-pipeline-batch-16", burst)
+    check("https-pipeline-write-limit", partial)
+
+
 def run_conformance(tls_bin, cert, key):
     conf.results.clear()
     rc = conf.main(["--tls", cert, key, tls_bin])
@@ -528,6 +600,7 @@ def main():
         if not only:
             run_startup(tls_bin, plain_bin, cert, key, ocert, okey)
             run_wire(tls_bin, cert, key)
+            run_pipebatch(tls_bin, cert, key)
             run_small_buffer(tls_bin, cert, key)
             run_workers(tls_bin, cert, key)
             passed = sum(1 for r in results if r[1])
