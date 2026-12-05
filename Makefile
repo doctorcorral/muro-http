@@ -431,6 +431,7 @@ c-check: bench/loadgen c/test_h2 c/test_hpack c/test_h2sem c/test_h2_host c/test
 	./c/test_book_host
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-tls c/muro-hello
 	PYTHONDONTWRITEBYTECODE=1 python3 c/test_h2_tls.py c/muro-hello-ref-tls c/muro-hello-ref
+	PYTHONDONTWRITEBYTECODE=1 python3 c/test_json_arena.py c/muro-json c/muro-json-tls examples/json/dataset.json
 	$(MAKE) c-ws-check
 
 c-sanitize:
