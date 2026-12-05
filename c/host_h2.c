@@ -74,6 +74,10 @@ typedef struct H2Stream {
   int responded;
   int discard;
   int rst_sent;
+  /* 1 once this side has written RST_STREAM. A peer RST sets rst_sent
+     and leaves rst_out at 0, so a later frame in the same read still
+     sends the stream error. */
+  int rst_out;
   int block_drop;
   int len_fault;
   uint64_t has_len, length, got;
@@ -499,6 +503,7 @@ static void stream_rst(HostH2 *c, H2Stream *s, uint64_t code) {
   else if (f == h2_muro__tag_Fault_fSend && s->st == h2_muro__tag_StreamState_ssIdle)
     s->st = h2_muro__tag_StreamState_ssClosed;
   s->rst_sent = 1;
+  s->rst_out = 1;
   s->resp_ready = 0;
   emit_rst(c, s->id, code);
 }
@@ -1798,7 +1803,9 @@ static int on_data(HostH2 *c, H2Stream *s, uint64_t sid, uint64_t flags, const u
   c->recv_conn = h2sem_acctConn(a);
   if (s) s->recv_win = h2sem_acctStream(a);
   if (flen && send_wu(c, 0, &c->recv_conn, flen) < 0) return -1;
-  if (s && flen && send_wu(c, sid, &s->recv_win, flen) < 0) return -1;
+  /* A reset stream has no window left to advertise. The connection
+     window above is still required. */
+  if (s && !s->rst_sent && flen && send_wu(c, sid, &s->recv_win, flen) < 0) return -1;
   if (s && s->rst_sent) return 0;
   if (s && !s->len_fault && !s->discard) {
     h2sem_Body b = h2sem_dataStep(s->has_len, s->length, s->got, (uint64_t)data_n);
@@ -2020,11 +2027,17 @@ static int handle_frame(HostH2 *c, const uint8_t *f, uint64_t len, uint64_t ty, 
     }
     if (st > 0) {
       /* Count the frame against the connection window, then RST.
-         evSendRst from closed is fSend; stream_rst still sends it. */
+         evSendRst from closed is fSend; stream_rst still sends it.
+         Peer RST sets rst_sent without writing a frame. DATA that
+         arrives in the same read still needs RST_STREAM. */
       int rc = on_data(c, s, sid, flags, p, len);
       if (c->goaway) return -1;
-      if (s) stream_rst(c, s, code);
-      else emit_rst(c, sid, code);
+      if (s && !s->rst_sent)
+        stream_rst(c, s, code);
+      else if (!s || !s->rst_out) {
+        if (s) s->rst_out = 1;
+        emit_rst(c, sid, code);
+      }
       return rc;
     }
     return on_data(c, s, sid, flags, p, len);

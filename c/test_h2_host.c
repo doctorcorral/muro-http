@@ -1171,6 +1171,28 @@ static void test_stream_index(void) {
   host_h2_free(c);
 }
 
+/* HEADERS, RST_STREAM, and DATA in one input. The peer RST closes the
+   stream before DATA is parsed. DATA must still produce RST_STREAM
+   STREAM_CLOSED. A later read would already have released the slot. */
+static void test_data_after_peer_rst(void) {
+  uint8_t b[512];
+  uint8_t rst[4] = {0, 0, 0, 8};
+  const uint8_t data[4] = {'t', 'e', 's', 't'};
+  HostH2 *c = host_h2_new(handle, NULL, 1024, 0);
+  const uint8_t *p;
+  size_t n = 0, len;
+  CHECK(c != NULL, "alloc data after rst");
+  if (!c) return;
+  len = preface_settings(b, sizeof b);
+  len += put_frame(b + len, sizeof b - len, 1, 0x04, 1, GET_BLOCK, sizeof GET_BLOCK);
+  len += put_frame(b + len, sizeof b - len, 3, 0, 1, rst, 4);
+  len += put_frame(b + len, sizeof b - len, 0, 0x01, 1, data, 4);
+  CHECK(host_h2_input(c, b, len) == 0, "data after rst closed the connection");
+  p = host_h2_pending(c, &n);
+  CHECK(p && rst_code(p, n, 1) == 5, "data after rst code %ld", p ? rst_code(p, n, 1) : -1);
+  host_h2_free(c);
+}
+
 int main(void) {
   test_dyn_decode_oom();
   test_dyn_encode_oom();
@@ -1188,6 +1210,7 @@ int main(void) {
   test_streams_cap(32);
   test_streams_cap(100);
   test_streams_cap(256);
+  test_data_after_peer_rst();
   test_request_memo_insert();
   test_request_memo_evict();
   test_request_memo_invalid();
