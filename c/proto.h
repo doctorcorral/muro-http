@@ -36,6 +36,16 @@ Proto *proto_shut(void);
 
 void proto_free(Proto *p);
 
+/* Byte size of the session snapshot proto_state_save writes.
+   The bytes are an opaque copy of the session. ctor pointers inside
+   it alias string literals. The caller provides the buffer. */
+size_t proto_state_size(void);
+/* 0 on success. -1 if p or dst is NULL or n is short. */
+int proto_state_save(const Proto *p, void *dst, size_t n);
+/* Installs a snapshot from proto_state_save into an existing session.
+   0 on success. -1 if p or src is NULL or n is short. */
+int proto_state_load(Proto *p, const void *src, size_t n);
+
 int proto_live(const Proto *p);
 int proto_done(const Proto *p);
 

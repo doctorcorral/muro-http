@@ -6,7 +6,10 @@
    step in c/step.c. This file turns an
    accepted fd, arrived bytes, a finished write, a peer close, and
    the clock into step facts, then writes the span the step returns.
-   That span points at the connection's own send buffer. */
+   That span points at the connection's own send buffer. One
+   response is written from that pointer. Several HTTP/1.1 responses
+   already produced from the bytes in hand are copied and written
+   together. HTTP/2 is unchanged. */
 
 #include "shim.h"
 #include "conn.h"
@@ -529,7 +532,451 @@ static int emit_span(Server *sv, Slot *s, const uint8_t *p, size_t len, int inte
   return 0;
 }
 
-static void drive(Server *sv, Slot *s, StepIn *in);
+/* One socket write can carry several HTTP/1.1 responses when the
+   step says another request is already in the recv buffer. The send
+   span is only valid until the next muro_http_step, and that call
+   overwrites the send buffer, so the bytes are copied here. A single
+   response (more == 0), 100 Continue, a pull, and a span bigger than
+   BATCH_CAP stay on the direct emit_span path: no copy. The step
+   still hears one MURO_STEP_WROTE per span, and only for bytes this
+   write actually accepted. A short write restores the step to the
+   first span the socket did not finish and reports that partial
+   count. Later responses are produced again when that span completes. */
+enum { BATCH_CAP = 16384, BATCH_SPANS = 32, BATCH_RETURN = 0, BATCH_CONT = 1, BATCH_EMIT = 2 };
+
+typedef struct BSpan {
+  size_t len;
+  int read_more;
+  int interim;
+  int cont;
+  uint64_t wake_at;
+} BSpan;
+
+typedef struct StepSnap {
+  int used;
+  HttpStep step;
+  struct HostIn hin;
+  uint8_t *in_copy;
+  size_t in_len;
+  uint8_t *out_copy;
+  size_t out_len;
+  void *proto_copy;
+  size_t proto_n;
+  int want_read;
+  int want_write;
+} StepSnap;
+
+static void hin_free_heap(struct HostIn *in) {
+  if (!in) return;
+  free(in->hold);
+  free(in->decoded);
+  free(in->nextq);
+  in->hold = NULL;
+  in->decoded = NULL;
+  in->nextq = NULL;
+}
+
+/* Deep copy of the body-reader heap. mem that points into the recv
+   buffer is left pointing there: the snapshot restores those bytes
+   at the same address. A decoded body is its own allocation. */
+static int hin_dup(struct HostIn *dst, const struct HostIn *src) {
+  uint8_t *hold = NULL;
+  uint8_t *decoded = NULL;
+  uint8_t *nextq = NULL;
+  *dst = *src;
+  dst->hold = NULL;
+  dst->decoded = NULL;
+  dst->nextq = NULL;
+  dst->pub.in = dst;
+  if (src->hold && src->hold_len) {
+    hold = malloc(src->hold_len);
+    if (!hold) return -1;
+    memcpy(hold, src->hold, src->hold_len);
+    dst->hold = hold;
+  }
+  if (src->decoded) {
+    size_t n = src->mem_len ? src->mem_len : 1;
+    decoded = malloc(n);
+    if (!decoded) {
+      free(hold);
+      dst->hold = NULL;
+      return -1;
+    }
+    if (src->mem_len) memcpy(decoded, src->decoded, src->mem_len);
+    dst->decoded = decoded;
+    dst->mem = decoded;
+  }
+  if (src->nextq && src->nextq_len) {
+    nextq = malloc(src->nextq_len);
+    if (!nextq) {
+      free(hold);
+      free(decoded);
+      dst->hold = NULL;
+      dst->decoded = NULL;
+      dst->mem = NULL;
+      return -1;
+    }
+    memcpy(nextq, src->nextq, src->nextq_len);
+    dst->nextq = nextq;
+  }
+  return 0;
+}
+
+static void hin_restore(struct HostIn *live, struct HostIn *saved) {
+  hin_free_heap(live);
+  *live = *saved;
+  live->pub.in = live;
+  saved->hold = NULL;
+  saved->decoded = NULL;
+  saved->nextq = NULL;
+  saved->mem = NULL;
+}
+
+static void snap_free(StepSnap *sn) {
+  if (!sn || !sn->used) return;
+  free(sn->in_copy);
+  free(sn->out_copy);
+  free(sn->proto_copy);
+  hin_free_heap(&sn->hin);
+  sn->in_copy = NULL;
+  sn->out_copy = NULL;
+  sn->proto_copy = NULL;
+  sn->used = 0;
+}
+
+static int snap_save(StepSnap *sn, Slot *s) {
+  HttpStep *st = &s->step;
+  memset(sn, 0, sizeof *sn);
+  sn->step = *st;
+  sn->want_read = s->want_read;
+  sn->want_write = s->want_write;
+  sn->in_len = st->in_len;
+  sn->out_len = st->out_len;
+  if (st->in && st->in_len) {
+    sn->in_copy = malloc(st->in_len);
+    if (!sn->in_copy) return -1;
+    memcpy(sn->in_copy, st->in, st->in_len);
+  }
+  if (st->out && st->out_len) {
+    sn->out_copy = malloc(st->out_len);
+    if (!sn->out_copy) {
+      free(sn->in_copy);
+      sn->in_copy = NULL;
+      return -1;
+    }
+    memcpy(sn->out_copy, st->out, st->out_len);
+  }
+  if (st->proto) {
+    sn->proto_n = proto_state_size();
+    sn->proto_copy = malloc(sn->proto_n ? sn->proto_n : 1);
+    if (!sn->proto_copy || proto_state_save(st->proto, sn->proto_copy, sn->proto_n) < 0) {
+      free(sn->in_copy);
+      free(sn->out_copy);
+      free(sn->proto_copy);
+      sn->in_copy = NULL;
+      sn->out_copy = NULL;
+      sn->proto_copy = NULL;
+      return -1;
+    }
+  }
+  if (hin_dup(&sn->hin, &s->hin) < 0) {
+    free(sn->in_copy);
+    free(sn->out_copy);
+    free(sn->proto_copy);
+    sn->in_copy = NULL;
+    sn->out_copy = NULL;
+    sn->proto_copy = NULL;
+    return -1;
+  }
+  sn->used = 1;
+  return 0;
+}
+
+static void snap_restore(Slot *s, StepSnap *sn) {
+  HttpStep *st = &s->step;
+  int *rd = st->read_more;
+  int *wr = st->write_more;
+  Proto *proto = st->proto;
+  uint8_t *inb = st->in;
+  uint8_t *outb = st->out;
+  size_t in_cap = st->in_cap;
+  size_t out_cap = st->out_cap;
+  struct HostIn *hin = st->hin;
+  MuroHttpHandler handler = st->handler;
+  void *user = st->handler_user;
+  *st = sn->step;
+  st->read_more = rd;
+  st->write_more = wr;
+  st->proto = proto;
+  st->in = inb;
+  st->in_cap = in_cap;
+  st->out = outb;
+  st->out_cap = out_cap;
+  st->hin = hin;
+  st->handler = handler;
+  st->handler_user = user;
+  if (sn->in_len && inb && sn->in_copy) memcpy(inb, sn->in_copy, sn->in_len);
+  st->in_len = sn->in_len;
+  if (sn->out_len && outb && sn->out_copy) memcpy(outb, sn->out_copy, sn->out_len);
+  st->out_len = sn->out_len;
+  if (proto && sn->proto_copy) proto_state_load(proto, sn->proto_copy, sn->proto_n);
+  hin_restore(hin, &sn->hin);
+  s->want_read = sn->want_read;
+  s->want_write = sn->want_write;
+}
+
+static int span_batchable(const StepOut *o) {
+  return o && o->more && o->bytes && o->len > 0 && !o->interim && !o->cont && o->len <= (size_t)BATCH_CAP;
+}
+
+static void park_out_span(Slot *s, const StepOut *o) {
+  s->want_read = o->read_more;
+  s->want_write = 1;
+  s->deadline = o->wake_at;
+  s->pend = o->bytes;
+  s->pend_len = o->len;
+  s->pend_interim = o->interim;
+  s->pend_cont = o->cont;
+}
+
+static void park_indexed(Slot *s, const BSpan *sp) {
+  HttpStep *st = &s->step;
+  const uint8_t *p = NULL;
+  size_t n = 0;
+  if (st->out && st->out_len > st->out_off) {
+    p = st->out + st->out_off;
+    n = st->out_len - st->out_off;
+  }
+  s->want_read = sp->read_more;
+  s->want_write = 1;
+  s->deadline = sp->wake_at;
+  s->pend = p;
+  s->pend_len = n;
+  s->pend_interim = sp->interim;
+  s->pend_cont = sp->cont;
+}
+
+static void clear_pend(Slot *s) {
+  s->pend = NULL;
+  s->pend_len = 0;
+  s->pend_interim = 0;
+  s->pend_cont = 0;
+}
+
+static int step_wrote(Server *sv, Slot *s, StepIn *in, size_t n, StepOut *out) {
+  int rc;
+  in->kind = MURO_STEP_WROTE;
+  in->n = n;
+  in->deadline = s->deadline;
+  rc = muro_http_step(&s->step, in, out);
+  log_step(sv, out);
+  return rc;
+}
+
+/* The step result after a short batch write. Park the span it still
+   owes, or close, the same way drive does for one emit_span. */
+static int after_write_step(Server *sv, Slot *s, int rc, const StepOut *o) {
+  if (!s->used) return BATCH_RETURN;
+  if (rc < 0) {
+    close_slot(sv, s);
+    return BATCH_RETURN;
+  }
+  if (o->close_conn) {
+    if (o->status_now && o->status && o->status_len) write_status(sv, s, o->status, o->status_len);
+    close_slot(sv, s);
+    return BATCH_RETURN;
+  }
+  if (o->bytes && o->len) {
+    park_out_span(s, o);
+    return BATCH_RETURN;
+  }
+  s->want_read = o->read_more;
+  s->want_write = o->write_more;
+  s->deadline = o->wake_at;
+  clear_pend(s);
+  return BATCH_RETURN;
+}
+
+/* Gather spans that are already determined by the bytes in hand,
+   write them once, then account. *progressed is 1 when a batch was
+   fully written and *out is a following span the caller can emit
+   or batch again. BATCH_EMIT with *progressed 0 means *out is
+   unchanged and the caller should emit it directly. */
+static int batch_once(Server *sv, Slot *s, StepIn *in, StepOut *out, int *progressed) {
+  uint8_t batch[BATCH_CAP];
+  BSpan spans[BATCH_SPANS];
+  StepSnap *snaps;
+  StepOut held_out;
+  StepOut final_out;
+  StepOut stepped;
+  size_t batch_len = 0;
+  size_t wrote = 0;
+  int nspans = 0;
+  int committed = 0;
+  int held = 0;
+  int have_final = 0;
+  int er;
+  int ret;
+  int i;
+  int rc;
+  size_t into;
+  if (progressed) *progressed = 0;
+  memset(&held_out, 0, sizeof held_out);
+  memset(&final_out, 0, sizeof final_out);
+  snaps = calloc((size_t)BATCH_SPANS, sizeof *snaps);
+  if (!snaps) return BATCH_EMIT;
+  for (;;) {
+    int room;
+    if (!s->used) {
+      ret = BATCH_RETURN;
+      goto cleanup;
+    }
+    if (out->close_conn || !out->bytes || out->len == 0) {
+      final_out = *out;
+      have_final = 1;
+      break;
+    }
+    /* A span bigger than the cap is not copied. Check it before the
+       add so a huge len cannot wrap the remaining-room test. */
+    room = !out->interim && !out->cont && out->len <= (size_t)BATCH_CAP &&
+           batch_len + out->len <= (size_t)BATCH_CAP && nspans < BATCH_SPANS;
+    if (!room) {
+      if (nspans == 0) {
+        ret = BATCH_EMIT;
+        goto cleanup;
+      }
+      held_out = *out;
+      held = 1;
+      break;
+    }
+    if (snap_save(&snaps[nspans], s) < 0) {
+      if (nspans == 0) {
+        ret = BATCH_EMIT;
+        goto cleanup;
+      }
+      held_out = *out;
+      held = 1;
+      break;
+    }
+    memcpy(batch + batch_len, out->bytes, out->len);
+    spans[nspans].len = out->len;
+    spans[nspans].read_more = out->read_more;
+    spans[nspans].interim = out->interim;
+    spans[nspans].cont = out->cont;
+    spans[nspans].wake_at = out->wake_at;
+    batch_len += out->len;
+    nspans += 1;
+    /* The last span in the batch stays outstanding so a close
+       response is on the socket before the step drops the tail. */
+    if (nspans >= BATCH_SPANS || !out->more) break;
+    rc = step_wrote(sv, s, in, spans[nspans - 1].len, out);
+    committed = nspans;
+    if (!s->used) {
+      ret = BATCH_RETURN;
+      goto cleanup;
+    }
+    if (rc < 0) {
+      size_t w = 0;
+      (void)emit_span(sv, s, batch, batch_len, 0, &w);
+      close_slot(sv, s);
+      ret = BATCH_RETURN;
+      goto cleanup;
+    }
+    if (out->close_conn || !out->bytes || !out->len) {
+      final_out = *out;
+      have_final = 1;
+      break;
+    }
+  }
+  if (nspans == 0 || batch_len == 0) {
+    ret = BATCH_EMIT;
+    goto cleanup;
+  }
+  wrote = 0;
+  er = emit_span(sv, s, batch, batch_len, 0, &wrote);
+  if (wrote == 0) {
+    snap_restore(s, &snaps[0]);
+    if (er < 0) {
+      if (spans[0].cont) {
+        close_slot(sv, s);
+        ret = BATCH_RETURN;
+        goto cleanup;
+      }
+      in->kind = MURO_STEP_WRITE_FAILED;
+      in->n = 0;
+      clear_pend(s);
+      ret = BATCH_CONT;
+      goto cleanup;
+    }
+    park_indexed(s, &spans[0]);
+    ret = BATCH_RETURN;
+    goto cleanup;
+  }
+  into = wrote;
+  i = 0;
+  while (i < nspans && into >= spans[i].len) {
+    into -= spans[i].len;
+    i += 1;
+  }
+  if (i >= nspans) {
+    clear_pend(s);
+    if (held) {
+      *out = held_out;
+      if (progressed) *progressed = 1;
+      ret = BATCH_EMIT;
+      goto cleanup;
+    }
+    if (have_final) {
+      if (final_out.close_conn) {
+        if (final_out.status_now && final_out.status && final_out.status_len)
+          write_status(sv, s, final_out.status, final_out.status_len);
+        close_slot(sv, s);
+        ret = BATCH_RETURN;
+        goto cleanup;
+      }
+      s->want_read = final_out.read_more;
+      s->want_write = final_out.write_more;
+      s->deadline = final_out.wake_at;
+      ret = BATCH_RETURN;
+      goto cleanup;
+    }
+    in->kind = MURO_STEP_WROTE;
+    in->n = spans[nspans - 1].len;
+    ret = BATCH_CONT;
+    goto cleanup;
+  }
+  /* Span i is the first one the socket did not finish. Spans before
+     it were fully accepted. Restore that span if a later speculative
+     WROTE has already moved the step past it. */
+  if (i < committed) snap_restore(s, &snaps[i]);
+  if (into == 0) {
+    park_indexed(s, &spans[i]);
+    ret = BATCH_RETURN;
+    goto cleanup;
+  }
+  rc = step_wrote(sv, s, in, into, &stepped);
+  ret = after_write_step(sv, s, rc, &stepped);
+cleanup:
+  for (i = 0; i < BATCH_SPANS; i++) snap_free(&snaps[i]);
+  free(snaps);
+  return ret;
+}
+
+static int write_batched(Server *sv, Slot *s, StepIn *in, StepOut *out) {
+  int guard = 0;
+  while (s->used && guard < 100000) {
+    int progressed = 0;
+    int br = batch_once(sv, s, in, out, &progressed);
+    guard += 1;
+    if (br != BATCH_EMIT) return br;
+    if (!progressed || !span_batchable(out)) return BATCH_EMIT;
+  }
+  if (s->used) {
+    fprintf(stderr, "%s: pump fuel exhausted\n", sv->name);
+    close_slot(sv, s);
+  }
+  return BATCH_RETURN;
+}
 
 static void drive(Server *sv, Slot *s, StepIn *in) {
   char date[30];
@@ -561,6 +1008,11 @@ static void drive(Server *sv, Slot *s, StepIn *in) {
       return;
     }
     if (out.bytes && out.len) {
+      if (span_batchable(&out)) {
+        int br = write_batched(sv, s, in, &out);
+        if (br == BATCH_CONT) continue;
+        if (br != BATCH_EMIT) return;
+      }
       er = emit_span(sv, s, out.bytes, out.len, out.interim, &wrote);
       if (er == 0) {
         s->want_read = out.read_more;
